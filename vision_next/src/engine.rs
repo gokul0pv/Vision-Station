@@ -544,6 +544,30 @@ pub fn log_result(folder: &Path, r: &Inspection, pictures: &[PathBuf], barcode: 
     }
 }
 
+/// A logged run taken back (Undo): its line removed from the day's log,
+/// written whole to a temporary file and renamed over it.
+pub fn remove_logged(folder: &Path, id: &str) {
+    let dir = folder.join("results");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let needle = format!("\"id\":\"{}\"", id);
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if !(name.starts_with("next_") && name.ends_with(".jsonl")) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        if !text.contains(&needle) {
+            continue;
+        }
+        let kept: String = text.lines().filter(|l| !l.contains(&needle)).map(|l| format!("{}\n", l)).collect();
+        let tmp = p.with_extension("jsonl.part");
+        if std::fs::write(&tmp, kept).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
 pub fn summary(r: &Inspection) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("id".into(), json!(r.id));

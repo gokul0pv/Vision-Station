@@ -1,5 +1,6 @@
 'use strict';
-/* Vision Next interface -- "Fluid". Plain JavaScript, no build step.
+/* Vision Next interface -- WinUI 3 (Windows 11's own look: a navigation
+   pane, a command bar, Mica, Segoe Fluent Icons). Plain JavaScript, no build step.
    Three places: Run (operators), Build (recipes, every setting of every
    check), History (every part, filterable). The engine pushes results
    through a long poll; pictures arrive as JPEG at the size the screen needs;
@@ -62,7 +63,19 @@ const IC = {
   zoomsel: 'M11 18a7 7 0 100-14 7 7 0 000 14zM20 20l-4-4M8 11h6M11 8v6', selall: 'M4 4h4M12 4h4M20 4v4M20 12v4M20 20h-4M12 20H8M4 20v-4M4 12V8',
   actual: 'M4 4h16v16H4zM9 9v6M14 9v6M11.5 10.5v.01M11.5 13.5v.01', link: 'M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1', cmd: 'M9 6a3 3 0 10-3 3h12a3 3 0 10-3-3v12a3 3 0 103-3H6a3 3 0 103 3z',
 };
+// Segoe Fluent Icons (part of Windows 11) for every icon Windows has; the
+// line drawings above only for the few it has not (shapes, alignment)
+const FI = {
+  play: 'E768', loop: 'E8EE', stop: 'E71A', plus: 'E710', undo: 'E7A7', redo: 'E7A6', save: 'E74E', gear: 'E713', fit: 'E740',
+  camera: 'E722', folder: 'E8B7', trash: 'E74D', home: 'E80F', moon: 'E708', sun: 'E706', up: 'E74A', down: 'E74B', x: 'E711',
+  check: 'E73E', star: 'E734', upload: 'E898', download: 'E896', chev: 'E76C', chevd: 'E70D', more: 'E712', search: 'E721',
+  lock: 'E72E', unlock: 'E785', copy: 'E8C8', eye: 'E890', eyeoff: 'ED1A', live: 'E714', history: 'E81C', build: 'E90F',
+  barcode: 'ED14', light: 'EA80', line: 'E968', image: 'E91B', info: 'E946', key: 'E8D7', pkg: 'E7B8', import: 'E8B5',
+  refresh: 'E72C', locate: 'E81D', text: 'E8D2', count: 'E8FD', palette: 'E790', link: 'E71B', zoomsel: 'E71E', selall: 'E8B3',
+  rotcw: 'E7AD', menu: 'E700', xml: 'E943', board: 'E8FD',
+};
 function icon(n, cls) {
+  if (FI[n]) return h('span', { class: 'i' + (cls ? ' ' + cls : ''), 'aria-hidden': 'true' }, String.fromCodePoint(parseInt(FI[n], 16)));
   const s = document.createElementNS(SVG, 'svg');
   s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', 'i' + (cls ? ' ' + cls : ''));
   const p = document.createElementNS(SVG, 'path'); p.setAttribute('d', IC[n] || IC.info); s.append(p);
@@ -117,17 +130,7 @@ function toast(msg, err) {
 const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };
 
 // ------------------------------------------------------------------- motion
-document.addEventListener('pointermove', e => {
-  const b = e.target.closest && e.target.closest('.btn');
-  if (b) { const r = b.getBoundingClientRect(); b.style.setProperty('--mx', (e.clientX - r.left) + 'px'); b.style.setProperty('--my', (e.clientY - r.top) + 'px'); }
-}, { passive: true });
-document.addEventListener('pointerdown', e => {
-  const b = e.target.closest && e.target.closest('.btn, .pick, .acard');
-  if (!b || document.documentElement.dataset.motion === 'off') return;
-  const r = b.getBoundingClientRect(), d = Math.max(r.width, r.height);
-  const rp = h('span', { class: 'ripple', style: { width: d + 'px', height: d + 'px', left: (e.clientX - r.left - d / 2) + 'px', top: (e.clientY - r.top - d / 2) + 'px' } });
-  b.append(rp); setTimeout(() => rp.remove(), 650);
-}, { passive: true });
+// WinUI answers the pointer with colour (the stylesheet, 83 ms), not ripples
 
 function tween(el, to, f = v => Math.round(v)) {
   if (!el) return;
@@ -181,6 +184,8 @@ function applyLook() {
   const dark = theme === 'dark' || (theme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   document.documentElement.dataset.motion = g.motion === false ? 'off' : 'on';
+  // the window's title bar and Mica follow the theme (main.rs)
+  try { window.ipc && window.ipc.postMessage('theme:' + (dark ? 'dark' : 'light')); } catch { }
 }
 async function refresh() {
   [S.st, S.res] = await Promise.all([api('/api/state'), api('/api/results')]);
@@ -235,42 +240,58 @@ function setView(v) {
   renderMain(); renderTop(false);
 }
 
-function renderTop(flash) {
+function renderTop(flash) { renderNav(); renderCmd(flash); }
+/* NavigationView: the application, its three places, and Settings at the
+   foot -- as Windows 11's own apps lay them out */
+function renderNav() {
+  const nav = $('#nav');
+  nav.replaceChildren();
+  nav.classList.toggle('compact', !!store.get('navCompact', false));
+  const nv = (ic, text, onclick, opt = {}) => h('button', { class: 'nv' + (opt.on ? ' on' : ''), title: text, onclick, disabled: opt.dis },
+    icon(ic), h('span', {}, text), opt.key ? h('span', { class: 'k' }, opt.key) : null);
+  nav.append(nv('menu', 'Navigation', () => { store.set('navCompact', !store.get('navCompact', false)); renderNav(); }),
+    h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '' }), h('span', {}, 'Vision Next')));
+  if (open()) {
+    const o = open(), n = o.sides.length;
+    nav.append(h('div', { class: 'crumb', title: 'Application menu', onclick: e => appMenu(e.currentTarget) },
+      icon('pkg'), h('div', { class: 'tx' }, h('b', {}, o.name), h('small', {}, n + (n === 1 ? ' job' : ' jobs'))), icon('chevd', 'sm')));
+    nav.append(nv('play', 'Run', () => setView('run'), { on: S.view === 'run', key: '1' }));
+    if (!locked()) nav.append(nv('build', 'Build', () => setView('build'), { on: S.view === 'build', key: '2' }));
+    nav.append(nv('history', 'History', () => setView('history'), { on: S.view === 'history', key: '3' }));
+  } else nav.append(nv('home', 'Applications', () => { }, { on: true }));
+  nav.append(h('div', { class: 'spacer' }));
+  if (S.st && S.st.operator) nav.append(nv(locked() ? 'lock' : 'unlock', locked() ? 'Unlock (supervisor)' : 'Lock (operator mode)', locked() ? unlockDialog : lockNow));
+  const dark = document.documentElement.dataset.theme === 'dark';
+  nav.append(nv(dark ? 'sun' : 'moon', dark ? 'Light theme' : 'Dark theme', () => { store.set('theme', dark ? 'light' : 'dark'); applyLook(); renderTop(false); renderFoot(); }),
+    nv('gear', 'Settings', () => settingsSheet(), { dis: locked() }));
+}
+/* CommandBar: the page's title, Run (a SplitButton when there is a
+   teaching run), Continuous, the production numbers and the verdict */
+function renderCmd(flash) {
   const top = $('#top');
   top.replaceChildren();
-  top.append(h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '' }), 'Vision Next'));
-  if (!open()) {
-    top.append(h('div', { class: 'grow' }), themeBtn(), h('button', { class: 'btn ghost icon', title: 'Settings', onclick: () => settingsSheet() }, icon('gear')));
-    return;
-  }
-  const o = open();
-  top.append(
-    h('div', { class: 'crumb', onclick: e => appMenu(e.currentTarget) }, h('span', {}, o.name), icon('chevd', 'sm')),
-    seg([['run', 'Run', 'play'], ...(locked() ? [] : [['build', 'Build', 'build']]), ['history', 'History', 'history']], S.view, setView, 'big'),
+  if (!open()) { top.append(h('div', { class: 'title' }, 'Applications')); return; }
+  top.append(h('div', { class: 'title' }, { run: 'Run', build: 'Build', history: 'History' }[S.view] || ''));
+  const cont = S.res && S.res.continuous;
+  const adv = !locked() && S.settings && S.settings.general && S.settings.general.advanced !== false;
+  const run = h('button', { class: 'btn primary', title: 'Inspect once (Space, F5)', onclick: runOnce, disabled: cont }, icon('play'), 'Run');
+  top.append(adv ? h('span', { class: 'split' }, run, h('button', { class: 'btn primary', title: 'Normal run, or a model teaching run', disabled: cont, onclick: e => runMenu(e) }, icon('chevd', 'sm'))) : run,
+    h('button', { class: 'btn ' + (cont ? 'on' : 'ghost'), title: 'Inspect continuously (F6)', onclick: toggleContinuous }, icon(cont ? 'stop' : 'loop'), cont ? 'Stop' : 'Continuous'),
     h('div', { class: 'grow' }));
   const c = S.res ? S.res.counts : { total: 0, pass: 0, fail: 0 };
   const parts = h('b', { 'data-v': '0' }), yld = h('b', { 'data-v': '0' }), cyc = h('b', { 'data-v': '0' });
   top.append(
     h('div', { class: 'stat' }, parts, h('span', {}, 'Parts')),
     h('div', { class: 'stat' }, yld, h('span', {}, 'Yield')),
-    h('div', { class: 'stat' }, cyc, h('span', {}, 'Cycle')));
+    h('div', { class: 'stat' }, cyc, h('span', {}, 'Last cycle')));
   const prev = S.topNums || { total: 0, y: 0, ms: 0 };
   parts.dataset.v = prev.total; yld.dataset.v = prev.y; cyc.dataset.v = prev.ms;
   const y = c.total ? 100 * c.pass / c.total : 0, ms = S.res ? S.res.cycle_ms || 0 : 0;
   tween(parts, c.total); tween(yld, y, v => c.total ? v.toFixed(1) + '%' : '–'); tween(cyc, ms, v => ms ? Math.round(v) + ' ms' : '–');
   S.topNums = { total: c.total, y, ms };
   const v = overall(), busy = S.res && S.res.busy;
-  top.append(h('div', { class: 'verdict ' + v + (flash && v ? ' pop' : '') + (busy ? ' busy' : '') }, h('span', { class: 'ring' }), v === 'PASS' ? 'OK' : v === 'FAIL' ? 'NG' : v || 'READY'));
-  const cont = S.res && S.res.continuous;
-  top.append(
-    h('button', { class: 'btn primary', title: 'Inspect once (Space, F5)', onclick: runOnce, disabled: cont }, icon('play'), 'Run'),
-    open() && !locked() && S.settings && S.settings.general && S.settings.general.advanced !== false
-      ? h('button', { class: 'btn icon', title: 'Normal run, or a model teaching run', disabled: cont, onclick: e => runMenu(e) }, icon('chevd', 'sm')) : null,
-    h('button', { class: 'btn' + (cont ? ' on' : ''), title: 'Inspect continuously (F6)', onclick: toggleContinuous }, icon(cont ? 'stop' : 'loop'), cont ? 'Stop' : 'Continuous'));
-  if (S.st.operator) {
-    top.append(h('button', { class: 'btn ghost icon', title: locked() ? 'Unlock (supervisor)' : 'Lock (operator mode)', onclick: locked() ? unlockDialog : lockNow }, icon(locked() ? 'lock' : 'unlock')));
-  }
-  top.append(themeBtn(), h('button', { class: 'btn ghost icon', title: 'Settings', onclick: () => settingsSheet(), disabled: locked() }, icon('gear')));
+  top.append(h('div', { class: 'verdict ' + v + (flash && v ? ' pop' : '') + (busy ? ' busy' : '') }, h('span', { class: 'ring' }),
+    v === 'PASS' ? 'Accept' : v === 'FAIL' ? 'Reject' : v === 'WARN' ? 'Warning' : v === 'ERROR' ? 'Error' : 'Ready'));
 }
 function themeBtn() {
   const dark = document.documentElement.dataset.theme === 'dark';
@@ -1254,6 +1275,38 @@ function renderStrip() {
       h('div', { class: 'meta' }, h('span', { class: 'dot ' + (r ? r.verdict : '') }), s.name)));
   });
 }
+/* One scanned board through every side, one picture each (Vision Station's
+   board cycle): the sides to take, the one waiting, Capture, Undo for a
+   board placed the wrong way, Cancel. The next barcode is refused until the
+   board is done. */
+function boardCard(b) {
+  const busy = S.res && S.res.busy;
+  const mark = { pass: '\u2713 ', fail: '\u2717 ', busy: '\u25B6 ', next: '\u25B6 ', waiting: '\u25CB ' };
+  const tone = { pass: 'pass', fail: 'fail', busy: 'accent', next: 'accent', waiting: '' };
+  const head = b.done ? (b.verdict === 'PASS' ? 'ACCEPT - every side passed' : 'REJECT - a side was rejected')
+    : busy ? `Side ${b.index + 1} of ${b.total}: ${b.next} - taking the picture\u2026`
+    : `Side ${b.index + 1} of ${b.total}: ${b.next} - place the board, then Capture`;
+  const acts = b.done ? h('div', { class: 'muted', style: { fontSize: '12px' } }, b.xml && b.xml.length ? 'XML written' : 'Scan the next board')
+    : h('div', { class: 'row', style: { flexWrap: 'wrap', marginTop: '12px' } },
+      h('button', { class: 'btn primary', disabled: busy, title: 'Take this side\u2019s picture and inspect it (Space, F5)', onclick: runOnce }, icon('camera'), 'Capture ' + (b.next || '')),
+      h('button', { class: 'btn', disabled: !b.can_undo, title: 'The board was placed the wrong way: delete the last side\u2019s picture and result, and take that side again',
+        onclick: guard(async () => { await api('/api/board/undo', {}); toast((b.undo_name || 'The side') + ' taken back - place the board and Capture again'); }) },
+        icon('undo'), b.undo_name ? 'Undo ' + b.undo_name : 'Undo last side'),
+      h('button', { class: 'btn ghost', disabled: busy, onclick: guard(async () => {
+        if (!await confirm1(`Cancel board ${b.code}?`, `${b.taken} of ${b.total} pictures were taken. They are kept, but no XML is written for this board, and the next barcode can be scanned.`)) return;
+        await api('/api/board/cancel', {});
+      }) }, 'Cancel board'));
+  return h('div', { class: 'card board', style: { marginTop: '12px', flexDirection: 'column', alignItems: 'stretch' } },
+    h('div', { class: 'row', style: { gap: '12px' } },
+      h('div', { class: 'ringbig' + (b.done ? (b.verdict === 'PASS' ? ' done' : ' bad') : '') }),
+      h('div', { class: 'grow', style: { minWidth: 0 } },
+        h('div', { class: 'row' }, h('b', {}, 'Board ' + b.code), h('span', { class: 'grow' }), h('span', { class: 'muted', style: { fontSize: '12px' } }, `Pictures ${b.taken} / ${b.total}`)),
+        h('div', { class: 'next', style: { fontSize: '16px', lineHeight: '22px' } }, head))),
+    h('div', { class: 'bar' }, h('i', { style: { width: (100 * b.taken / Math.max(1, b.total)) + '%' } })),
+    h('div', { class: 'steps' }, ...b.steps.map((x, k) => h('span', { class: 'chip ' + tone[x.state] }, mark[x.state] + (k + 1) + '. ' + x.name))),
+    b.xml_errors && b.xml_errors.length ? h('div', { class: 'note bad' }, 'XML not written: ' + b.xml_errors.join('; ')) : null,
+    acts);
+}
 function updateRunPanel(fresh) {
   const panel = $('#runpanel'); if (!panel) return;
   const keep = panel.querySelector('.panel-body'); const sc = keep ? keep.scrollTop : 0;
@@ -1261,7 +1314,7 @@ function updateRunPanel(fresh) {
   const s = side(), r = lastResult(), v = r ? r.verdict : '';
   const body = h('div', { class: 'panel-body' + (S.animRun ? ' anim' : ''), style: { paddingTop: '12px' } });
   S.animRun = false;
-  const word = v === 'PASS' ? 'OK' : v === 'FAIL' ? 'NG' : v === 'ERROR' ? 'ERROR' : v === 'WARN' ? 'CHECK' : 'Ready';
+  const word = v === 'PASS' ? 'ACCEPT' : v === 'FAIL' ? 'REJECT' : v === 'ERROR' ? 'ERROR' : v === 'WARN' ? 'CHECK' : 'Ready';
   const bad = r ? r.tools.filter(t => t.status === 'fail' || t.status === 'error') : [];
   body.append(h('div', { class: 'hero ' + (v || 'idle') },
     h('div', { style: { fontSize: '12px', fontWeight: 650, opacity: .85, letterSpacing: '.06em', textTransform: 'uppercase' } }, s.name),
@@ -1286,6 +1339,8 @@ function updateRunPanel(fresh) {
     body.append(h('div', { class: 'barcode-card ' + (okCode ? 'ok' : S.res && /not good/.test(S.res.barcode_note) ? 'bad' : '') }, icon('barcode', 'lg'),
       h('div', { class: 'grow' }, h('b', {}, okCode || 'Waiting for a barcode'), h('div', { class: 'muted', style: { fontSize: '12px' } }, (S.res && S.res.barcode_note) || S.st.barcode_rule)),
       S.st.barcode_keyboard ? null : null), h('div', { style: { marginTop: '8px' } }, inp));
+    const bd = S.res && S.res.board;
+    if (bd) body.append(boardCard(bd));
   }
   if (bad.length) {
     body.append(h('div', { class: 'section' }, `Failed (${bad.length})`));
@@ -2516,7 +2571,7 @@ async function settingsSheet(section) {
   const nav = h('nav', {}, h('h2', {}, 'Settings'));
   const content = h('div', { class: 'content' });
   const sections = [['general', 'General', 'gear'], ['cameras', 'Cameras', 'camera'], ['pictures', 'Result pictures', 'image'], ['line', 'Line communication', 'line'],
-    ['light', 'Light', 'light'], ['barcode', 'Barcode', 'barcode'], ['operator', 'Operator mode', 'lock'], ['system', 'This computer', 'cpu']];
+    ['light', 'Light', 'light'], ['barcode', 'Barcode', 'barcode'], ['xml', 'XML', 'xml'], ['operator', 'Operator mode', 'lock'], ['system', 'This computer', 'cpu']];
   let cur = section || store.get('settingsTab', 'general');
   const show = k => {
     cur = k; store.set('settingsTab', k); for (const b of $$('button', nav)) b.classList.toggle('on', b.dataset.k === k);
@@ -2540,6 +2595,7 @@ const RESTORE_KEEPS = {
   line: 'whether the line is listened for, and its port (the PLC is set up for it)',
   light: 'whether Vision Next controls the light, its COM port and number of channels',
   barcode: 'how the scanner is connected (keyboard or COM port, baud) and the folder',
+  xml: 'the two folders',
 };
 let saveTimer = null;
 let pendingSettings = {};
@@ -2778,10 +2834,25 @@ const SETTINGS = {
       field('Length (0 = any)', bound(B, 'length', 'num', { step: 1, min: 0, int: true })),
       field('Match upper and lower case', bound(B, 'match_case', 'bool')),
       field('Inspect as soon as a good code is scanned', bound(B, 'auto_run', 'bool')),
+      field('One side at a time', bound(B, 'one_job_at_a_time', 'bool'), 'A scan starts the board: each side\u2019s picture is taken in turn (Capture, Space or F5), with Undo for a board placed the wrong way. The next barcode is taken only when every side of this board is inspected'),
       field('Scanner', bound(B, 'source', 'seg', { options: [['keyboard', 'USB (keyboard)'], ['serial', 'Serial port']] })),
       field('Serial port', bound(B, 'port', 'select', { options: [['', 'Choose…'], ...ports.map(p => [p, p])] })),
       field('Baud', bound(B, 'baud', 'select', { options: [[9600, '9600'], [19200, '19200'], [38400, '38400'], [57600, '57600'], [115200, '115200']] })),
       field('Folder for barcode folders', bound(B, 'folder', 'text', { ph: 'empty: the result pictures folder', browse: 'folder', title: 'Folder for barcode folders' }), null, true)));
+  },
+  xml(c) {
+    sect(c, 'XML', 'An XML file for each scanned board: its serial number (the barcode) and PASS or FAIL - PASS only when every side passed. Written once every side has its picture inspected; a cancelled board writes none.');
+    const X = 'xml';
+    c.append(h('div', { class: 'box' },
+      field('Write an XML file for each board', bound(X, 'enabled', 'bool'), 'Needs Barcode-gated inspection: the barcode is the serial number')),
+      h('div', { class: 'section' }, 'Company pickup folder'),
+      h('div', { class: 'box' }, field('Folder', bound(X, 'pickup_folder', 'text', { ph: 'not written', browse: 'folder', title: 'Company pickup folder' }),
+        'The company\u2019s system reads each file from here and deletes it once fetched. Each file is written complete under a temporary name, then renamed, so a half-written file is never picked up', true)),
+      h('div', { class: 'section' }, 'Archive on this PC'),
+      h('div', { class: 'box' },
+        field('Folder', bound(X, 'archive_folder', 'text', { ph: 'not kept', browse: 'folder', title: 'XML archive folder' }), 'A copy of every file', true),
+        field('Keep files for (days)', bound(X, 'keep_days', 'num', { step: 30, min: 90, int: true }), 'Three months (90 days) at the least; older files are deleted automatically - on start, after every board and every six hours')),
+      h('div', { class: 'note mono', style: { whiteSpace: 'pre' } }, '<InspectionResult>\n  <SerialNo>FIC12345678</SerialNo>\n  <Result>PASS</Result>\n  <DateTime>2026-11-30T19:42:08</DateTime>\n  <Application>\u2026</Application>\n  <Jobs> <Job name="Top" result="PASS" /> \u2026 </Jobs>\n</InspectionResult>'));
   },
   operator(c) {
     sect(c, 'Operator mode', 'Locked, the line can run and watch but not build checks or change settings.');

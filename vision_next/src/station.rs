@@ -25,7 +25,8 @@ pub fn defaults() -> Value {
                   "off_after_ms": 300, "auto": false, "target": "reference", "target_percent": 45,
                   "max_clipped": 0.5, "job_levels": {}},
         "barcode": {"enabled": false, "prefix": "", "length": 0, "match_case": false, "auto_run": true,
-                    "source": "keyboard", "port": "", "baud": 9600, "folder": ""},
+                    "source": "keyboard", "port": "", "baud": 9600, "folder": "", "one_job_at_a_time": true},
+        "xml": {"enabled": false, "pickup_folder": "", "archive_folder": "", "keep_days": 90},
         "operator": {"enabled": false, "password_sha256": ""}
     })
 }
@@ -981,4 +982,130 @@ impl Default for PictureWriter {
 
 pub fn obj(v: &Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
+}
+
+
+// ---------------------------------------------------------------------- XML
+// Settings > XML (as Vision Station's core/xml_report.py): one file per
+// scanned board once every side has its picture inspected --
+//   <InspectionResult><SerialNo>..</SerialNo><Result>PASS|FAIL</Result>
+//   <DateTime>..</DateTime><Application>..</Application><Jobs><Job name result/></Jobs>
+// -- PASS only when every side passed. Written to the company's pickup folder
+// (its system reads each file and deletes it) and an archive kept at least
+// three months. Each file is written under a temporary name and renamed when
+// complete, so a half-written file is never picked up.
+pub const XML_MIN_KEEP_DAYS: u64 = 90;
+const XML_TMP: &str = ".part";
+
+fn xml_escape(t: &str) -> String {
+    t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+fn xml_safe_name(t: &str) -> String {
+    let s: String = t.chars().map(|c| if "<>:\"/\\|?*".contains(c) || (c as u32) < 32 { '_' } else { c }).collect();
+    let s = s.trim_matches(|c| c == ' ' || c == '.').to_string();
+    if s.is_empty() { "no_code".into() } else { s }
+}
+
+pub fn xml_build(serial: &str, result: &str, jobs: &[(String, String)], app: &str, when: f64) -> String {
+    let (d, h, m, sec, _) = crate::engine::local_time(when);
+    let mut x = String::from("<?xml version='1.0' encoding='utf-8'?>\n<InspectionResult>\n");
+    x += &format!("  <SerialNo>{}</SerialNo>\n", xml_escape(serial));
+    x += &format!("  <Result>{}</Result>\n", if result == "PASS" { "PASS" } else { "FAIL" });
+    x += &format!("  <DateTime>{}T{:02}:{:02}:{:02}</DateTime>\n", d, h, m, sec);
+    if !app.is_empty() {
+        x += &format!("  <Application>{}</Application>\n", xml_escape(app));
+    }
+    if !jobs.is_empty() {
+        x += "  <Jobs>\n";
+        for (name, verdict) in jobs {
+            x += &format!("    <Job name=\"{}\" result=\"{}\" />\n", xml_escape(name), if verdict == "PASS" { "PASS" } else { "FAIL" });
+        }
+        x += "  </Jobs>\n";
+    }
+    x += "</InspectionResult>\n";
+    x
+}
+
+pub fn xml_file_name(serial: &str, when: f64) -> String {
+    let (d, h, m, sec, _) = crate::engine::local_time(when);
+    format!("{}_{}_{:02}{:02}{:02}.xml", xml_safe_name(serial), d.replace('-', ""), h, m, sec)
+}
+
+fn xml_write_atomic(folder: &Path, name: &str, data: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    let stem = name.trim_end_matches(".xml");
+    let mut path = folder.join(name);
+    let mut n = 1;
+    while path.exists() {
+        // the same board twice in one second: a second file, never overwritten
+        path = folder.join(format!("{}_{}.xml", stem, n));
+        n += 1;
+    }
+    let tmp = PathBuf::from(format!("{}{}", path.to_string_lossy(), XML_TMP));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// The board's XML in the pickup and archive folders. (paths written, errors)
+/// -- a failure in one folder never stops the other.
+pub fn xml_write(cfg: &Value, serial: &str, result: &str, jobs: &[(String, String)], app: &str) -> (Vec<PathBuf>, Vec<String>) {
+    if !cfg["enabled"].as_bool().unwrap_or(false) {
+        return (vec![], vec![]);
+    }
+    let when = crate::engine::now();
+    let data = xml_build(serial, result, jobs, app, when);
+    let name = xml_file_name(serial, when);
+    let (mut out, mut errs) = (vec![], vec![]);
+    let mut seen: Vec<String> = vec![];
+    for key in ["pickup_folder", "archive_folder"] {
+        let folder = cfg[key].as_str().unwrap_or("").trim().to_string();
+        if folder.is_empty() {
+            continue;
+        }
+        let norm = folder.to_lowercase().replace('/', "\\").trim_end_matches('\\').to_string();
+        if seen.contains(&norm) {
+            continue; // one folder chosen twice: one file
+        }
+        seen.push(norm);
+        match xml_write_atomic(Path::new(&folder), &name, &data) {
+            Ok(p) => out.push(p),
+            Err(e) => errs.push(format!("{}: {}", folder, e)),
+        }
+    }
+    if seen.is_empty() {
+        errs.push("no folder chosen for the XML files (Settings > XML)".into());
+    }
+    (out, errs)
+}
+
+/// XML files in the archive older than keep_days (never fewer than three
+/// months) deleted. Only .xml files directly in the folder are touched.
+pub fn xml_purge(folder: &str, keep_days: u64) -> usize {
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return 0;
+    }
+    let keep = keep_days.max(XML_MIN_KEEP_DAYS);
+    let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(keep * 86400));
+    let Some(cutoff) = cutoff else { return 0 };
+    let Ok(rd) = std::fs::read_dir(folder) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if !(name.ends_with(".xml") || name.ends_with(".xml.part")) {
+            continue;
+        }
+        let old = e.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()).map(|t| t < cutoff).unwrap_or(false);
+        if old && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
 }

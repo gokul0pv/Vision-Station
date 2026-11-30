@@ -49,7 +49,52 @@ pub struct HistItem {
     pub sides: Vec<(String, Arc<Inspection>, Option<Arc<Vec<u8>>>, Vec<PathBuf>)>,
 }
 
+/// One scanned board through the application's sides, one picture each, in
+/// order (Settings > Barcode > One side at a time). A new barcode is refused
+/// until every side of this board is inspected; Undo takes the last side back.
+pub struct Board {
+    pub code: String,
+    pub sides: Vec<(usize, String)>, // the side's index in the application, its name
+    pub index: usize,                // the side waiting for its picture
+    pub taken: Vec<Option<BoardShot>>,
+    pub done: bool,
+    pub verdict: String,
+    pub xml: Vec<String>,
+    pub xml_errors: Vec<String>,
+}
+
+/// A side's picture taken for the board: what Undo takes back.
+pub struct BoardShot {
+    pub verdict: String,
+    pub seq: u64,
+    pub id: String,
+    pub folder: PathBuf,
+    pub pictures: Vec<PathBuf>,
+}
+
+impl Board {
+    fn json(&self, busy: bool) -> Value {
+        let steps: Vec<Value> = self.sides.iter().enumerate().map(|(k, (_, name))| {
+            let state = match &self.taken[k] {
+                Some(t) => if t.verdict == "PASS" { "pass" } else { "fail" },
+                None if k == self.index && busy => "busy",
+                None if k == self.index => "next",
+                None => "waiting",
+            };
+            json!({"name": name, "state": state})
+        }).collect();
+        json!({"code": self.code, "total": self.sides.len(), "index": self.index,
+               "taken": self.taken.iter().filter(|t| t.is_some()).count(), "done": self.done,
+               "verdict": if self.done { json!(self.verdict) } else { Value::Null },
+               "next": self.sides.get(self.index).map(|s| s.1.clone()),
+               "can_undo": !self.done && !busy && self.index > 0,
+               "undo_name": if self.index > 0 { json!(self.sides[self.index - 1].1) } else { Value::Null },
+               "steps": steps, "xml": self.xml, "xml_errors": self.xml_errors})
+    }
+}
+
 pub struct State {
+    pub board: Option<Board>,
     pub store: Store,
     pub open: Option<OpenApp>,
     pub continuous: bool,
@@ -124,7 +169,7 @@ pub fn new_app() -> App {
         st: Mutex::new(State {
             store, open: None, continuous: false, busy: false, seq: 0, total: 0, passed: 0, failed: 0,
             history: VecDeque::new(), last_cycle_ms: 0.0, barcode: None, barcode_note: String::new(), note: String::new(),
-            locked, jpeg: HashMap::new(),
+            locked, jpeg: HashMap::new(), board: None,
         }),
         changed: Condvar::new(),
         cams,
@@ -144,6 +189,19 @@ pub fn new_app() -> App {
 /// Make the settings take effect: light, line interface, barcode scanner, cameras.
 fn apply_settings(app: &App) {
     let s = app.settings.lock().unwrap().clone();
+    // XML archive: files past their keep time deleted now and every six hours
+    station::xml_purge(s["xml"]["archive_folder"].as_str().unwrap_or(""), s["xml"]["keep_days"].as_u64().unwrap_or(90));
+    {
+        static PURGE: std::sync::Once = std::sync::Once::new();
+        let a = app.clone();
+        PURGE.call_once(move || {
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(6 * 3600));
+                let x = a.settings.lock().unwrap()["xml"].clone();
+                station::xml_purge(x["archive_folder"].as_str().unwrap_or(""), x["keep_days"].as_u64().unwrap_or(90));
+            });
+        });
+    }
     {
         let a = app.clone();
         let light = s["light"].clone();
@@ -199,12 +257,39 @@ fn apply_settings(app: &App) {
 /// (with auto run) the inspection started.
 pub fn scan(app: &App, raw: &str) -> Result<Value, String> {
     let cfg = app.settings.lock().unwrap()["barcode"].clone();
+    // this board is not finished: its next side waits, not a new board
+    {
+        let mut st = app.st.lock().unwrap();
+        if let Some(b) = st.board.as_ref().filter(|b| !b.done) {
+            let why = format!("board {} is not finished - {} of {} pictures taken{}", b.code,
+                              b.taken.iter().filter(|t| t.is_some()).count(), b.sides.len(),
+                              b.sides.get(b.index).map(|x| format!(", {} next", x.1)).unwrap_or_default());
+            st.barcode_note = format!("{} not taken: {}", station::barcode_clean(raw), why);
+            st.seq += 1;
+            drop(st);
+            app.changed.notify_all();
+            return Ok(json!({"ok": false, "why": why}));
+        }
+    }
     match station::barcode_check(&cfg, raw) {
         Ok(code) => {
             {
                 let mut st = app.st.lock().unwrap();
                 st.barcode = Some(code.clone());
                 st.barcode_note = format!("{} scanned", code);
+                let one_by_one = cfg["one_job_at_a_time"].as_bool().unwrap_or(true) && !st.continuous;
+                st.board = None;
+                if one_by_one {
+                    if let Some(o) = st.open.as_ref() {
+                        let sides: Vec<(usize, String)> = o.sides.iter().enumerate().map(|(i, x)| (i, x.project.name.clone())).collect();
+                        let n = sides.len();
+                        if n > 0 {
+                            st.barcode_note = format!("{} - {} side{} to take", code, n, if n == 1 { "" } else { "s" });
+                            st.board = Some(Board { code: code.clone(), sides, index: 0, taken: (0..n).map(|_| None).collect(),
+                                                    done: false, verdict: String::new(), xml: vec![], xml_errors: vec![] });
+                        }
+                    }
+                }
                 st.seq += 1;
             }
             app.changed.notify_all();
@@ -316,13 +401,24 @@ pub fn run_once(app: &App, only: Option<usize>) -> Result<Value, String> {
     let t0 = Instant::now();
     let settings = app.settings.lock().unwrap().clone();
     let gate = settings["barcode"]["enabled"].as_bool().unwrap_or(false);
-    let (jobs, barcode, app_name) = {
+    let mut only = only;
+    let (jobs, barcode, app_name, board_pos) = {
         let mut st = app.st.lock().unwrap();
         if st.busy {
             return Err("an inspection is already running".into());
         }
         if gate && st.barcode.is_none() {
             return Err("scan the part's barcode first".into());
+        }
+        // a board being taken: Run (Space, F5, Capture) takes the side it is on,
+        // and only that side -- a picture never goes to another side
+        let mut board_pos = None;
+        if let Some(b) = st.board.as_ref().filter(|b| !b.done && gate) {
+            let (want, _) = b.sides[b.index].clone();
+            if only.is_none() || only == Some(want) {
+                only = Some(want);
+                board_pos = Some(b.index);
+            }
         }
         let barcode = st.barcode.clone();
         let Some(open) = st.open.as_mut() else { return Err("no application open".into()) };
@@ -344,7 +440,7 @@ pub fn run_once(app: &App, only: Option<usize>) -> Result<Value, String> {
             v.push((i, s.project.clone(), want));
         }
         st.busy = true;
-        (v, barcode, name)
+        (v, barcode, name, board_pos)
     };
     // pictures: each camera grabbed once even when several sides read it,
     // with the light on for the picture
@@ -430,9 +526,11 @@ pub fn run_once(app: &App, only: Option<usize>) -> Result<Value, String> {
     let mut overall = "PASS";
     let mut per = vec![];
     let mut hist_sides = vec![];
+    let mut shot: Option<(String, PathBuf, Vec<PathBuf>)> = None;
     for ((i, img, r), (thumb, paths)) in out.into_iter().zip(extra) {
         let s = &mut open.sides[i];
         engine::log_result(&s.project.folder, &r, &paths, code_now.as_deref());
+        shot = Some((r.id.clone(), s.project.folder.clone(), paths.clone()));
         match r.verdict.as_str() {
             "FAIL" | "ERROR" => overall = "FAIL",
             "WARN" if overall == "PASS" => overall = "WARN",
@@ -457,11 +555,48 @@ pub fn run_once(app: &App, only: Option<usize>) -> Result<Value, String> {
     while st.history.len() > HISTORY {
         st.history.pop_front();
     }
-    if gate {
+    // the board's side taken: the next side waits, or the board is done
+    let mut finished: Option<(String, String, Vec<(String, String)>)> = None;
+    if let (Some(pos), Some((id, folder, pictures))) = (board_pos, shot) {
+        if let Some(b) = st.board.as_mut().filter(|b| !b.done && b.index == pos) {
+            b.taken[pos] = Some(BoardShot { verdict: overall.into(), seq, id, folder, pictures });
+            b.index += 1;
+            if b.index >= b.sides.len() {
+                b.done = true;
+                b.verdict = if b.taken.iter().all(|t| t.as_ref().map(|t| t.verdict == "PASS").unwrap_or(false)) { "PASS" } else { "FAIL" }.into();
+                let jobs = b.sides.iter().zip(&b.taken).map(|((_, n), t)| (n.clone(), t.as_ref().map(|t| t.verdict.clone()).unwrap_or_default())).collect();
+                finished = Some((b.code.clone(), b.verdict.clone(), jobs));
+            }
+        }
+    }
+    let board_open = st.board.as_ref().map(|b| !b.done).unwrap_or(false);
+    if gate && board_open {
+        let b = st.board.as_ref().unwrap();
+        st.barcode_note = format!("{}: {} of {} taken - place it for {} and press Capture", b.code,
+                                  b.index, b.sides.len(), b.sides[b.index].1);
+    } else if gate {
         st.barcode = None; // one scan, one part
-        st.barcode_note = "scan the next part".into();
+        st.barcode_note = match &finished {
+            Some((code, v, _)) => format!("{} {} - scan the next board", code, if v == "PASS" { "ACCEPT" } else { "REJECT" }),
+            None => "scan the next part".into(),
+        };
     }
     drop(st);
+    if let Some((code, verdict, jobs)) = finished {
+        // the board's XML (Settings > XML): never stops the line
+        let xcfg = settings["xml"].clone();
+        let (paths, errs) = station::xml_write(&xcfg, &code, &verdict, &jobs, &app_name);
+        station::xml_purge(xcfg["archive_folder"].as_str().unwrap_or(""), xcfg["keep_days"].as_u64().unwrap_or(90));
+        let mut st = app.st.lock().unwrap();
+        if let Some(b) = st.board.as_mut() {
+            b.xml = paths.iter().map(|p| p.display().to_string()).collect();
+            b.xml_errors = errs.clone();
+        }
+        if !errs.is_empty() && xcfg["enabled"].as_bool().unwrap_or(false) {
+            st.note = format!("XML not written: {}", errs.join("; "));
+        }
+        st.seq += 1;
+    }
     app.changed.notify_all();
     if settings["line"]["broadcast"].as_bool().unwrap_or(false) {
         let lines = results_lines(app, only);
@@ -583,6 +718,7 @@ fn state_json(app: &App) -> Value {
         "continuous": st.continuous, "busy": st.busy, "seq": st.seq,
         "counts": {"total": st.total, "pass": st.passed, "fail": st.failed},
         "cycle_ms": st.last_cycle_ms, "barcode": st.barcode, "barcode_note": st.barcode_note, "note": st.note,
+        "board": st.board.as_ref().map(|b| b.json(st.busy)),
         "barcode_rule": if settings["barcode"]["enabled"].as_bool().unwrap_or(false) { json!(station::barcode_rule(&settings["barcode"])) } else { Value::Null },
         "barcode_keyboard": settings["barcode"]["enabled"].as_bool().unwrap_or(false) && settings["barcode"]["source"].as_str() != Some("serial"),
         "locked": st.locked, "operator": settings["operator"]["enabled"],
@@ -603,6 +739,7 @@ fn results_json(app: &App) -> Value {
     json!({"seq": st.seq, "continuous": st.continuous, "busy": st.busy, "cycle_ms": st.last_cycle_ms,
            "counts": {"total": st.total, "pass": st.passed, "fail": st.failed},
            "barcode": st.barcode, "barcode_note": st.barcode_note, "locked": st.locked,
+           "board": st.board.as_ref().map(|b| b.json(st.busy)),
            "history": hist, "sides": sides})
 }
 
@@ -1053,6 +1190,7 @@ fn memory() -> (f64, f64) {
 pub fn open_app(app: &App, id: &str) -> Result<(), String> {
     let mut st = app.st.lock().unwrap();
     let a = st.store.open(id)?;
+    st.board = None;
     st.open = Some(OpenApp {
         id: a.id, name: a.name, folder: a.folder, single: a.single,
         sides: a.sides.into_iter().map(side_from).collect(),
@@ -1186,6 +1324,7 @@ fn api(app: &App, method: &Method, path: &str, query: &HashMap<String, String>, 
         (Method::Post, "/api/close") => {
             let mut st = app.st.lock().unwrap();
             st.open = None;
+            st.board = None;
             st.continuous = false;
             st.jpeg.clear();
             st.history.clear();
@@ -1243,6 +1382,68 @@ fn api(app: &App, method: &Method, path: &str, query: &HashMap<String, String>, 
             let id = app.st.lock().unwrap().open.as_ref().map(|o| o.id.clone()).unwrap_or_default();
             open_app(app, &id)?;
             Ok(state_json(app))
+        }
+        (Method::Post, "/api/board/undo") => {
+            // the board was placed the wrong way for the last side: its picture,
+            // log line and count taken back; the sides before it kept
+            let back = {
+                let mut st = app.st.lock().unwrap();
+                if st.busy {
+                    return Err("still inspecting - wait for this side's result".into());
+                }
+                let Some(b) = st.board.as_mut().filter(|b| !b.done && b.index > 0) else { return Err("nothing to undo".into()) };
+                b.index -= 1;
+                let pos = b.index;
+                let side_i = b.sides[pos].0;
+                let name = b.sides[pos].1.clone();
+                let code = b.code.clone();
+                let Some(t) = b.taken[pos].take() else { return Err("nothing to undo".into()) };
+                st.history.retain(|h| h.seq != t.seq);
+                st.total = st.total.saturating_sub(1);
+                if t.verdict == "FAIL" || t.verdict == "ERROR" { st.failed = st.failed.saturating_sub(1) } else { st.passed = st.passed.saturating_sub(1) }
+                if let Some(o) = st.open.as_mut() {
+                    if let Some(sd) = o.sides.get_mut(side_i) {
+                        if sd.last.as_ref().map(|r| r.id == t.id).unwrap_or(false) {
+                            sd.last = None;
+                        }
+                    }
+                }
+                st.barcode_note = format!("{}: {} taken back - place it for {} and press Capture", code, name, name);
+                st.seq += 1;
+                t
+            };
+            app.changed.notify_all();
+            engine::remove_logged(&back.folder, &back.id);
+            // the pictures may still be in the writer's queue: deleted once written
+            let pics = back.pictures.clone();
+            std::thread::spawn(move || {
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    for p in &pics {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    if pics.iter().all(|p| !p.exists()) {
+                        break;
+                    }
+                }
+            });
+            Ok(results_json(app))
+        }
+        (Method::Post, "/api/board/cancel") => {
+            // the board stopped: its pictures kept, no XML, the next barcode taken
+            {
+                let mut st = app.st.lock().unwrap();
+                if st.busy {
+                    return Err("still inspecting".into());
+                }
+                let code = st.board.as_ref().map(|b| b.code.clone()).unwrap_or_default();
+                st.board = None;
+                st.barcode = None;
+                st.barcode_note = format!("board {} cancelled - scan the next board", code);
+                st.seq += 1;
+            }
+            app.changed.notify_all();
+            Ok(results_json(app))
         }
         (Method::Post, "/api/run") => {
             let only = {
@@ -1677,6 +1878,7 @@ fn api(app: &App, method: &Method, path: &str, query: &HashMap<String, String>, 
                 "line" => &["enabled", "port"],
                 "light" => &["enabled", "port", "channels", "job_levels"],
                 "barcode" => &["source", "port", "baud", "folder"],
+                "xml" => &["pickup_folder", "archive_folder"],
                 "cameras" => &[],
                 _ => return Err(format!("no defaults for '{}'", sec)),
             };
@@ -2269,12 +2471,7 @@ const APP_JS: &str = include_str!("../ui/app.js");
 const APP_CSS: &str = include_str!("../ui/app.css");
 const SCHEMA: &str = include_str!("../ui/schema.json");
 const ICON: &str = include_str!("../ui/icon.svg");
-const FONTS: &[(&str, &[u8])] = &[
-    ("Inter-Regular.ttf", include_bytes!("../ui/fonts/Inter-Regular.ttf")),
-    ("Inter-Medium.ttf", include_bytes!("../ui/fonts/Inter-Medium.ttf")),
-    ("Inter-SemiBold.ttf", include_bytes!("../ui/fonts/Inter-SemiBold.ttf")),
-    ("Inter-Bold.ttf", include_bytes!("../ui/fonts/Inter-Bold.ttf")),
-];
+// the interface uses Windows 11's own Segoe UI Variable and Segoe Fluent Icons
 
 fn ui_file(name: &str) -> Option<(String, &'static str)> {
     let (embedded, ct) = match name {
@@ -2365,12 +2562,6 @@ fn handle(app: &App, mut req: Request) {
         if let Some((body, ct)) = ui_file(&path) {
             let _ = req.respond(Response::from_string(body).with_header(header("Content-Type", ct)).with_header(header("Cache-Control", "no-cache")));
             return;
-        }
-        if let Some(f) = path.strip_prefix("/fonts/") {
-            if let Some((_, b)) = FONTS.iter().find(|x| x.0 == f) {
-                let _ = req.respond(Response::from_data(b.to_vec()).with_header(header("Content-Type", "font/ttf")).with_header(header("Cache-Control", "max-age=31536000")));
-                return;
-            }
         }
         if let Some(rest) = path.strip_prefix("/img/hist/") {
             // /img/hist/<seq>/<side>.jpg
