@@ -13,7 +13,7 @@ import math
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QImage, QPainter,
                            QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
@@ -1137,17 +1137,29 @@ class _RoundCorners(QWidget):
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
 
+    # what the picture can sit on, and the corner radius each is drawn with
+    # (design.py: QFrame#tile 22, #dockCard 22, #card/#panel/#formGroup 18)
+    HOLDERS = {"tile": 22, "dockCard": 22, "card": 18, "panel": 18, "formGroup": 18}
+
     def paintEvent(self, _e):
-        # the colour of what the picture sits on: a card, or the page
+        """The wedges outside the picture's rounded corners, painted with what
+        is really there: the card's colour inside the card's own rounded
+        edge, the page's outside it. One colour for both left a square of
+        card colour poking past the card's corner."""
         try:
-            from vision_station.ui import theme
-            key, w = "bg", self.parentWidget()
+            from vision_station.ui import glass, theme
+            holder, w = None, self.parentWidget()
             while w is not None:
-                if w.objectName() in ("tile", "dockCard", "card", "panel", "formGroup"):
-                    key = "layer"
+                if w.objectName() in self.HOLDERS:
+                    holder = w
                     break
                 w = w.parentWidget()
-            col = QColor(theme.color(key))
+
+            def stack(key):
+                # under glass a surface is the window's tint plus its own fill
+                return glass.under(key) if glass.enabled() else [QColor(theme.color(key))]
+            page = stack("bg")
+            card = stack("layer") if holder is not None else page
         except Exception:
             return
         r = QRectF(self.rect())
@@ -1155,9 +1167,24 @@ class _RoundCorners(QWidget):
         outer.addRect(r)
         inner = QPainterPath()
         inner.addRoundedRect(r, self.RADIUS, self.RADIUS)
+        wedge = outer.subtracted(inner)
+        parts = [(wedge, card)]
+        if holder is not None:
+            at = self.mapFrom(holder, QPoint(0, 0))
+            rad = self.HOLDERS[holder.objectName()]
+            shape = QPainterPath()
+            shape.addRoundedRect(QRectF(at.x(), at.y(), holder.width(), holder.height()), rad, rad)
+            parts = [(wedge.intersected(shape), card), (wedge.subtracted(shape), page)]
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.fillPath(outer.subtracted(inner), col)
+        for path, cols in parts:
+            if path.isEmpty():
+                continue
+            p.setCompositionMode(QPainter.CompositionMode_Source)   # replace the picture there
+            p.fillPath(path, cols[0])
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            for c in cols[1:]:
+                p.fillPath(path, c)
         p.end()
 
 

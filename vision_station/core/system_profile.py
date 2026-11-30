@@ -77,6 +77,17 @@ def _memory_gb():
 
 def _cpu_name():
     if sys.platform == "win32":
+        # the registry has it at once; PowerShell took 1.3 s, and the first
+        # opening of Settings waited for it
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                name = str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+            if name:
+                return " ".join(name.split())
+        except OSError:
+            pass
         out = _run(["powershell", "-NoProfile", "-Command",
                     "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name"])
         if out.strip():

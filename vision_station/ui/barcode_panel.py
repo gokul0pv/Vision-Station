@@ -87,6 +87,12 @@ class BarcodeForm(QWidget):
         self.auto_run = make_switch(True)
         g.add_row("Inspect as soon as a valid code is scanned", self.auto_run,
                   help="Off: a valid scan waits for Run (F5) or the line's trigger")
+        self.one_by_one = make_switch(True)
+        g.add_row("One job at a time", self.one_by_one,
+                  help="An application with several jobs: a scan starts the board, each "
+                       "job's picture is taken in turn (Capture or F5), with Undo for a "
+                       "board placed the wrong way. The next barcode is taken only when "
+                       "every job of this board is inspected.")
         self.source = QComboBox()
         self.source.addItem("USB scanner (keyboard)", "keyboard")
         self.source.addItem("Serial port (COM)", "serial")
@@ -122,7 +128,7 @@ class BarcodeForm(QWidget):
         for w in (self.prefix, self.trial, self.folder):
             w.textChanged.connect(self._update)
         self.length.valueChanged.connect(self._update)
-        for w in (self.enabled, self.match_case, self.auto_run):
+        for w in (self.enabled, self.match_case, self.auto_run, self.one_by_one):
             w.toggled.connect(self._update)
         self.source.currentIndexChanged.connect(self._update)
         self.show_values(rules.DEFAULTS)
@@ -135,6 +141,7 @@ class BarcodeForm(QWidget):
         self.length.setValue(int(cfg["length"] or 0))
         self.match_case.setChecked(bool(cfg["match_case"]))
         self.auto_run.setChecked(bool(cfg["auto_run"]))
+        self.one_by_one.setChecked(bool(cfg.get("one_job_at_a_time", True)))
         i = self.source.findData(cfg["source"])
         self.source.setCurrentIndex(max(0, i))
         self.port.setCurrentText(str(cfg["port"] or ""))
@@ -149,6 +156,7 @@ class BarcodeForm(QWidget):
                 "length": int(self.length.value()),
                 "match_case": self.match_case.isChecked(),
                 "auto_run": self.auto_run.isChecked(),
+                "one_job_at_a_time": self.one_by_one.isChecked(),
                 "source": self.source.currentData(),
                 "port": self.port.currentText().strip(),
                 "baud": int(self.baud.currentData() or 9600),
@@ -164,7 +172,8 @@ class BarcodeForm(QWidget):
     def _update(self, *_a):
         v = self.values()
         on = v["enabled"]
-        for w in (self.prefix, self.length, self.match_case, self.auto_run, self.source,
+        for w in (self.prefix, self.length, self.match_case, self.auto_run, self.one_by_one,
+                  self.source,
                   self.port, self.baud, self.folder, self.trial):
             w.setEnabled(on)
         self.portRow.setVisible(v["source"] == "serial")
@@ -177,11 +186,13 @@ class BarcodeForm(QWidget):
         else:
             self.trialResult.setText("Rule: %s" % rules.describe(v))
             theme.set_tone(self.trialResult, "idle")
-        root = v["folder"] or self.results_folder
+        from vision_station.core.result_images import day_folder
+        root = self.results_folder
         self.whereLabel.setText(
-            "Each part's pictures go in a folder named after its barcode, e.g. %s" %
-            os.path.join(root or "<the results folder>",
-                         (v["prefix"] or "CODE") + "...") if on else "")
+            ("Each part's pictures go in a folder named after its barcode, e.g. %s" %
+             os.path.join(root, day_folder(), (v["prefix"] or "CODE") + "...")) if on and root
+            else "No result pictures are kept: choose a folder in Settings > Results"
+            if on else "")
         self.changed.emit()
 
 
@@ -250,13 +261,20 @@ class BarcodeBar(QFrame):
         self.field.setObjectName("barcodeField")
         self.field.setPlaceholderText("Scan the part's barcode")
         self.field.setClearButtonEnabled(True)
-        self.field.setMinimumWidth(260)
+        self.field.setMinimumWidth(160)
         self.field.returnPressed.connect(self._enter)
         self.state = QLabel("")
         self.state.setObjectName("barcodeState")
         self.state.setProperty("badge", True)
         self.rule = QLabel("")
         self.rule.setObjectName("secondary")
+        # the window made narrow: the state and the rule give way, rather
+        # than pushing the bar (and the Capture buttons) off the right edge
+        from PySide6.QtWidgets import QSizePolicy
+        self.rule.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.rule.setMinimumWidth(0)
+        self.state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.state.setMinimumWidth(120)
         self.where = QToolButton()
         self.where.setObjectName("linkButton")
         self.where.setAutoRaise(True)
@@ -266,15 +284,16 @@ class BarcodeBar(QFrame):
         self._folder = ""
         gear = QToolButton()
         gear.setIcon(icons.icon("gear"))
+        gear.setProperty("vsIcon", "gear")      # redrawn in a new theme's ink
         gear.setAutoRaise(True)
         gear.setToolTip("Barcode rule and scanner...")
         gear.clicked.connect(self.settingsRequested)
         self.gear = gear
         h.addWidget(ic)
         h.addWidget(cap)
-        h.addWidget(self.field, 2)
-        h.addWidget(self.state)
-        h.addWidget(self.rule, 1)
+        h.addWidget(self.field, 3)
+        h.addWidget(self.state, 3)
+        h.addWidget(self.rule, 2)
         h.addWidget(self.where)
         h.addWidget(gear)
         self.waiting("")
@@ -291,9 +310,11 @@ class BarcodeBar(QFrame):
 
     def set_rule(self, cfg):
         self.rule.setText("Rule: %s" % rules.describe(cfg))
+        self.rule.setToolTip(self.rule.text())
 
     def _say(self, text, tone):
         self.state.setText(text)
+        self.state.setToolTip(text)         # whole, when the bar is too narrow for it
         theme.set_tone(self.state, tone)
 
     def waiting(self, note=""):
@@ -393,3 +414,198 @@ class SerialScanner(QObject):
         code = rules.clean(raw.decode("latin-1", "replace"))
         if code:
             self.scanned.emit(code)
+
+
+class Spinner(QWidget):
+    """The 'working' circle: turns while a board is being taken."""
+
+    def __init__(self, parent=None, size=34):
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._tick)
+        self._tone = "idle"
+
+    def _tick(self):
+        self._angle = (self._angle + 12) % 360
+        self.update()
+
+    def spin(self, on, tone="idle"):
+        self._tone = tone
+        if on and not self._timer.isActive():
+            self._timer.start()
+        elif not on:
+            self._timer.stop()
+            self._angle = 0
+        self.update()
+
+    def spinning(self):
+        return self._timer.isActive()
+
+    def paintEvent(self, _e):
+        from PySide6.QtGui import QColor, QPainter, QPen
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect().adjusted(4, 4, -4, -4)
+        p.setPen(QPen(QColor(theme.color("stroke")), 4))
+        p.drawEllipse(r)
+        from vision_station.ui.design import STATUS
+        ink = STATUS[self._tone] if self._tone in ("pass", "fail") else theme.color("accent")
+        pen = QPen(QColor(ink), 4)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        if self._timer.isActive():
+            p.drawArc(r, -self._angle * 16, 100 * 16)
+        else:
+            p.drawArc(r, 90 * 16, -360 * 16)      # a full ring: finished
+        p.end()
+
+
+class BoardPanel(QFrame):
+    """One scanned board through the application's jobs, one picture each
+    (core/board_cycle.py): the board's code, how many pictures are taken,
+    the job whose picture is next, each job's state, and Capture, Undo and
+    Cancel. Shown under the barcode bar while barcodes are checked."""
+    captureRequested = Signal()
+    undoRequested = Signal()
+    cancelRequested = Signal()
+
+    TONE = {"pass": "pass", "fail": "fail", "busy": "warn", "next": "warn", "waiting": "idle"}
+    MARK = {"pass": "✓", "fail": "✗", "busy": "●", "next": "▶",
+            "waiting": "○"}
+    SAYS = {"pass": "inspected - ACCEPT", "fail": "inspected - REJECT",
+            "busy": "being inspected", "next": "next picture", "waiting": "waiting"}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("boardPanel")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setProperty("tone", "idle")
+        from PySide6.QtWidgets import QProgressBar
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(14, 10, 14, 10)
+        outer.setSpacing(14)
+        self.spinner = Spinner(self)
+        outer.addWidget(self.spinner, 0, Qt.AlignVCenter)
+        mid = QVBoxLayout()
+        mid.setSpacing(4)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        self.title = QLabel("")
+        self.title.setObjectName("boardTitle")
+        self.count = QLabel("")
+        self.count.setObjectName("boardCount")
+        top.addWidget(self.title)
+        top.addStretch(1)
+        top.addWidget(self.count)
+        mid.addLayout(top)
+        self.next = QLabel("")
+        self.next.setObjectName("boardNext")
+        self.next.setWordWrap(True)
+        from PySide6.QtWidgets import QSizePolicy
+        self.next.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.next.setMinimumWidth(120)
+        mid.addWidget(self.next)
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(6)
+        mid.addWidget(self.progress)
+        self.chips = QHBoxLayout()
+        self.chips.setSpacing(6)
+        self._chips = {}
+        chipRow = QHBoxLayout()
+        chipRow.addLayout(self.chips)
+        chipRow.addStretch(1)
+        mid.addLayout(chipRow)
+        outer.addLayout(mid, 1)
+        btns = QVBoxLayout()
+        btns.setSpacing(6)
+        self.captureBtn = QPushButton("Capture")
+        self.captureBtn.setObjectName("primaryButton")
+        self.captureBtn.setIcon(icons.icon("run"))
+        self.captureBtn.setToolTip("Take this job's picture and inspect it (F5)")
+        self.captureBtn.setMinimumWidth(170)
+        self.captureBtn.clicked.connect(self.captureRequested)
+        self.undoBtn = QPushButton("Undo last job")
+        self.undoBtn.setToolTip("The board was placed the wrong way: delete the last job's "
+                                "picture and result, and take that job again")
+        self.undoBtn.clicked.connect(self.undoRequested)
+        self.cancelBtn = QPushButton("Cancel board")
+        self.cancelBtn.setToolTip("Stop this board without finishing it: no XML is written, "
+                                  "and the next barcode can be scanned")
+        self.cancelBtn.clicked.connect(self.cancelRequested)
+        for b in (self.captureBtn, self.undoBtn, self.cancelBtn):
+            b.setAutoDefault(False)
+            b.setFocusPolicy(Qt.NoFocus)      # scanner keys keep going to the barcode bar
+            btns.addWidget(b)
+        outer.addLayout(btns)
+        self.hide()
+
+    def _set_chips(self, cycle):
+        if [j["pid"] for j in cycle.jobs] != list(self._chips):
+            while self.chips.count():
+                w = self.chips.takeAt(0).widget()
+                if w is not None:
+                    w.deleteLater()
+            self._chips = {}
+            for j in cycle.jobs:
+                c = QLabel()
+                c.setProperty("badge", True)
+                self.chips.addWidget(c)
+                self._chips[j["pid"]] = c
+        for i, j in enumerate(cycle.jobs):
+            st = cycle.state_of(j["pid"])
+            c = self._chips[j["pid"]]
+            c.setText("%s %d. %s" % (self.MARK[st], i + 1, j["name"]))
+            c.setToolTip(self.SAYS[st])
+            theme.set_tone(c, self.TONE[st])
+
+    def show_cycle(self, cycle, busy=False):
+        """The board as it is now. busy: an inspection is running."""
+        n, k = cycle.total, cycle.taken
+        self.title.setText("Board %s" % cycle.code)
+        self.count.setText("Pictures %d / %d" % (k, n))
+        self.progress.setRange(0, max(1, n))
+        self.progress.setValue(k)
+        self._set_chips(cycle)
+        cur = cycle.current()
+        if cycle.done:
+            v = cycle.verdict()
+            tone = "pass" if v == "PASS" else "fail"
+            bad = [j["name"] for j in cycle.jobs if cycle.state_of(j["pid"]) == "fail"]
+            self.next.setText("ACCEPT  -  every job passed" if v == "PASS" else
+                              "REJECT  -  rejected: %s" % ", ".join(bad))
+            theme.set_tone(self, tone)
+            self.spinner.spin(False, tone)
+            self.count.setText("Pictures %d / %d  -  scan the next board" % (n, n))
+        elif cycle.busy:
+            self.next.setText("Job %d of %d: %s  -  taking the picture and inspecting..." % (
+                cycle.index + 1, n, cycle.name_of(cycle.capturing)))
+            theme.set_tone(self, "idle")
+            self.spinner.spin(True)
+        else:
+            self.next.setText("Job %d of %d: %s  -  place the board for this job, "
+                              "then Capture" % (cycle.index + 1, n, cur["name"]))
+            theme.set_tone(self, "idle")
+            self.spinner.spin(True)
+        open_ = not cycle.done
+        self.captureBtn.setText("Capture %s" % cur["name"] if cur is not None else "Capture")
+        self.captureBtn.setEnabled(open_ and not cycle.busy and not busy)
+        can_undo = cycle.can_undo() and not busy
+        self.undoBtn.setEnabled(can_undo)
+        self.undoBtn.setText("Undo %s" % cycle.jobs[cycle.index - 1]["name"]
+                             if cycle.can_undo() else "Undo last job")
+        self.cancelBtn.setEnabled(open_ and not cycle.busy)
+        for b in (self.captureBtn, self.undoBtn, self.cancelBtn):
+            b.setVisible(open_)
+        self.show()
+
+    def cancelled(self, code):
+        self.spinner.spin(False)
+        self.title.setText("Board %s" % code)
+        self.next.setText("Board %s cancelled  -  scan the next board" % code)
+        theme.set_tone(self, "idle")
+        for b in (self.captureBtn, self.undoBtn, self.cancelBtn):
+            b.setVisible(False)

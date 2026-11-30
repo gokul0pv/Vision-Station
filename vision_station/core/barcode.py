@@ -21,6 +21,9 @@ DEFAULTS = {
     "length": 0,             # the code's length in characters (0 = any length)
     "match_case": False,     # "fic" counts as "FIC" unless switched on
     "auto_run": True,        # a valid scan starts the inspection at once
+    # an application with several jobs: one board, one picture per job in
+    # order, the next barcode only when every job is inspected (board_cycle)
+    "one_job_at_a_time": True,
     "source": "keyboard",    # "keyboard" (USB scanner typing) or "serial"
     "port": "",              # serial: COM3...
     "baud": 9600,

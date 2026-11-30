@@ -115,9 +115,18 @@ class ResultStore:
             # Drop the oldest so a stalled disk cannot back-pressure inspection.
             try:
                 self._q.get_nowait()
+                self._q.task_done()           # the dropped one counts as done
                 self._q.put_nowait(payload)
             except (queue.Empty, queue.Full):
                 pass
+            self._dropped += 1
+
+    def remove_run(self, run_uid):
+        """Delete a logged run by its result id (Undo). Queued behind the
+        writes, so a run still waiting to be written is removed after it is."""
+        try:
+            self._q.put(("remove", run_uid, None, None), timeout=2.0)
+        except queue.Full:
             self._dropped += 1
 
     def _want_image(self, result):
@@ -136,10 +145,18 @@ class ResultStore:
                 except queue.Empty:
                     continue
                 try:
+                    if result == "remove":           # Undo: a run taken back
+                        conn.execute("DELETE FROM tool_results WHERE run_id IN"
+                                     " (SELECT id FROM runs WHERE run_uid = ?)", (image,))
+                        conn.execute("DELETE FROM runs WHERE run_uid = ?", (image,))
+                        conn.commit()
+                        continue
                     self._write_one(conn, result, image, operator, saved)
                     self._written += 1
                 except Exception as e:            # logging must never kill the app
                     print("[results] write failed: %s" % e)
+                finally:
+                    self._q.task_done()           # flush() knows nothing is in flight
         finally:
             try:
                 conn.close()
@@ -207,12 +224,15 @@ class ResultStore:
             pass
 
     def flush(self, timeout=3.0):
-        """Wait for the queue to drain. Used before showing history or exiting."""
+        """Wait for the queue to drain. Used before showing history or exiting.
+        Nothing waiting, nothing being written: back at once. It slept 50 ms
+        and walked every archived picture each time History was shown -- on a
+        line PC with thousands of pictures, a freeze each time."""
         end = time.time() + timeout
-        while not self._q.empty() and time.time() < end:
-            time.sleep(0.02)
-        time.sleep(0.05)
-        self._prune_images()      # make the cap exact once the burst is over
+        while (not self._q.empty() or self._q.unfinished_tasks) and time.time() < end:
+            time.sleep(0.01)
+        if self._archived_since_prune:
+            self._prune_images()      # make the cap exact once the burst is over
 
     def close(self):
         self._stop.set()

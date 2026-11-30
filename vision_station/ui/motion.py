@@ -15,7 +15,7 @@ re-ordered by this module except through those calls:
     pages and views       fade in when a stack, a tab or a document switches
     menus, drop-down lists, tooltips   Qt's own fades, switched on
     lists and tables      scroll by pixels, not by whole rows
-Each animation is short (under a quarter of a second): an operator waiting
+Each animation is short (a fifth of a second at most): an operator waiting
 on a verdict never waits for an animation.
 """
 import os
@@ -24,11 +24,19 @@ import sys
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QPropertyAnimation,
                             QRect, Qt, QTimer, QVariantAnimation)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QGraphicsOpacityEffect,
-                               QMdiArea, QMenu, QStackedWidget, QTabWidget, QWidget)
+                               QMenu, QStackedWidget, QTabWidget, QWidget)
 
-FADE_MS = 200
-WINDOW_MS = 180
-GLIDE_MS = 380
+# Short and front-loaded: motion that follows the hand, never one the
+# operator waits for. (380 ms springs and 200 ms fades read as sluggish.)
+FADE_MS = 110
+WINDOW_MS = 100
+GLIDE_MS = 200
+SWITCH_MS = 150
+# An opacity fade renders the widget off-screen every frame. On a page of
+# camera pictures at 4K that is tens of milliseconds a frame -- the fade
+# stutters and the click feels slow -- so big pages and picture views switch
+# at once instead.
+FADE_MAX_AREA = 900 * 700
 
 _state = {"filter": None, "enabled": None}
 
@@ -61,8 +69,16 @@ def enabled():
 def spring():
     """The easing every glide uses: overshoots a little, then settles."""
     c = QEasingCurve(QEasingCurve.OutBack)
-    c.setOvershoot(1.15)
+    c.setOvershoot(0.6)
     return c
+
+
+def _heavy(widget):
+    """Too costly to fade: a large page, or one showing pictures."""
+    if widget.width() * widget.height() > FADE_MAX_AREA:
+        return True
+    from PySide6.QtWidgets import QGraphicsView
+    return widget.findChild(QGraphicsView) is not None
 
 
 def fade_in(widget, ms=FADE_MS):
@@ -72,7 +88,7 @@ def fade_in(widget, ms=FADE_MS):
     off-screen, which nothing should pay for once it is still."""
     if not enabled() or widget is None or not widget.isVisible() or widget.graphicsEffect():
         return
-    if widget.property("_vsFading"):
+    if widget.property("_vsFading") or _heavy(widget):
         return
     eff = QGraphicsOpacityEffect(widget)
     eff.setOpacity(0.0)
@@ -120,7 +136,7 @@ def glide(widget, rect, ms=GLIDE_MS):
     anim.setDuration(ms)
     anim.setStartValue(widget.geometry())
     anim.setEndValue(QRect(rect))
-    anim.setEasingCurve(spring())
+    anim.setEasingCurve(QEasingCurve.OutCubic)
     widget._vsGlide = anim
     anim.start()
 
@@ -137,9 +153,8 @@ class _Motion(QObject):
                 obj.currentChanged.connect(lambda _i, s=obj: fade_in(s.currentWidget()))
             elif isinstance(obj, QTabWidget):
                 obj.currentChanged.connect(lambda _i, s=obj: fade_in(s.currentWidget()))
-            elif isinstance(obj, QMdiArea):
-                obj.subWindowActivated.connect(
-                    lambda sub: sub is not None and fade_in(sub.widget()))
+            # documents (QMdiArea) are not faded: every click into one
+            # activates it, and the whole picture view faded again each time
             elif isinstance(obj, QAbstractItemView):
                 # scrolled by pixels: a long list glides instead of jumping a row
                 obj.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -170,8 +185,8 @@ def switch_animation(owner, update):
     """A 0..1 value animator for a painted control (the switch): returns
     start(target) -- call it with 0 or 1; update(value) is called each frame."""
     anim = QVariantAnimation(owner)
-    anim.setDuration(GLIDE_MS - 80)
-    anim.setEasingCurve(spring())
+    anim.setDuration(SWITCH_MS)
+    anim.setEasingCurve(QEasingCurve.OutCubic)
     anim.valueChanged.connect(lambda v: update(float(v)))
 
     def start(target, current):

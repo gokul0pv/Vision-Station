@@ -334,7 +334,20 @@ def icon(name, ink=None, accent=None, on=None):
         else:
             ic = _render(_svg(ACTIONS[name], ink, acc), state=QIcon.Off)
             _cache[key] = _render(_svg(ACTIONS[name], on, on), ic=ic, state=QIcon.On)
+    if ink == INK and accent is None:
+        NAMES[_cache[key].cacheKey()] = (name, on)
     return _cache[key]
+
+
+# QIcon.cacheKey() -> (name, on) of every icon made in the theme's ink: a
+# change of theme redraws them (main_window._reicon), even those given to
+# menu items that never recorded their name -- they kept the old ink, dim
+# grey on a dark menu.
+NAMES = {}
+
+
+def name_of(ic):
+    return NAMES.get(ic.cacheKey()) if ic is not None and not ic.isNull() else None
 
 
 def tool_icon(tool_type, ink=None):

@@ -538,6 +538,15 @@ QLineEdit#monoField { font-family: %(mono)s; }
 QFrame#barcodeBar QToolButton#linkButton { color: %(accent_text)s; border: 0; background: transparent; }
 QFrame#barcodeBar QToolButton#linkButton:hover { text-decoration: underline; }
 
+/* one scanned board through every job: progress, the job to place, Undo */
+QFrame#boardPanel { background: %(layer)s; border: 1px solid %(stroke)s; border-radius: 14px; }
+QFrame#boardPanel QLabel { background: transparent; }
+QFrame#boardPanel[tone="pass"] { border: 2px solid %(pass)s; }
+QFrame#boardPanel[tone="fail"] { border: 2px solid %(fail)s; }
+QLabel#boardTitle { font-weight: 600; font-size: %(t_callout)spt; color: %(text)s; }
+QLabel#boardNext { font-size: %(t_title3)spt; font-weight: 600; color: %(text)s; }
+QLabel#boardCount { font-size: %(t_callout)spt; color: %(text2)s; }
+
 /* a note floating over the picture, with its one action */
 QToolButton#noteAction { background: %(accent)s; color: %(on_accent)s; border: 0; border-radius: 12px;
                          padding: 4px 14px; font-weight: 600; }
@@ -667,6 +676,14 @@ def font(style="body", weight=None):
 # =====================================================================
 # 5. CONTROLS that Qt does not have
 # =====================================================================
+def _glass_on():
+    try:
+        from vision_station.ui import glass
+        return glass.enabled()
+    except Exception:
+        return False
+
+
 def _palette_now():
     try:
         from vision_station.ui import theme
@@ -799,17 +816,74 @@ class FormGroup:
 
     def _sep(self):
         QtCore, QtGui, QtWidgets = _qt()
+        s = None
         if self._count:
             s = QtWidgets.QFrame()
             s.setObjectName("formRowSep")
             s.setFixedHeight(1)
             self.rows.addWidget(s)
         self._count += 1
+        return s
+
+    # Controls made with a fixed width (a 300 px folder box, a 240 px list)
+    # set the page's narrowest width: a page wider than Settings was cut
+    # off at the right, switches half shown. They now keep that width as
+    # their most, and give way down to RELAX_MIN when the window is narrow.
+    RELAX_MIN = 120
+
+    @classmethod
+    def _relax(cls, item):
+        QtCore, QtGui, QtWidgets = _qt()
+        if isinstance(item, QtWidgets.QLayout):
+            for i in range(item.count()):
+                it = item.itemAt(i)
+                cls._relax(it.widget() or it.layout())
+            return
+        w = item
+        if not isinstance(w, (QtWidgets.QLineEdit, QtWidgets.QComboBox)):
+            return
+        fixed = w.minimumWidth() == w.maximumWidth() and w.minimumWidth() > cls.RELAX_MIN
+        if fixed:
+            most = w.maximumWidth()
+            w.setMinimumWidth(cls.RELAX_MIN)
+            w.setMaximumWidth(most)
+            pol = w.sizePolicy()
+            pol.setHorizontalPolicy(QtWidgets.QSizePolicy.Preferred)
+            w.setSizePolicy(pol)
+        elif isinstance(w, QtWidgets.QComboBox) and w.minimumWidth() == 0:
+            # a list as wide as its longest entry otherwise
+            w.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            w.setMinimumContentsLength(10)
+
+    @staticmethod
+    def _follow(watched, *others):
+        """others shown and hidden with watched: a row hidden by its page
+        takes its hairline (and its margins) with it -- they were left
+        behind as an empty band."""
+        QtCore, QtGui, QtWidgets = _qt()
+        others = [o for o in others if o is not None]
+        if not others:
+            return
+
+        class _F(QtCore.QObject):
+            def eventFilter(self, obj, e):
+                t = e.type()
+                if t in (QtCore.QEvent.ShowToParent, QtCore.QEvent.HideToParent):
+                    for o in others:
+                        o.setVisible(t == QtCore.QEvent.ShowToParent)
+                return False
+        f = _F(watched)
+        watched.installEventFilter(f)
+        hidden = (watched.testAttribute(QtCore.Qt.WA_WState_ExplicitShowHide)
+                  and watched.testAttribute(QtCore.Qt.WA_WState_Hidden))
+        if hidden:
+            for o in others:
+                o.setVisible(False)
 
     def add_row(self, label, control=None, help=""):
         """label on the left, control (a widget or a layout) on the right."""
         QtCore, QtGui, QtWidgets = _qt()
-        self._sep()
+        sep = self._sep()
         row = QtWidgets.QWidget()
         h = QtWidgets.QHBoxLayout(row)
         h.setContentsMargins(12, 7, 12, 7)
@@ -818,6 +892,8 @@ class FormGroup:
         text.setSpacing(1)
         lab = QtWidgets.QLabel(label)
         lab.setObjectName("rowLabel")
+        lab.setWordWrap(True)          # a long label wraps; it never widens the page
+        lab.setMinimumWidth(90)
         text.addWidget(lab)
         if help:
             hl = QtWidgets.QLabel(help)
@@ -825,26 +901,39 @@ class FormGroup:
             hl.setWordWrap(True)
             text.addWidget(hl)
         h.addLayout(text, 1)
+        if control is not None:
+            self._relax(control)
         if isinstance(control, QtWidgets.QLayout):
             h.addLayout(control)
         elif control is not None:
             h.addWidget(control, 0, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        tall = control is not None and (control.sizeHint().height() > 64)
+        if tall:
+            # beside a tall control (a colour picker) the label stays at the
+            # top, where its control starts -- not floating halfway down
+            h.setAlignment(text, QtCore.Qt.AlignTop)
         self.rows.addWidget(row)
+        self._follow(row, sep)
         row.label = lab
         return row
 
     def add_widget(self, widget):
         """A full-width row: a status line, a button bar, a grid."""
         QtCore, QtGui, QtWidgets = _qt()
-        self._sep()
+        sep = self._sep()
         wrap = QtWidgets.QWidget()
         h = QtWidgets.QHBoxLayout(wrap)
         h.setContentsMargins(12, 8, 12, 8)
+        self._relax(widget)
         if isinstance(widget, QtWidgets.QLayout):
             h.addLayout(widget)
         else:
+            if isinstance(widget, QtWidgets.QLabel):
+                widget.setWordWrap(True)   # long text wraps instead of widening the page
             h.addWidget(widget)
+            self._follow(widget, wrap, sep)
         self.rows.addWidget(wrap)
+        self._follow(wrap, sep)
         return wrap
 
 
@@ -893,6 +982,12 @@ def native_window(widget, t, dark):
         for attr in (20, 19):                      # immersive dark mode
             if setattr_(attr, 1 if dark else 0) == 0:
                 break
+        try:
+            from vision_station.ui import glass
+            if glass.live() and widget.property("_vsLive"):
+                return                             # live glass: the title bar is glass
+        except Exception:
+            pass
         solid = lambda c: c if c.startswith("#") else ("#2A2A2D" if dark else "#F5F5F7")
         setattr_(35, _colorref(solid(t["bg"])))    # caption colour
         setattr_(36, _colorref(solid(t["text"])))  # caption text

@@ -9,6 +9,8 @@ rows with the control on the right.
                      GigE network -- with ranges read from the camera
     Results          where each part's picture is saved, and what an exported
                      job file does with its results
+    XML              one XML file per scanned board (serial number, PASS/FAIL)
+                     in a pickup folder and an archive kept three months
     Line connection  the TCP/IP interface a PLC or robot uses
     Security         Operator Mode and the supervisor password
 
@@ -150,6 +152,8 @@ class Page(QScrollArea):
         super().__init__()
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.NoFrame)
+        # a settings page reads top to bottom: it never scrolls sideways
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.title = title
         body = QWidget()
         body.setObjectName("prefContent")
@@ -207,6 +211,14 @@ class GeneralPage(Page):
         self.appearance.setCurrentIndex(max(0, self.appearance.findData(cur)))
         g.add_row("Appearance", self.appearance)
         self.appearance.currentIndexChanged.connect(self._theme)
+        qb = dialog.qb
+        self.glass = make_switch(bool(qb.glass_on()) if qb is not None and
+                                 hasattr(qb, "glass_on") else False)
+        g.add_row("Frosted glass", self.glass,
+                  help="Windows 11's frosted glass: what is behind the window shows through, "
+                       "blurred live by Windows, as in its own Settings and Start menu. "
+                       "Picture views stay solid.")
+        self.glass.toggled.connect(self._glass)
 
         g = self.add(FormGroup("Working", footer="Advanced mode shows the engineering view: "
                                                  "menu bar, Toolbox, every tool and setting, "
@@ -287,6 +299,13 @@ class GeneralPage(Page):
         self.parallel.setChecked(False)
         self.useAdvanced.setChecked(False)
         self.modelSize.setCurrentIndex(self.modelSize.findData("small"))
+
+    def _glass(self, on):
+        qb = self.dlg.qb
+        if qb is not None and hasattr(qb, "set_glass"):
+            qb.set_glass(on)
+        elif self.dlg.qs is not None:
+            self.dlg.qs.setValue("glass", bool(on))
 
     def _theme(self):
         key = self.appearance.currentData()
@@ -1081,6 +1100,129 @@ class BarcodePage(Page):
                                                       if k in v}))
 
 
+# ---------------------------------------------------------------- XML
+class XmlPage(Page):
+    """Settings > XML: one XML file per scanned board -- its serial number
+    (the barcode) and PASS / FAIL -- once every job has its picture."""
+
+    def __init__(self, dialog):
+        super().__init__("XML", "An XML file for each board: its serial number and PASS "
+                                "or FAIL, written when every job has been inspected.")
+        from vision_station.core import xml_report
+        self.dlg = dialog
+        g = self.add(FormGroup("XML result files", footer=(
+            "Needs Settings > Barcode on: the scanned barcode is the serial number. "
+            "One file per board, written once every job of the application has its "
+            "picture inspected. PASS only when every job passed; any rejected job makes "
+            "the board FAIL. A cancelled board writes no file.")))
+        self.enabled = make_switch(False)
+        g.add_row("Write an XML file for each board", self.enabled)
+        self.example = QLabel("")
+        self.example.setObjectName("mono")
+        self.example.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        g.add_widget(self.example)
+
+        g = self.add(FormGroup("Company pickup folder", footer=(
+            "The company's system reads the XML files from here and deletes each one when "
+            "it has fetched it. Every file is written complete under a temporary name "
+            "and then renamed, so a half-written file is never picked up.")))
+        self.pickup = QLineEdit()
+        self.pickup.setPlaceholderText("Not written")
+        self.pickup.setFixedWidth(300)
+        b = QPushButton("Browse...")
+        b.clicked.connect(lambda: self._browse(self.pickup))
+        o = QPushButton("Show")
+        o.setToolTip("Open the folder in Explorer")
+        o.clicked.connect(lambda: self._open(self.pickup))
+        g.add_row("Folder", _row(self.pickup, b, o))
+
+        g = self.add(FormGroup("Archive folder on this PC", footer=(
+            "A copy of every XML file, kept at least three months; older files are deleted "
+            "automatically - when the application starts, after every board, and every six "
+            "hours while it runs. Only .xml files in this folder are ever deleted.")))
+        self.archive = QLineEdit()
+        self.archive.setPlaceholderText("Not kept")
+        self.archive.setFixedWidth(300)
+        b = QPushButton("Browse...")
+        b.clicked.connect(lambda: self._browse(self.archive))
+        o = QPushButton("Show")
+        o.setToolTip("Open the folder in Explorer")
+        o.clicked.connect(lambda: self._open(self.archive))
+        g.add_row("Folder", _row(self.archive, b, o))
+        self.keep = _ispin(3, 120, 1, suffix=" months", width=130)
+        g.add_row("Keep files for", self.keep, help="Three months at the least")
+        self.status = QLabel("")
+        self.status.setObjectName("statusLine")
+        self.status.setWordWrap(True)
+        g.add_widget(self.status)
+        self.enabled.toggled.connect(self._update)
+        self.pickup.textChanged.connect(self._update)
+        self.archive.textChanged.connect(self._update)
+        self.show_values(xml_report.load(dialog.qs))
+        self.finish()
+
+    def show_values(self, d):
+        from vision_station.core import xml_report
+        d = dict(xml_report.DEFAULTS, **(d or {}))
+        self.enabled.setChecked(bool(d.get("enabled")))
+        self.pickup.setText(d.get("pickup_folder") or "")
+        self.archive.setText(d.get("archive_folder") or "")
+        self.keep.setValue(max(3, round(int(d.get("keep_days") or 90) / 30.0)))
+        self._update()
+
+    def values(self):
+        return {"enabled": self.enabled.isChecked(),
+                "pickup_folder": self.pickup.text().strip(),
+                "archive_folder": self.archive.text().strip(),
+                "keep_days": int(self.keep.value()) * 30}
+
+    def _update(self, *_a):
+        from vision_station.core import xml_report
+        on = self.enabled.isChecked()
+        for w in (self.pickup, self.archive, self.keep):
+            w.setEnabled(on)
+        self.example.setText(xml_report.build("FIC12345678", "PASS").decode("utf-8").strip()
+                             .replace("&", "&amp;").replace("<", "&lt;")
+                             .replace(">", "&gt;").replace("\n", "<br>")
+                             .replace("  ", "&nbsp;&nbsp;"))
+        v = self.values()
+        if not on:
+            self.status.setText("")
+            theme.set_tone(self.status, "idle")
+        elif not v["pickup_folder"] and not v["archive_folder"]:
+            self.status.setText("Choose at least one folder - no XML is written without one.")
+            theme.set_tone(self.status, "warn")
+        else:
+            gate_on = False
+            if self.dlg.qs is not None:
+                from vision_station.core import barcode as rules
+                gate_on = rules.load(self.dlg.qs).get("enabled")
+            self.status.setText("" if gate_on else
+                                "Settings > Barcode is off: no board has a serial number, "
+                                "so no XML is written until it is on.")
+            theme.set_tone(self.status, "idle" if gate_on else "warn")
+
+    KEEPS = "the two folders"
+
+    def restore_defaults(self):
+        from vision_station.core import xml_report
+        v = self.values()
+        self.show_values(dict(xml_report.DEFAULTS, pickup_folder=v["pickup_folder"],
+                              archive_folder=v["archive_folder"]))
+
+    def _browse(self, field):
+        d = QFileDialog.getExistingDirectory(self, "Choose a folder",
+                                             field.text() or os.path.expanduser("~"))
+        if d:
+            field.setText(os.path.normpath(d))
+
+    def _open(self, field):
+        d = field.text().strip()
+        if d:
+            os.makedirs(d, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(d))
+
+
 # ---------------------------------------------------------------- Light
 class LightPage(Page):
     """The external light's controller on a serial port: when it is on, how
@@ -1497,6 +1639,7 @@ class LightPage(Page):
 # ---------------------------------------------------------------- the window
 PAGES = [("general", "General", "sliders"), ("camera", "Camera", "image_source"),
          ("light", "Light", "light"), ("results", "Results", "photo"), ("barcode", "Barcode", "barcode"),
+         ("xml", "XML", "export"),
          ("line", "Line connection", "network"), ("security", "Security", "lock")]
 
 
@@ -1526,10 +1669,12 @@ class SettingsDialog(QDialog):
         self.linePage = LinePage(self)
         self.securityPage = SecurityPage(self)
         self.barcodePage = BarcodePage(self)
+        self.xmlPage = XmlPage(self)
         self.lightPage = LightPage(self)
         self._pages = {"general": self.generalPage, "camera": self.cameraPage,
                        "light": self.lightPage,
                        "results": self.resultsPage, "barcode": self.barcodePage,
+                       "xml": self.xmlPage,
                        "line": self.linePage, "security": self.securityPage}
         for key, text, ic in PAGES:
             it = QListWidgetItem(icons.icon(ic), text)
@@ -1587,6 +1732,51 @@ class SettingsDialog(QDialog):
         self.lightPage.show_values(_light.load(qs))
         self.show_page(page)
 
+    # ---- shown again --------------------------------------------------
+    def reload(self, page="general"):
+        """The window kept from last time, shown again with the values as
+        they are now -- building every page again took most of a second.
+        What was changed and not applied last time is gone, as after Cancel."""
+        g, qb, qs = self.generalPage, self.qb, self.qs
+        boxes = [g.appearance, g.glass, g.advanced, g.parallel, g.useAdvanced, g.modelSize]
+        for w in boxes:
+            w.blockSignals(True)
+        try:
+            cur = str(qs.value("theme", "system") or "system") if qs is not None else "system"
+            g.appearance.setCurrentIndex(max(0, g.appearance.findData(cur)))
+            if qb is not None:
+                if hasattr(qb, "glass_on"):
+                    g.glass.setChecked(bool(qb.glass_on()))
+                g.advanced.setChecked(bool(getattr(qb, "advanced", False)))
+                if hasattr(qb, "aParallel"):
+                    g.parallel.setChecked(qb.aParallel.isChecked())
+                if hasattr(qb, "advanced_training_on"):
+                    g.useAdvanced.setChecked(bool(qb.advanced_training_on()))
+                if hasattr(qb, "advanced_model_size"):
+                    g.modelSize.setCurrentIndex(max(0, g.modelSize.findData(
+                        qb.advanced_model_size())))
+        finally:
+            for w in boxes:
+                w.blockSignals(False)
+        self.cameraPage.load(self.cameraPage.slot.value())
+        self.resultsPage.show_values(load_result_settings(qs))
+        from vision_station.hardware import light as _light
+        self.lightPage.show_values(_light.load(qs))
+        from vision_station.core import barcode as _rules
+        self.barcodePage.form.show_values(_rules.load(qs))
+        from vision_station.core import xml_report as _xml
+        self.xmlPage.show_values(_xml.load(qs))
+        lp = self.linePage
+        if lp.available and qb is not None and hasattr(qb, "comms_settings"):
+            try:
+                c = qb.comms_settings()
+                lp.enabled.setChecked(bool(c.get("enabled")))
+                lp.port.setValue(int(c.get("port", 3000)))
+                lp.broadcast.setChecked(bool(c.get("broadcast")))
+            except Exception:
+                pass
+        self.show_page(page)
+
     # ---- pages -------------------------------------------------------
     def show_page(self, key):
         keys = [k for k, _t, _i in PAGES]
@@ -1633,6 +1823,22 @@ class SettingsDialog(QDialog):
             self.qb.apply_barcode(v, save=False)
         return v
 
+    def apply_xml(self):
+        from vision_station.core import xml_report
+        v = self.xmlPage.values()
+        for key in ("pickup_folder", "archive_folder"):
+            if v["enabled"] and v[key]:
+                try:
+                    os.makedirs(v[key], exist_ok=True)
+                except OSError as e:
+                    self.show_page("xml")
+                    raise ValueError("The XML folder cannot be created: %s" % e)
+        if self.qs is not None:
+            xml_report.save(self.qs, v)
+        if self.qb is not None and hasattr(self.qb, "apply_xml"):
+            self.qb.apply_xml(v, save=False)
+        return v
+
     def apply_light(self):
         from vision_station.hardware import light
         v = self.lightPage.values()
@@ -1667,6 +1873,12 @@ class SettingsDialog(QDialog):
             self.cameraPage._say(str(e), "fail")
             return False
         self.apply_barcode()
+        try:
+            self.apply_xml()
+        except ValueError as e:
+            self.xmlPage.status.setText(str(e))
+            theme.set_tone(self.xmlPage.status, "fail")
+            return False
         self.apply_light()
         try:
             self.apply_line()

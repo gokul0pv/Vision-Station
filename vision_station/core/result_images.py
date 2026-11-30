@@ -94,6 +94,15 @@ def write(cfg, image, result, job_name, when=None):
     return out
 
 
+def _remove(paths):
+    for p in paths or []:
+        try:
+            if p and os.path.isfile(p):
+                os.remove(p)
+        except OSError as e:
+            print("[results] picture not deleted: %s" % e)
+
+
 class ResultImageWriter:
     def __init__(self, depth=6):
         self.cfg = {}
@@ -101,6 +110,7 @@ class ResultImageWriter:
         self.dropped = 0
         self.written = 0
         self.last_paths = []
+        self.last_submitted = ()         # (annotated, original) of the last submit
         self.last_error = ""
         # told the paths of every picture written (the Find picture index)
         self.on_written = []
@@ -125,6 +135,8 @@ class ResultImageWriter:
             return None
         when = time.time()
         ann, orig = paths_for(cfg, job_name, result.get("verdict"), when)
+        self.last_submitted = tuple(p for p, on in ((ann, cfg.get("annotated", True)),
+                                                    (orig, cfg.get("original", False))) if on)
         item = (dict(cfg), image, result, job_name, when)
         try:
             self._q.put_nowait(item)
@@ -140,9 +152,24 @@ class ResultImageWriter:
                 pass
         return ann if cfg.get("annotated", True) else orig
 
+    def discard(self, paths):
+        """Delete pictures submitted earlier (Undo). Queued behind the writes,
+        so a picture still waiting to be written is deleted after it is."""
+        item = ("discard", None, list(paths or []), None, None)
+        try:
+            self._q.put(item, timeout=2.0)
+        except queue.Full:
+            _remove(item[2])
+
     def _run(self):
         while True:
             cfg, image, result, job_name, when = self._q.get()
+            if cfg == "discard":
+                try:
+                    _remove(result)
+                finally:
+                    self._q.task_done()
+                continue
             try:
                 self.last_paths = write(cfg, image, result, job_name, when)
                 self.written += 1
