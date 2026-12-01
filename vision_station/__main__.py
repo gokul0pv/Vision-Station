@@ -124,7 +124,7 @@ def check_camera():
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
     try:
-        # GPU or CPU from this PC's graphics card, unless set by hand
+        # GPU or CPU from this PC (processor and graphics card), unless set by hand
         from vision_station.core import system_profile
         system_profile.apply_device()
     except Exception as e:

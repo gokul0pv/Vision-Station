@@ -783,7 +783,7 @@ or `CPU` by hand still decides.
 
 | Part | Chosen from |
 |---|---|
-| Networks (text reading, Find parts, Trained surface, YOLO, Classify) | the GPU when a GPU runtime is installed and the card has 2 GB of its own or more; else the processor |
+| Networks (text reading, Find parts, Trained surface, YOLO, Classify) | the processor when it has 16 threads or more and 16 GB of memory -- checks then run side by side, faster than DirectML (line PC: 1.1 s against 2.2 s per picture); else the GPU when a GPU runtime is installed and the card has 2 GB of its own or more; else the processor |
 | Text-reading models | medium on a GPU with 6 GB or more (when present); on the processor the smallest first |
 | Training a part detector | an NVIDIA card with 4 GB or more and driver R570+ (CUDA 12.8): YOLO11 small at batch 4 with 8 GB, nano with less |
 

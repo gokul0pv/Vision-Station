@@ -21,6 +21,12 @@ os.environ.setdefault("VS_DEVICE", "GPU")
 
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
+    try:
+        # GPU or CPU chosen from this PC, as Vision Station does, unless set by hand
+        from vision_station.core import system_profile
+        system_profile.apply_device()
+    except Exception as e:
+        print("[startup] PC not profiled: %s" % e)
     port = 0
     if "--port" in argv:
         port = int(argv[argv.index("--port") + 1])
