@@ -534,7 +534,7 @@ QLineEdit#barcodeField { font-family: %(mono)s; font-size: %(t_callout)spt; padd
                          border: 1.5px solid %(stroke_strong)s; border-radius: 14px; background: %(bg)s; }
 QLineEdit#barcodeField:focus { border: 2px solid %(accent)s; }
 QLabel#barcodeState { padding: 3px 12px; font-size: %(t_body)spt; }
-QLineEdit#monoField { font-family: %(mono)s; }
+QLineEdit#monoField, QPlainTextEdit#monoField { font-family: %(mono)s; }
 QFrame#barcodeBar QToolButton#linkButton { color: %(accent_text)s; border: 0; background: transparent; }
 QFrame#barcodeBar QToolButton#linkButton:hover { text-decoration: underline; }
 

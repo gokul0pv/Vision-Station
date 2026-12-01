@@ -5892,7 +5892,9 @@ class QuickBuild(QMainWindow):
         except Exception as e:                 # never stops the line
             paths, errors = [], [str(e)]
         if errors:
-            self.statusBar().showMessage("XML not written: %s" % "; ".join(errors), 15000)
+            # paths and errors both: a broken layout, written in the built-in one
+            self.statusBar().showMessage("XML %s: %s" % ("written, but" if paths else "not written",
+                                                         "; ".join(errors)), 15000)
             print("[xml] %s" % "; ".join(errors))
         elif paths:
             self.statusBar().showMessage("Board %s %s - XML written" % (

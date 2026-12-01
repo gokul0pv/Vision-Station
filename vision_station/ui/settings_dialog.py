@@ -25,7 +25,7 @@ from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QSlider, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
+                               QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
 from vision_station.hardware import camera as camera_mod
@@ -1122,6 +1122,54 @@ class XmlPage(Page):
         self.example.setTextInteractionFlags(Qt.TextSelectableByMouse)
         g.add_widget(self.example)
 
+        # The layout, editable: the preview above shows what the template
+        # below writes, with an example board, as it is typed.
+        self.template = ""                       # "" = the built-in layout
+        self.editBtn = QPushButton("Edit layout...")
+        self.editBtn.setToolTip("Change the XML the company's system receives")
+        self.editBtn.setCheckable(True)
+        self.editBtn.toggled.connect(self._edit_mode)
+        self.resetBtn = QPushButton("Reset to default")
+        self.resetBtn.setToolTip("Back to the built-in layout")
+        self.resetBtn.clicked.connect(self._reset_template)
+        self.layoutNote = QLabel("")
+        self.layoutNote.setObjectName("statusLine")
+        h = _row(self.editBtn, self.resetBtn, self.layoutNote)
+        h.addStretch(1)
+        g.add_row("Layout", h)
+        self.editor = QPlainTextEdit()
+        self.editor.setObjectName("monoField")
+        self.editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.editor.setMinimumHeight(275)
+        self.editor.setTabChangesFocus(True)
+        self.editor.textChanged.connect(self._template_typed)
+        self.editor.hide()
+        g.add_widget(self.editor)
+        self.passWord = QLineEdit("PASS")
+        self.passWord.setFixedWidth(110)
+        self.failWord = QLineEdit("FAIL")
+        self.failWord.setFixedWidth(110)
+        for w in (self.passWord, self.failWord):
+            w.textChanged.connect(self._template_typed)
+        self.wordsRow = QWidget()
+        wr = _row(QLabel("A pass is written"), self.passWord,
+                  QLabel("  a fail"), self.failWord)
+        wr.setContentsMargins(0, 0, 0, 0)
+        wr.addStretch(1)
+        self.wordsRow.setLayout(wr)
+        self.wordsRow.hide()
+        g.add_widget(self.wordsRow)
+        self.help = QLabel(
+            "Placeholders: {SerialNo}  {Result}  {DateTime}  {Date}  {Time}  "
+            "{Application}  {JobCount}.  Repeated once per job: "
+            "{each job} ... {JobName} {JobResult} ... {end}.  Values are escaped "
+            "for XML when they are put in; a layout that is not well-formed XML "
+            "cannot be saved.")
+        self.help.setObjectName("statusLine")
+        self.help.setWordWrap(True)
+        self.help.hide()
+        g.add_widget(self.help)
+
         g = self.add(FormGroup("Company pickup folder", footer=(
             "The company's system reads the XML files from here and deletes each one when "
             "it has fetched it. Every file is written complete under a temporary name "
@@ -1168,23 +1216,82 @@ class XmlPage(Page):
         self.pickup.setText(d.get("pickup_folder") or "")
         self.archive.setText(d.get("archive_folder") or "")
         self.keep.setValue(max(3, round(int(d.get("keep_days") or 90) / 30.0)))
+        self.template = d.get("template") or ""
+        for w, v in ((self.passWord, d.get("pass_word") or "PASS"),
+                     (self.failWord, d.get("fail_word") or "FAIL")):
+            w.blockSignals(True)
+            w.setText(v)
+            w.blockSignals(False)
+        self.editor.blockSignals(True)
+        self.editor.setPlainText(self.template or xml_report.DEFAULT_TEMPLATE)
+        self.editor.blockSignals(False)
         self._update()
 
     def values(self):
         return {"enabled": self.enabled.isChecked(),
                 "pickup_folder": self.pickup.text().strip(),
                 "archive_folder": self.archive.text().strip(),
-                "keep_days": int(self.keep.value()) * 30}
+                "keep_days": int(self.keep.value()) * 30,
+                "template": self.template,
+                "pass_word": self.passWord.text().strip() or "PASS",
+                "fail_word": self.failWord.text().strip() or "FAIL"}
+
+    def layout_problem(self):
+        """What is wrong with the edited layout, or "" (checked on Apply)."""
+        from vision_station.core import xml_report
+        return xml_report.check(self.template, self.passWord.text().strip() or "PASS",
+                                self.failWord.text().strip() or "FAIL")
+
+    def _edit_mode(self, on):
+        for w in (self.editor, self.wordsRow, self.help):
+            w.setVisible(on)
+        self.editBtn.setText("Close editor" if on else "Edit layout...")
+        if on:
+            self.editor.setFocus()
+
+    def _template_typed(self, *_a):
+        from vision_station.core import xml_report
+        text = self.editor.toPlainText()
+        # the built-in layout typed back in unchanged is no edit at all
+        same = text.strip() == xml_report.DEFAULT_TEMPLATE.strip()
+        self.template = "" if same else text
+        self._update()
+
+    def _reset_template(self):
+        from vision_station.core import xml_report
+        self.template = ""
+        for w, v in ((self.passWord, "PASS"), (self.failWord, "FAIL")):
+            w.blockSignals(True)
+            w.setText(v)
+            w.blockSignals(False)
+        self.editor.blockSignals(True)
+        self.editor.setPlainText(xml_report.DEFAULT_TEMPLATE)
+        self.editor.blockSignals(False)
+        self._update()
 
     def _update(self, *_a):
         from vision_station.core import xml_report
         on = self.enabled.isChecked()
         for w in (self.pickup, self.archive, self.keep):
             w.setEnabled(on)
-        self.example.setText(xml_report.build("FIC12345678", "PASS").decode("utf-8").strip()
-                             .replace("&", "&amp;").replace("<", "&lt;")
-                             .replace(">", "&gt;").replace("\n", "<br>")
-                             .replace("  ", "&nbsp;&nbsp;"))
+        problem = self.layout_problem()
+        if problem:
+            text = None                          # keep the last good preview
+            self.layoutNote.setText("Not valid: %s" % problem)
+            theme.set_tone(self.layoutNote, "fail")
+        else:
+            ex = xml_report.EXAMPLE
+            text = xml_report.make(self.values(), ex["serial"], ex["result"], ex["jobs"],
+                                   ex["application"]).decode("utf-8").strip()
+            self.layoutNote.setText("Edited layout" if self.template else "Built-in layout")
+            theme.set_tone(self.layoutNote, "warn" if self.template else "idle")
+        self.resetBtn.setEnabled(bool(self.template) or
+                                 self.passWord.text().strip() not in ("", "PASS") or
+                                 self.failWord.text().strip() not in ("", "FAIL"))
+        if text is not None:
+            self.example.setText(text.replace("&", "&amp;").replace("<", "&lt;")
+                                 .replace(">", "&gt;").replace("\n", "<br>")
+                                 .replace("  ", "&nbsp;&nbsp;"))
         v = self.values()
         if not on:
             self.status.setText("")
@@ -1826,6 +1933,12 @@ class SettingsDialog(QDialog):
     def apply_xml(self):
         from vision_station.core import xml_report
         v = self.xmlPage.values()
+        problem = self.xmlPage.layout_problem()
+        if problem:
+            # never saved: a broken layout would reach the company's system
+            self.show_page("xml")
+            self.xmlPage.editBtn.setChecked(True)
+            raise ValueError("The XML layout is not valid: %s" % problem)
         for key in ("pickup_folder", "archive_folder"):
             if v["enabled"] and v[key]:
                 try:
