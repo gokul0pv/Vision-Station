@@ -5,6 +5,7 @@ times — loading per inspection is the classic mistake that kills cycle time.""
 import copy
 import json
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -24,6 +25,62 @@ PROJECT_ROOT = paths.PROJECTS
 # at nothing on the part. A recipe made of these alone must not pass parts.
 NOT_CHECKS = {"image_process", "affine_transform", "polar_unwrap", "image_combine",
               "construct", "calibrate_scale", "calibrate_npoint"}
+
+# Checks run side by side. A run of consecutive checks of these types --
+# each reads the picture and the fixture and changes nothing another check
+# reads -- is computed on a thread pool as soon as the loop reaches its first
+# one; the loop then takes their results in order, so the verdict, the
+# aborts and every drawing are exactly as one after another. On the CPU the
+# text models then run in parallel (onnxruntime's Run is thread-safe there):
+# uop, 172 checks, 4.1 s -> 1.2 s per picture, 2064/2064 results identical.
+# On DirectML the model calls stay one at a time (inference._DML_LOCK), and
+# text checks queued for it ran slower (2.2 -> 2.5 s): with the text models
+# on the GPU only presence checks run side by side.
+# VS_CHECK_THREADS: how many at once; 0 or 1 = one after another.
+PARALLEL_TYPES = {"presence", "ocr", "ocv"}
+TEXT_TYPES = {"ocr", "ocv"}
+CHECK_THREADS = int(os.environ.get("VS_CHECK_THREADS", "8") or 0)
+_POOL = None
+_POOL_LOCK = threading.Lock()
+
+
+def _check_pool():
+    global _POOL
+    if CHECK_THREADS <= 1:
+        return None
+    with _POOL_LOCK:
+        if _POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _POOL = ThreadPoolExecutor(max_workers=CHECK_THREADS, thread_name_prefix="check")
+        return _POOL
+
+
+def _text_on_cpu():
+    """The text models run on the CPU (where calls can overlap)."""
+    try:
+        from vision_station.tools import ocr_engine
+        dev = ocr_engine._STATE.get("device") or ocr_engine._device()
+        return str(dev).upper() == "CPU"
+    except Exception:
+        return False
+
+
+def _parallel_ok(tool, geo_types, text_ok=True):
+    """A check that may be computed ahead, beside its neighbours."""
+    p = tool.p
+    if tool.type_name in TEXT_TYPES and not text_ok:
+        return False
+    return (tool.enabled and tool.type_name in PARALLEL_TYPES
+            and (p.get("capture") or "default") == "default" and "default" not in geo_types
+            and (p.get("fixture") or "auto") == "auto" and not p.get("links"))
+
+
+def _compute(tool, frame, ctx):
+    """A check's own result, as the loop computes it: (result, exception)."""
+    try:
+        return tool.correct_graphics(tool.run(frame, ctx), ctx), None
+    except Exception as e:
+        return None, e
 
 
 @dataclass
@@ -247,7 +304,10 @@ class Project:
         tool_list = tools if tools is not None else self.tools
         geo_types = {t.id for t in tool_list if getattr(t, "changes_geometry", False)}
         ctx.tools = {t.id: t for t in tool_list}
-        for tool in tool_list:
+        pool = _check_pool() if frames.get("default") is not None else None
+        ahead = {}                               # tool id -> future, computed ahead
+        text_ok = pool is not None and _text_on_cpu()
+        for i, tool in enumerate(tool_list):
             if not tool.enabled:
                 continue
             want = (tool.p.get("capture") or "default")
@@ -310,12 +370,32 @@ class Project:
                     problem = "input %s <- %s has no value" % (param, ref)
                     break
                 tool.p[param] = val
+            if pool is not None and not problem and tool.id not in ahead \
+                    and _parallel_ok(tool, geo_types, text_ok):
+                # this check and the like ones straight after it: computed
+                # side by side now, taken below in their turn
+                batch = []
+                for t in tool_list[i:]:
+                    if not t.enabled:
+                        continue
+                    if not _parallel_ok(t, geo_types, text_ok):
+                        break
+                    batch.append(t)
+                if len(batch) > 1:
+                    for t in batch:
+                        ahead[t.id] = pool.submit(_compute, t, frame, ctx)
             try:
                 if problem:
                     r = ToolResult(tool.id, tool.type_name, "error", message=problem)
                 else:
-                    r = tool.run(frame, ctx)
-                    r = tool.correct_graphics(r, ctx)
+                    fut = ahead.pop(tool.id, None)
+                    if fut is not None:
+                        r, err = fut.result()
+                        if err is not None:
+                            raise err
+                    else:
+                        r = tool.run(frame, ctx)
+                        r = tool.correct_graphics(r, ctx)
                     if getattr(self, "advanced", None) is not None:
                         from vision_station.core import advanced
                         r = advanced.apply(self, tool, r, frame, ctx)
@@ -356,6 +436,13 @@ class Project:
                 barcode_ng = r.message or "Barcode not good"
                 aborted = "Barcode not good — remaining checks skipped"
                 break
+        # a run stopped early (alignment, barcode) leaves no check still
+        # running against this picture once it returns
+        for f in ahead.values():
+            f.cancel()
+        if ahead:
+            from concurrent.futures import wait
+            wait(list(ahead.values()))
 
         from vision_station.tools import count as _count
         _count.release_pictures()            # example pictures: decoded once per run

@@ -371,3 +371,71 @@ def test_runtime_verdict_of_nothing_is_incomplete(vsp):
     from vision_station.core import vsruntime
     app = vsruntime.load(vsp[0])
     assert app.verdict({}) == "INCOMPLETE"
+
+
+# -- checks side by side: the same results as one after another --------------
+def _many_checks(tmp_path, n=24, extra=()):
+    """The demo's reference with an align and n presence checks over it."""
+    import shutil
+    d = tmp_path / "many"
+    shutil.copytree(DEMO, d, ignore=shutil.ignore_patterns("results"))
+    spec = json.loads((d / "project.json").read_text(encoding="utf-8"))
+    tools = [t for t in spec["tools"] if t["type"] == "align"]
+    rng = np.random.default_rng(3)
+    for k in range(n):
+        x, y = int(rng.integers(0, 560)), int(rng.integers(0, 380))
+        tools.append({"id": "p%02d" % k, "type": "presence",
+                      "params": {"roi": [x, y, 40, 30], "min_score": 0.6}})
+    tools.extend(extra)
+    spec["tools"] = tools
+    (d / "project.json").write_text(json.dumps(spec), encoding="utf-8")
+    return Project(str(d))
+
+
+def _both(monkeypatch, p, img):
+    from vision_station.core import engine
+    out = []
+    for threads in (1, 8):
+        monkeypatch.setattr(engine, "CHECK_THREADS", threads)
+        monkeypatch.setattr(engine, "_POOL", None)
+        res = p.inspect(img)
+        out.append((res["verdict"], res["aborted"],
+                    [json.dumps({k: v for k, v in t.items() if k != "ms"},   # timing differs
+                                sort_keys=True, default=str) for t in res["tools"]]))
+    return out
+
+
+def test_parallel_checks_give_identical_results(tmp_path, monkeypatch):
+    import cv2
+    p = _many_checks(tmp_path)
+    ref = p.reference.copy()
+    moved = np.roll(ref, (3, 5), axis=(0, 1))
+    damaged = moved.copy()
+    cv2.rectangle(damaged, (100, 100), (300, 250), (0, 0, 0), -1)
+    for img in (ref, moved, damaged):
+        seq, par = _both(monkeypatch, p, img)
+        assert seq == par
+    assert any('"fail"' in t for t in par[2])          # the damage was seen
+
+
+def test_parallel_check_error_is_the_same_error(tmp_path, monkeypatch):
+    from vision_station.tools import count
+    p = _many_checks(tmp_path, n=6)
+
+    def boom(self, image, ctx):
+        if self.id == "p03":
+            raise RuntimeError("sensor glitch")
+        return real(self, image, ctx)
+    real = count.Presence.run
+    monkeypatch.setattr(count.Presence, "run", boom)
+    seq, par = _both(monkeypatch, p, p.reference)
+    assert seq == par
+    assert any("RuntimeError: sensor glitch" in t for t in par[2])
+
+
+def test_parallel_checks_after_failed_alignment_are_not_reported(tmp_path, monkeypatch):
+    p = _many_checks(tmp_path, n=8)
+    blank = np.zeros_like(p.reference)
+    seq, par = _both(monkeypatch, p, blank)
+    assert seq == par and "alignment failed" in (par[1] or "")
+    assert len(par[2]) == 1                             # only the align result

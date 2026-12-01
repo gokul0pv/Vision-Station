@@ -1,4 +1,5 @@
 """Counting and presence: screws, bolts, LEDs, generic parts."""
+import threading
 import time
 import cv2
 import numpy as np
@@ -199,6 +200,8 @@ _PICTURES = {}
 # picture the next one needed first -- 16 pictures, 141 checks, every picture
 # decoded by every check (minutes). Let go after each run (release_pictures).
 _PICTURES_MAX = 40
+_PICTURE_LOCKS = {}                      # key -> lock: one decode per picture
+_PICTURE_LOCKS_GUARD = threading.Lock()
 EXAMPLES_MAX = 4000         # entries; each a small patch and a thumbnail
 
 
@@ -216,17 +219,28 @@ def _picture(path):
     hit = _PICTURES.get(key)
     if hit is not None:
         return hit
-    img = imio.imread(path)
-    got = (img, None if img is None else thumb(img))
-    if len(_PICTURES) >= _PICTURES_MAX:
-        _PICTURES.pop(next(iter(_PICTURES)))
-    _PICTURES[key] = got
-    return got
+    # checks run side by side (engine.PARALLEL_TYPES) ask for the same
+    # pictures at once: one decodes, the others wait for it
+    with _PICTURE_LOCKS_GUARD:
+        lock = _PICTURE_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        hit = _PICTURES.get(key)
+        if hit is not None:
+            return hit
+        img = imio.imread(path)
+        got = (img, None if img is None else thumb(img))
+        with _PICTURE_LOCKS_GUARD:
+            if len(_PICTURES) >= _PICTURES_MAX:
+                _PICTURES.pop(next(iter(_PICTURES)), None)
+            _PICTURES[key] = got
+        return got
 
 
 def release_pictures():
     """The decoded pictures let go (after a run): the patches stay cached."""
-    _PICTURES.clear()
+    with _PICTURE_LOCKS_GUARD:
+        _PICTURES.clear()
+        _PICTURE_LOCKS.clear()
 # How much closer to an NG example than to every good one a part must be to
 # be rejected for it. An NG example that is in fact a good part is as like
 # every good board as the reference is; this keeps the boards it was not

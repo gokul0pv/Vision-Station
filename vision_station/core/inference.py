@@ -31,6 +31,7 @@ when it reports a GPU device of its own (Intel graphics). With no GPU runtime
 available it falls back to the CPU rather than failing the inspection; the
 Model's `providers` attribute says where it actually runs.
 """
+import contextlib
 import os
 import threading
 
@@ -145,6 +146,10 @@ class Model:
             self._in = self._sess.get_inputs()[0].name
             if "DmlExecutionProvider" in self.providers:
                 self._lock = _DML_LOCK
+            elif self.providers == ["CPUExecutionProvider"]:
+                # onnxruntime's Run is thread-safe on the CPU: checks run side
+                # by side (engine.PARALLEL_TYPES) each call the model at once
+                self._lock = contextlib.nullcontext()
 
     def _compile(self, shape):
         """OpenVINO compiles for a concrete input shape; recompile only when the
