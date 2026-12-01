@@ -63,7 +63,7 @@ CREATE INDEX IF NOT EXISTS idx_tr_tool   ON tool_results(tool_id, status);
 
 class ResultStore:
     def __init__(self, project_folder, project_id, archive="none",
-                 max_archived=2000, queue_size=512):
+                 max_archived=2000, queue_size=4096):
         """archive: "none" | "fail" | "all" """
         self.project_id = project_id
         self.folder = project_folder
@@ -79,6 +79,8 @@ class ResultStore:
         self._stop = threading.Event()
         self._dropped = 0
         self._written = 0
+        self._failed = 0                 # runs the database would not take
+        self.last_error = ""             # why, for the screen
         self._archived_since_prune = 0
         self._init_db()
         self._thread = threading.Thread(target=self._writer, daemon=True)
@@ -120,6 +122,8 @@ class ResultStore:
             except (queue.Empty, queue.Full):
                 pass
             self._dropped += 1
+            self.last_error = "results log falling behind: %d runs not recorded" % self._dropped
+            print("[results] %s" % self.last_error)
 
     def remove_run(self, run_uid):
         """Delete a logged run by its result id (Undo). Queued behind the
@@ -154,7 +158,9 @@ class ResultStore:
                     self._write_one(conn, result, image, operator, saved)
                     self._written += 1
                 except Exception as e:            # logging must never kill the app
-                    print("[results] write failed: %s" % e)
+                    self._failed += 1
+                    self.last_error = "results log not written (%d runs): %s" % (self._failed, e)
+                    print("[results] %s" % self.last_error)
                 finally:
                     self._q.task_done()           # flush() knows nothing is in flight
         finally:
@@ -164,7 +170,8 @@ class ResultStore:
                 pass
 
     def _write_one(self, conn, result, image, operator, saved=None):
-        ts = time.time()
+        # when the part was inspected, not when the writer got to it
+        ts = float(result.get("timestamp") or time.time())
         iso = datetime.fromtimestamp(ts).isoformat(timespec="seconds")
         img_path = saved or ""
         if image is not None:
@@ -240,7 +247,12 @@ class ResultStore:
 
     def stats(self):
         return {"written": self._written, "dropped": self._dropped,
-                "pending": self._q.qsize()}
+                "failed": self._failed, "pending": self._q.qsize(),
+                "error": self.last_error}
+
+    def problem(self):
+        """Text for the screen when runs went unrecorded, else ""."""
+        return self.last_error
 
     # -- read path -------------------------------------------------------
     def recent(self, limit=200):

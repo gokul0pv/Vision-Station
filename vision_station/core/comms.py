@@ -20,11 +20,20 @@ A trigger that arrives while an inspection is running is answered BUSY, never
 queued silently: a controller has to know its trigger was not acted on. With
 broadcast on, every run -- from the line, a button or continuous mode -- is
 also sent to every connected client, for controllers that only listen.
+
+Limits, so one misbehaving client cannot hurt the station: a line longer than
+MAX_LINE bytes closes that connection, more than max_clients connections are
+refused, an optional idle timeout closes a silent client, and the server can
+listen on one address (the line's network card) instead of every one. No
+passwords or TLS: a PLC cannot do them.
 """
-from PySide6.QtCore import QObject, Signal
+import time
+
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QHostAddress, QTcpServer
 
 PROTOCOL_VERSION = 1
+MAX_LINE = 4096                 # bytes without a newline before a client is dropped
 
 
 class LineServer(QObject):
@@ -32,11 +41,19 @@ class LineServer(QObject):
     commandReceived = Signal(str)
     codeScanned = Signal(str)            # a valid barcode sent with CODE
 
-    def __init__(self, station, port=3000, broadcast=False):
+    def __init__(self, station, port=3000, broadcast=False, host="",
+                 max_clients=8, idle_s=0):
         super().__init__()
         self.station = station
         self.port = int(port)
         self.broadcast = bool(broadcast)
+        self.host = (host or "").strip()          # "" = every network card
+        self.max_clients = max(1, int(max_clients or 8))
+        self.idle_s = float(idle_s or 0)          # 0 = never close a quiet client
+        self._seen = {}
+        self._idle = QTimer(self)
+        self._idle.setInterval(1000)
+        self._idle.timeout.connect(self._close_idle)
         self.server = QTcpServer(self)
         self.server.newConnection.connect(self._accept)
         self.clients = []
@@ -52,13 +69,20 @@ class LineServer(QObject):
     def start(self):
         if self.server.isListening():
             return True
-        ok = self.server.listen(QHostAddress.Any, self.port)
+        addr = QHostAddress(self.host) if self.host else QHostAddress(QHostAddress.Any)
+        if self.host and addr.isNull():
+            self.error = "not an address: %s" % self.host
+            return False
+        ok = self.server.listen(addr, self.port)
         self.error = "" if ok else self.server.errorString()
         if ok:
             self.port = self.server.serverPort()      # port 0 -> the one chosen
+            if self.idle_s > 0:
+                self._idle.start()
         return ok
 
     def stop(self):
+        self._idle.stop()
         for sock in list(self.clients):
             sock.disconnectFromHost()
         self.clients.clear()
@@ -68,8 +92,14 @@ class LineServer(QObject):
     def _accept(self):
         while self.server.hasPendingConnections():
             sock = self.server.nextPendingConnection()
+            if len(self.clients) >= self.max_clients:
+                sock.write(b"ERROR too many connections\r\n")
+                sock.disconnectFromHost()
+                sock.deleteLater()
+                continue
             self.clients.append(sock)
             self._buffers[sock] = b""
+            self._seen[sock] = time.monotonic()
             sock.readyRead.connect(lambda s=sock: self._read(s))
             sock.disconnected.connect(lambda s=sock: self._gone(s))
             self.clientsChanged.emit(len(self.clients))
@@ -78,6 +108,7 @@ class LineServer(QObject):
         if sock in self.clients:
             self.clients.remove(sock)
         self._buffers.pop(sock, None)
+        self._seen.pop(sock, None)
         if self._pending and self._pending["sock"] is sock:
             self._pending["sock"] = None      # finish the run, just nobody to tell
         sock.deleteLater()
@@ -88,10 +119,28 @@ class LineServer(QObject):
             sock.write((line + "\r\n").encode("ascii", "replace"))
             sock.flush()
 
+    def _close_idle(self):
+        now = time.monotonic()
+        for sock in list(self.clients):
+            if now - self._seen.get(sock, now) > self.idle_s:
+                sock.disconnectFromHost()
+
     def _read(self, sock):
+        if sock not in self.clients:
+            return
+        self._seen[sock] = time.monotonic()
         self._buffers[sock] = self._buffers.get(sock, b"") + bytes(sock.readAll())
-        while b"\n" in self._buffers[sock]:
+        if len(self._buffers[sock]) > MAX_LINE and b"\n" not in self._buffers[sock][:MAX_LINE + 1]:
+            # no newline in 4 KB: not the protocol; it must not grow memory
+            self._buffers[sock] = b""
+            self._send(sock, "ERROR line too long")
+            sock.disconnectFromHost()
+            return
+        while sock in self._buffers and b"\n" in self._buffers[sock]:
             raw, self._buffers[sock] = self._buffers[sock].split(b"\n", 1)
+            if len(raw) > MAX_LINE:
+                self._send(sock, "ERROR line too long")
+                continue
             line = raw.decode("ascii", "replace").strip()
             if line:
                 self.commandReceived.emit(line)

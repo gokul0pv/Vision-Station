@@ -2,6 +2,7 @@
 and an ordered list of tools. Load it once at startup and run it thousands of
 times — loading per inspection is the classic mistake that kills cycle time."""
 
+import copy
 import json
 import os
 import time
@@ -12,7 +13,7 @@ from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 
-from vision_station.core import imio
+from vision_station.core import atomic, imio
 from vision_station.tools import make_tool, ToolResult
 
 from vision_station import paths
@@ -153,8 +154,10 @@ class Project:
         kept inspecting with the old region after a drag."""
         out = []
         for t in (spec if spec is not None else self.spec).get("tools", []):
-            t = dict(t)
-            p = dict(t.get("params", {}))
+            # deep: a tool writing a linked value into a nested setting must
+            # not change the recipe, or the next tool built from it
+            t = copy.deepcopy(t)
+            p = t.get("params") or {}
             if p.get("model") and not os.path.isabs(p["model"]):
                 p["model"] = os.path.join(self.folder, p["model"])
             t["params"] = p
@@ -162,9 +165,8 @@ class Project:
         return out
 
     def save(self, spec: Dict[str, Any]):
+        atomic.write_json(self.path, spec)     # a power cut never leaves half a recipe
         self.spec = spec
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(spec, f, indent=2)
         self.load()
 
     def set_reference(self, image: np.ndarray):
@@ -207,7 +209,8 @@ class Project:
         that was not supplied falls back to it rather than failing.
         """
         t0 = time.perf_counter()
-        if isinstance(image, dict):
+        several = isinstance(image, dict)
+        if several:
             frames = dict(image)
         else:
             frames = {"default": image}
@@ -251,6 +254,18 @@ class Project:
                 # would be inspected in the wrong place without a word.
                 r = ToolResult(tool.id, tool.type_name, "error",
                                message="reads the image from %s, which was not produced" % want)
+                by_id[tool.id] = r
+                ctx.results[tool.id] = r
+                results.append(r)
+                continue
+            if frame is None and want != "default" and (several or want in ctx.tools):
+                # The station sent its captures and this one is not among them,
+                # or the processed image this tool reads was never made: the
+                # check would otherwise run on a different picture and could
+                # pass a part it never saw.
+                missing.add(want)
+                r = ToolResult(tool.id, tool.type_name, "error",
+                               message="needs the image %s, which was not produced" % want)
                 by_id[tool.id] = r
                 ctx.results[tool.id] = r
                 results.append(r)
@@ -344,6 +359,11 @@ class Project:
                      and next((t.critical for t in self.tools if t.id == r.tool_id), True)]
         noncrit = [r for r in results if r.status in ("fail", "error") and r not in crit_fail]
         verdict = "FAIL" if crit_fail else ("WARN" if noncrit else "PASS")
+        if not any(t.enabled for t in tool_list):
+            # A recipe with no checks, or every check switched off, looked at
+            # nothing: it must not pass every part that comes along.
+            verdict = "FAIL"
+            aborted = aborted or "no active checks in this job"
         if barcode_ng:
             verdict = "FAIL"                     # even from a check marked not critical
 
@@ -425,9 +445,9 @@ class ProjectStore:
     def create(self, pid: str, name: str) -> Project:
         d = os.path.join(self.root, pid)
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "project.json"), "w", encoding="utf-8") as f:
-            json.dump({"name": name, "reference_image": "reference.png",
-                       "mm_per_px": 0.0, "tools": []}, f, indent=2)
+        atomic.write_json(os.path.join(d, "project.json"),
+                          {"name": name, "reference_image": "reference.png",
+                           "mm_per_px": 0.0, "tools": []})
         self.cache.pop(pid, None)
         return self.get(pid)
 

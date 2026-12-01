@@ -73,8 +73,8 @@ def calibrate(images, pattern, square_mm):
 
 
 def save(folder, cal):
-    with open(os.path.join(folder, FILE), "w", encoding="utf-8") as f:
-        json.dump(cal, f, indent=2)
+    from vision_station.core import atomic
+    atomic.write_json(os.path.join(folder, FILE), cal)
 
 
 def load(folder):

@@ -1544,8 +1544,8 @@ def write_recipe_keys(path, keys):
         with open(path, "r", encoding="utf-8") as f:
             spec = json.load(f)
         spec.update(keys)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(spec, f, indent=2)
+        from vision_station.core import atomic
+        atomic.write_json(path, spec)
         return True
     except Exception as e:
         print("[recipe] %s not written: %s" % (", ".join(keys), e))
@@ -5527,6 +5527,13 @@ class QuickBuild(QMainWindow):
                                             ("   failed: " + ", ".join(failed)) if failed else ""))
         if res.get("barcode_ng"):
             self.statusBar().showMessage(res["barcode_ng"], 15000)
+        elif res.get("aborted") and not res.get("tools"):
+            # rejected because nothing was checked (no active checks): say why
+            self.statusBar().showMessage("%s: %s" % (self.job_name(pid), res["aborted"]), 15000)
+        lg = getattr(self.station, "logs", {}).get(pid)
+        if lg is not None and lg.problem():
+            # runs not reaching the results log are never kept quiet
+            self.statusBar().showMessage("%s: %s" % (self.job_name(pid), lg.problem()), 15000)
         if res.get("barcode") and self.station.barcode.last and not in_cycle:
             code, verdict, folder = self.station.barcode.last
             self.barcodeBar.done(code, verdict, folder,
@@ -6535,7 +6542,11 @@ class QuickBuild(QMainWindow):
         if not c.get("enabled"):
             self.sComms.setText("")
             return None
-        self.line = LineServer(self.station, c.get("port", 3000), c.get("broadcast", False))
+        # host / max_clients / idle_s: optional keys in the application's
+        # "comms" settings (default: every network card, 8 clients, no timeout)
+        self.line = LineServer(self.station, c.get("port", 3000), c.get("broadcast", False),
+                               host=c.get("host", ""), max_clients=c.get("max_clients", 8),
+                               idle_s=c.get("idle_s", 0))
         self.line.clientsChanged.connect(self._line_status)
         self.line.codeScanned.connect(lambda c: self.barcodeBar.accepted(c, running=False))
         if not self.line.start():

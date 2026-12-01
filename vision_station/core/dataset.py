@@ -39,8 +39,8 @@ class Dataset:
         return self
 
     def save(self):
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump({"classes": self.classes, "boxes": self.boxes}, f, indent=1)
+        from vision_station.core import atomic
+        atomic.write_json(self.path, {"classes": self.classes, "boxes": self.boxes}, indent=1)
 
     # -- classes ---------------------------------------------------------
     def add_class(self, name):
