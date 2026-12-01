@@ -1209,8 +1209,8 @@ class Session:
                                if k not in ("conf_min", "thresholds")},
                 "thresholds": val.get("thresholds", {}),
                 "skipped": skipped, "pictures": n_pics}
-        with open(os.path.join(adv, "model.json"), "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=1)
+        from vision_station.core import atomic
+        atomic.write_json(os.path.join(adv, "model.json"), meta, indent=1)
         # the pictures: the new set replaces an older one, as good examples
         good_old = os.path.join(adv, "good")
         links = self._unlink_old()
@@ -1241,9 +1241,8 @@ class Session:
             spec = json.load(f)
         spec["advanced"] = {"requested": True, "trained": True, "model": ADV + "/model.onnx",
                             "trained_at": meta["trained_at"]}
-        with open(pj + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(spec, f, indent=2)
-        os.replace(pj + ".tmp", pj)
+        from vision_station.core import atomic
+        atomic.write_json(pj, spec)                # flushed to disk before it replaces
         clear_cache()
         self._stage("install", 1.0)
         return {"metrics": metrics, "validation": meta["validation"], "learned": len(learned),

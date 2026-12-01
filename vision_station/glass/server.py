@@ -287,9 +287,9 @@ class GlassStation:
     def _save(self, pid):
         """The recipe written as it is, the tools rebuilt -- without reading
         the 20-megapixel reference again as Project.save does."""
+        from vision_station.core import atomic
         p = self.projects[pid]
-        with open(p.path, "w", encoding="utf-8") as f:
-            json.dump(p.spec, f, indent=2)
+        atomic.write_json(p.path, p.spec)          # never half a recipe on a power cut
         p.tools = p.build_tools()
 
     def _tool(self, pid, tid):

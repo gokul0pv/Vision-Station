@@ -178,3 +178,196 @@ def qapp_or_skip():
     except ImportError:
         pytest.skip("PySide6 not installed")
     return QApplication.instance() or QApplication([])
+
+
+# -- P0-07 (light): every packaged file checked against its SHA-256 ----------
+DEMO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "projects", "demo_led_panel")
+
+
+@pytest.fixture
+def vsp(tmp_path, monkeypatch):
+    from vision_station.core import package
+    monkeypatch.setenv("VISION_STATION_CACHE", str(tmp_path / "cache"))
+    path = str(tmp_path / "demo.vsp")
+    m = package.export_package(DEMO, path)
+    return path, m
+
+
+def _rewrite(src, dst, change):
+    """A copy of a zip with change(name, data) -> data or None (left out)."""
+    import zipfile
+    with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst, "w") as zo:
+        for info in zi.infolist():
+            data = change(info.filename, zi.read(info))
+            if data is not None:
+                zo.writestr(info, data)
+
+
+def test_manifest_lists_every_file(vsp):
+    import zipfile
+    path, m = vsp
+    names = {n for n in zipfile.ZipFile(path).namelist() if n != "manifest.json"}
+    assert set(m["files"]) == names
+    assert all(len(h) == 64 for h in m["files"].values())
+
+
+def test_changed_file_in_package_is_refused(vsp, tmp_path):
+    from vision_station.core import vsruntime
+    path, m = vsp
+    victim = next(n for n in m["files"] if n.endswith("project.json"))
+    bad = str(tmp_path / "bad.vsp")
+    _rewrite(path, bad, lambda n, d: d + b" " if n == victim else d)
+    with pytest.raises(vsruntime.PackageDamaged, match="changed"):
+        vsruntime.load(bad)
+
+
+def test_added_and_missing_files_are_refused(vsp, tmp_path):
+    from vision_station.core import package, vsruntime
+    path, m = vsp
+    victim = next(n for n in m["files"] if n.startswith("app/"))
+    bad = str(tmp_path / "bad.vsp")
+    _rewrite(path, bad, lambda n, d: None if n == victim else d)
+    with pytest.raises(vsruntime.PackageDamaged, match="missing"):
+        vsruntime.verify_zip(bad, m)
+    with pytest.raises(vsruntime.PackageDamaged):
+        package.import_package(bad, str(tmp_path / "projects"))
+    assert not (tmp_path / "projects").exists() or not os.listdir(tmp_path / "projects")
+
+
+def test_changed_unpacked_copy_is_unpacked_again(vsp):
+    from vision_station.core import vsruntime
+    path, m = vsp
+    root = vsruntime._extract(path)
+    victim = next(n for n in m["files"] if n.endswith("project.json"))
+    target = os.path.join(root, *victim.split("/"))
+    with open(target, "a", encoding="utf-8") as f:
+        f.write(" ")
+    app = vsruntime.load(path)                 # repaired from the package
+    assert app is not None
+    assert vsruntime._sha256_file(target) == m["files"][victim]
+
+
+def test_old_package_without_list_still_loads(vsp, tmp_path):
+    from vision_station.core import vsruntime
+    path, _m = vsp
+    old = str(tmp_path / "old.vsp")
+
+    def strip(n, d):
+        if n == "manifest.json":
+            mm = json.loads(d)
+            mm.pop("files")
+            return json.dumps(mm).encode()
+        return d
+    _rewrite(path, old, strip)
+    assert vsruntime.load(old) is not None
+
+
+# -- P1-02: a model retrained in place is loaded again ------------------------
+def _scale_model(path, k):
+    import onnx
+    from onnx import TensorProto, helper
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 3])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 3])
+    kk = helper.make_tensor("k", TensorProto.FLOAT, [1], [float(k)])
+    g = helper.make_graph([helper.make_node("Mul", ["x", "k"], ["y"])], "g", [x], [y], [kk])
+    m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)])
+    m.ir_version = 8
+    onnx.save(m, path)
+
+
+def test_model_replaced_at_same_path_is_reloaded(tmp_path):
+    pytest.importorskip("onnx")
+    from vision_station.core import inference
+    path = str(tmp_path / "m.onnx")
+    x = np.ones((1, 3), np.float32)
+    _scale_model(path, 1)
+    a = inference.load(path, "onnxruntime", "accuracy", "CPU")
+    assert inference.load(path, "onnxruntime", "accuracy", "CPU") is a     # still cached
+    assert float(a(x)[0][0, 0]) == 1.0
+    _scale_model(path, 2)                                   # retrained, same file name
+    st = os.stat(path)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+    b = inference.load(path, "onnxruntime", "accuracy", "CPU")
+    assert b is not a
+    assert float(b(x)[0][0, 0]) == 2.0
+    assert sum(1 for k in inference._CACHE if k[0] == os.path.abspath(path)) == 1
+
+
+# -- P1-05 (light): a trigger's own ID comes back on its answers --------------
+def test_trigger_id_is_echoed(qapp_or_skip):
+    from PySide6.QtCore import QObject, Signal
+    from vision_station.core import comms
+
+    class Sock:
+        def __init__(self):
+            self.out = b""
+
+        def write(self, b):
+            self.out += b
+
+        def flush(self):
+            pass
+
+    class Station(QObject):
+        jobResult = Signal(str, object)
+        runError = Signal(str, str)
+        runFinished = Signal()
+        running = False
+        jobs = [{"pid": "app/top", "name": "Top"}]
+        last = {}
+
+        def run_once(self, pids):
+            self.jobResult.emit("app/top", {"verdict": "PASS", "total_ms": 12.0, "tools": []})
+            self.runFinished.emit()
+            return True
+
+    srv = comms.LineServer(Station())
+    s = Sock()
+    srv.clients.append(s)
+    srv._handle(s, "TRIGGER Top ID=part-0042")
+    lines = s.out.decode().split("\r\n")
+    assert lines[0] == "RESULT top PASS 12 - ID=part-0042"
+    assert lines[1] == "DONE PASS 1 ID=part-0042"
+    s.out = b""
+    srv._handle(s, "TRIGGER")                              # old form: unchanged
+    assert s.out.decode().split("\r\n")[:2] == ["RESULT top PASS 12 -", "DONE PASS 1"]
+    s.out = b""
+    srv._handle(s, "TRIGGER ID=bad id!")
+    assert s.out.startswith(b"ERROR no job") or s.out.startswith(b"ERROR ID")
+
+
+# -- P1-10: watchdog for a run that never answers ----------------------------
+def test_overdue_run_reports_not_inspected_and_ignores_late_results(qapp_or_skip, tmp_path):
+    from vision_station.ui.main_window import Station
+    st = Station(str(tmp_path / "projects"))
+    try:
+        errors, finished = [], []
+        st.runError.connect(lambda pid, msg: errors.append((pid, msg)))
+        st.runFinished.connect(lambda: finished.append(1))
+        st.run_limit_s = 5
+        st.running, st._seq = True, 7
+        st._outstanding = {7: {"top", "bottom"}}
+        st._on_failed(7, "bottom", "camera gone")          # one answered
+        errors.clear()
+        st._overdue(6)                                     # an older run: nothing
+        assert st.running and not finished
+        st._overdue(7)
+        assert errors == [("top", "no result within 5 s - not inspected")]
+        assert finished == [1] and not st.running and st._seq == 8
+        st._on_done(7, "top", {"verdict": "PASS", "tools": []})   # the stuck one, late
+        assert "top" not in st.last
+    finally:
+        st.shutdown()
+
+
+def test_recipe_of_image_steps_only_fails(tmp_path):
+    res = _project(tmp_path, [{"id": "ip", "type": "image_process", "params": {}}]).inspect(IMG)
+    assert res["verdict"] == "FAIL"
+    assert "no active checks" in res["aborted"]
+
+
+def test_runtime_verdict_of_nothing_is_incomplete(vsp):
+    from vision_station.core import vsruntime
+    app = vsruntime.load(vsp[0])
+    assert app.verdict({}) == "INCOMPLETE"

@@ -6,6 +6,10 @@ and exchange text lines (ending in \\n or \\r\\n, upper or lower case):
 
     TRIGGER                   inspect every job once
     TRIGGER <job>             inspect one job (its name or id)
+    TRIGGER [<job>] ID=<tag>  the same, with the controller's own part/trigger
+                              tag: every RESULT and DONE of that trigger ends
+                              with ID=<tag>, so a late answer can never be
+                              taken for the next part's (without ID: unchanged)
       -> RESULT <job> <PASS|FAIL|ERROR> <ms> <failed tools, or ->   one per job
       -> DONE <PASS|FAIL|INCOMPLETE> <number of jobs>
     GET <job>.<tool>.<value>  a value from the last run, e.g. frt_top.hole_spacing.value_px
@@ -183,25 +187,34 @@ class LineServer(QObject):
             self._send(sock, "ERROR unknown command: %s" % cmd)
 
     def _trigger(self, sock, arg):
+        tag = ""
+        words = arg.split()
+        if words and words[-1].upper().startswith("ID="):
+            tag = words[-1][3:]
+            arg = " ".join(words[:-1])
+            if not tag or len(tag) > 32 or not all(c.isalnum() or c in "-_." for c in tag):
+                self._send(sock, "ERROR ID must be 1-32 letters, digits, - _ or .")
+                return
+        suffix = (" ID=%s" % tag) if tag else ""
         if self.station.running or self._pending is not None:
-            self._send(sock, "BUSY")
+            self._send(sock, "BUSY" + suffix)
             return
         if arg:
             pid = self._job(arg)
             if pid is None:
-                self._send(sock, "ERROR no job %s" % arg)
+                self._send(sock, "ERROR no job %s%s" % (arg, suffix))
                 return
             pids = [pid]
         else:
             pids = [j["pid"] for j in self.station.jobs]
         if not pids:
-            self._send(sock, "ERROR no application open")
+            self._send(sock, "ERROR no application open" + suffix)
             return
         gate = getattr(self.station, "barcode", None)
         if gate is not None and gate.enabled and gate.pending is None:
-            self._send(sock, "ERROR scan the barcode first, or send CODE <barcode>")
+            self._send(sock, "ERROR scan the barcode first, or send CODE <barcode>" + suffix)
             return
-        self._pending = {"sock": sock, "pids": pids}
+        self._pending = {"sock": sock, "pids": pids, "suffix": suffix}
         self._run = {"results": {}, "errors": {}}
         started = self.station.run_once(pids)
         if not started:
@@ -265,14 +278,15 @@ class LineServer(QObject):
     def _finish(self):
         pend, self._pending = self._pending, None
         results, errors = self._run["results"], self._run["errors"]
+        sfx = pend.get("suffix", "")
         for pid in pend["pids"]:
             if pid in results:
-                self._send(pend["sock"], self._result_line(pid, results[pid]))
+                self._send(pend["sock"], self._result_line(pid, results[pid]) + sfx)
             else:
                 why = errors.get(pid, "not inspected").replace(" ", "-")[:60]
-                self._send(pend["sock"], "RESULT %s ERROR 0 %s" % (self._short(pid), why))
+                self._send(pend["sock"], "RESULT %s ERROR 0 %s%s" % (self._short(pid), why, sfx))
         verdict = self._verdict(pend["pids"], results, errors)
-        self._send(pend["sock"], "DONE %s %d" % (verdict, len(pend["pids"])))
+        self._send(pend["sock"], "DONE %s %d%s" % (verdict, len(pend["pids"]), sfx))
         if self.broadcast:
             for sock in self.clients:
                 if sock is not pend["sock"]:

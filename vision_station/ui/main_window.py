@@ -416,6 +416,12 @@ def open_camera(index):
 
 
 # ================================================================ station
+# Longest a run may take before its jobs are reported as not inspected
+# (Station._overdue). Generous: the first run after start may still build GPU
+# sessions. VS_RUN_LIMIT_S overrides it; 0 switches the watchdog off.
+RUN_LIMIT_S = float(os.environ.get("VS_RUN_LIMIT_S", "90") or 0)
+
+
 class _Worker(QObject):
     done = Signal(int, str, object)          # sequence, job id, result
     failed = Signal(int, str, str)
@@ -776,8 +782,29 @@ class Station(QObject):
         self._seq += 1
         self._codes = {self._seq: code}
         self.running = True
+        self._outstanding = {self._seq: {w[0] for w in work}}
         self._start.emit(self._seq, work)
+        limit = float(getattr(self, "run_limit_s", RUN_LIMIT_S) or 0)
+        if limit > 0:
+            QTimer.singleShot(int(limit * 1000), lambda s=self._seq: self._overdue(s))
         return True
+
+    def _overdue(self, seq):
+        """Watchdog: a run with no answer in time. Its unanswered jobs are
+        reported as not inspected -- never passed -- the line gets DONE
+        INCOMPLETE, and whatever the stuck inspection returns later is
+        ignored (it belongs to an older run). Continuous mode stops: running
+        again into a stuck worker would only queue behind it."""
+        if seq != self._seq or not self.running:
+            return
+        left = sorted(getattr(self, "_outstanding", {}).get(seq, ()))
+        limit = float(getattr(self, "run_limit_s", RUN_LIMIT_S) or 0)
+        self._seq += 1                         # late results of this run are stale
+        self.continuous = False
+        for pid in left:
+            self.runError.emit(pid, "no result within %.0f s - not inspected" % limit)
+        self.running = False
+        self.runFinished.emit()
 
     def _grab_all(self, pids, code):
         """(pid, project, image, tools) for every job that delivered a
@@ -840,6 +867,7 @@ class Station(QObject):
     def _on_done(self, seq, pid, res):
         if seq != self._seq:
             return                           # a stale result from an older run
+        getattr(self, "_outstanding", {}).get(seq, set()).discard(pid)
         code = self._codes.get(seq)
         if code:
             res["barcode"] = code
@@ -933,6 +961,7 @@ class Station(QObject):
 
     def _on_failed(self, seq, pid, msg):
         if seq == self._seq:
+            getattr(self, "_outstanding", {}).get(seq, set()).discard(pid)
             self.runError.emit(pid, msg)
 
     def _on_finished(self, seq):

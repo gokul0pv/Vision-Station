@@ -121,8 +121,10 @@ class Anomaly(Tool):
         backend = self.p.get("backend", "auto")
         precision = self.p.get("precision", "accuracy")
         device = "GPU" if self.p.get("use_gpu", False) else None
-        key = (os.path.abspath(path), backend, precision, device)
+        key = (os.path.abspath(path), backend, precision, device, inference.file_stamp(path))
         if key not in Anomaly._sessions:
+            for old in [k for k in Anomaly._sessions if k[:4] == key[:4]]:
+                Anomaly._sessions.pop(old, None)     # the file was retrained in place
             Anomaly._sessions[key] = inference.load(path, backend, precision, device)
         return Anomaly._sessions[key]
 

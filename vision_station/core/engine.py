@@ -20,6 +20,11 @@ from vision_station import paths
 
 PROJECT_ROOT = paths.PROJECTS
 
+# Steps that prepare an image or a scale and always report "pass": they look
+# at nothing on the part. A recipe made of these alone must not pass parts.
+NOT_CHECKS = {"image_process", "affine_transform", "polar_unwrap", "image_combine",
+              "construct", "calibrate_scale", "calibrate_npoint"}
+
 
 @dataclass
 class Context:
@@ -359,9 +364,10 @@ class Project:
                      and next((t.critical for t in self.tools if t.id == r.tool_id), True)]
         noncrit = [r for r in results if r.status in ("fail", "error") and r not in crit_fail]
         verdict = "FAIL" if crit_fail else ("WARN" if noncrit else "PASS")
-        if not any(t.enabled for t in tool_list):
-            # A recipe with no checks, or every check switched off, looked at
-            # nothing: it must not pass every part that comes along.
+        if not any(t.enabled and t.type_name not in NOT_CHECKS for t in tool_list):
+            # A recipe with no checks, every check switched off, or only image
+            # preparation steps looked at nothing: it must not pass every part
+            # that comes along.
             verdict = "FAIL"
             aborted = aborted or "no active checks in this job"
         if barcode_ng:

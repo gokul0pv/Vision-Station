@@ -35,9 +35,11 @@ def _load(path, force_cpu=True, backend="auto", precision="accuracy"):
     # force_cpu False means the tool's "Use GPU" is ticked; True leaves the
     # choice to the machine default (VS_DEVICE), which is CPU unless set.
     device = None if force_cpu else "GPU"
-    key = (os.path.abspath(path), backend, precision, device)
+    key = (os.path.abspath(path), backend, precision, device, runtime().file_stamp(path))
     if key in _SESSIONS:
         return _SESSIONS[key]
+    for old in [k for k in _SESSIONS if k[:4] == key[:4]]:
+        _SESSIONS.pop(old, None)                 # the file was retrained in place
     model = runtime().load(path, backend, precision, device)
 
     names = {}
