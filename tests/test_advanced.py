@@ -958,7 +958,7 @@ def test_restore_defaults_on_general_and_security(qb, qapp, monkeypatch):
     dlg.close()
 
 
-# ---------------------------------------------------------------- Vision Forge
+# ---------------------------------------------------------------- Vision on Rust
 FAKE_FORGE = r"""
 import json, os, sys
 a = sys.argv
@@ -1085,7 +1085,7 @@ def test_with_vision_forge_any_big_enough_graphics_card_can_train(monkeypatch):
     monkeypatch.setattr(SP, "current", lambda: (amd, SP.plan(amd)))
     monkeypatch.setattr(A, "forge_cmd", lambda: ["vforge.exe"])
     ok, why = A.can_train()
-    assert ok and "Vision Forge" in why and "Radeon" in why
+    assert ok and "Vision on Rust" in why and "Radeon" in why
     monkeypatch.setattr(A, "forge_cmd", lambda: None)
     assert not A.can_train()[0]                 # Ultralytics needs NVIDIA
 

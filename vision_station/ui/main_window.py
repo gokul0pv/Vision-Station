@@ -6228,7 +6228,7 @@ class QuickBuild(QMainWindow):
         self._settings().setValue("advanced_training/model", size)
 
     def advanced_engine(self):
-        """Settings > General > AI engine: forge (Vision Forge, default) or
+        """Settings > General > AI engine: forge (Vision on Rust, default) or
         ultralytics."""
         from vision_station.core.advanced import ENGINES
         v = str(self._settings().value("advanced_training/engine", "forge") or "forge")

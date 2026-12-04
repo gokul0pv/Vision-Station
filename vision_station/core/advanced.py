@@ -122,7 +122,7 @@ def train_python():
 WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "advanced_worker.py")
 
 # ---------------------------------------------------------------- the trainers
-# "forge": Vision Forge (vforge.exe), this application's own detector --
+# "forge": Vision on Rust (vforge.exe, formerly Vision Forge), this application's own detector --
 # network, training and ONNX export written in Rust on burn (MIT/Apache),
 # trained from scratch on the job's own pictures: no Ultralytics code or
 # weights (AGPL), no Python environment, any graphics card (Vulkan).
@@ -146,7 +146,7 @@ def forge_exe():
 
 
 def forge_cmd():
-    """The command that starts Vision Forge, or None."""
+    """The command that starts Vision on Rust, or None."""
     exe = forge_exe()
     return [exe] if exe else None
 
@@ -175,9 +175,9 @@ def can_train():
         except Exception:
             g = None
         if g is not None:
-            return True, "Vision Forge on %s (%.0f GB)" % g
+            return True, "Vision on Rust on %s (%.0f GB)" % g
         if t["possible"]:
-            return True, "Vision Forge " + t["why"]
+            return True, "Vision on Rust " + t["why"]
     if not t["possible"]:
         return False, t["why"]
     py = train_python()
@@ -227,7 +227,7 @@ def base_weights(size=None):
 
 
 def forge_size(size=None):
-    """(Vision Forge size letter, batch) for a model size setting; YOLO26
+    """(Vision on Rust size letter, batch) for a model size setting; YOLO26
     sizes take the same-sized forge network."""
     key = str(size or "small").replace("26-", "")
     letter = FORGE_SIZES.get(key, "n")
@@ -804,7 +804,7 @@ class Session:
         elif want == "ultralytics" and self.python is None and self.forge:
             want = "forge"
         self.engine = want
-        self.net_imgsz = IMGSZ        # the network's input; Vision Forge's is smaller
+        self.net_imgsz = IMGSZ        # the network's input; Vision on Rust's is smaller
         self.grab = grab
         self.light = light
         self.light_level = light_level
@@ -959,7 +959,7 @@ class Session:
         if self.engine == "forge" and self.forge is None or \
                 self.engine == "ultralytics" and self.python is None:
             raise RuntimeError("The training environment is not installed on this PC "
-                               "(Vision Forge: models/forge/vforge.exe).")
+                               "(Vision on Rust: models/forge/vforge.exe).")
         items, skip = learnable(self.project.spec)
         if not items:
             raise ValueError("This job has no part or text checks to learn. Mark the parts "
@@ -1266,7 +1266,7 @@ class Session:
                 t = m.get("t")
                 if t == "start":
                     self._set(epochs=int(m.get("epochs") or epochs))
-                    self._stage("train", 0.0, "Vision Forge, on the graphics card" if forge
+                    self._stage("train", 0.0, "Vision on Rust, on the graphics card" if forge
                                 else "on %s" % m.get("device", "the GPU"))
                 elif t == "batch":
                     e, b, nb = int(m["epoch"]), int(m["batch"]), max(1, int(m["batches"]))
@@ -1395,7 +1395,7 @@ class Session:
         shutil.copyfile(onnx, tmp)
         os.replace(tmp, model_path(self.folder))
         # its weights, for the next teaching run to start from (_warm_start)
-        for ext in (".pt", ".vfm"):                 # Ultralytics' or Vision Forge's
+        for ext in (".pt", ".vfm"):                 # Ultralytics' or Vision on Rust's
             w = os.path.splitext(onnx)[0] + ext
             if os.path.isfile(w):
                 shutil.copyfile(w, os.path.join(adv, "model%s.tmp" % ext))

@@ -252,7 +252,7 @@ class GeneralPage(Page):
             and qb.set_advanced_training(v))
         # not possible here: it can be switched off, never on
         self.useAdvanced.setEnabled(possible or on)
-        self.engine = _combo([("Vision Forge - own model, no licence limits", "forge"),
+        self.engine = _combo([("Vision on Rust - own model, no licence limits", "forge"),
                               ("Ultralytics YOLO - needs its training environment",
                                "ultralytics")], 280)
         self.engine.setObjectName("advancedEngine")
@@ -260,7 +260,7 @@ class GeneralPage(Page):
             else "forge"
         self.engine.setCurrentIndex(max(0, self.engine.findData(cur)))
         g.add_row("AI engine", self.engine,
-                  help="Vision Forge is this application's own detector, trained from scratch "
+                  help="Vision on Rust is this application's own detector, trained from scratch "
                        "on the job's pictures (no Python, any graphics card). Ultralytics "
                        "YOLO is AGPL-licensed. When the chosen one is not installed, the "
                        "other is used.")

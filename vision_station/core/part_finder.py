@@ -89,6 +89,16 @@ def _net():
     return _NET[dev]
 
 
+def _size():
+    """The model's input side: 1280 for the YOLOE model, 640 for a Vision
+    on Rust one. Tiles are cut at this size (at native zoom)."""
+    try:
+        d = _net().input_shape()[2]
+        return int(d) if isinstance(d, int) and d >= 32 else SIZE
+    except Exception:
+        return SIZE
+
+
 def device_name():
     try:
         return "GPU" if any(p != "CPUExecutionProvider" for p in _net().providers) else "CPU"
@@ -97,7 +107,8 @@ def device_name():
 
 
 # ---------------------------------------------------------------- the network
-def _letterbox(img, size=SIZE):
+def _letterbox(img, size=None):
+    size = size or _size()
     h, w = img.shape[:2]
     s = min(size / float(w), size / float(h))
     nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
@@ -119,11 +130,12 @@ def _infer(img, max_side=MAX_SIDE):
     """Raw candidates in img's pixels: (boxes x1y1x2y2 N x 4, scores N)."""
     if img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    lb, s = _letterbox(img)
+    size = _size()
+    lb, s = _letterbox(img, size)
     x = lb[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-    out = _net()(x)[0][0]                      # 37 x N
+    out = _net()(x)[0][0]                      # box 4, score, (YOLOE: 32 mask) x N
     score = out[4]
-    keep = (score >= 0.02) & (np.maximum(out[2], out[3]) <= max_side * SIZE)
+    keep = (score >= 0.02) & (np.maximum(out[2], out[3]) <= max_side * size)
     cx, cy, w, h = out[0, keep], out[1, keep], out[2, keep], out[3, keep]
     boxes = np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], 1) / s
     return boxes.astype(np.float32), score[keep].astype(np.float32)
@@ -156,17 +168,18 @@ def candidates(img, conf=0.10, progress=None, zooms=ZOOMS):
     h, w = img.shape[:2]
     all_b, all_s = [], []
     tiles = []
+    size = _size()
     for z in zooms:
-        src = int(round(SIZE / z))
-        ov = int(round(OVERLAP / z))
+        src = int(round(size / z))
+        ov = int(round(OVERLAP * size / SIZE / z))
         if z <= 1.0 or max(h, w) > src * 0.75:
             tiles += [(x, y, src) for y in _starts(h, src, ov) for x in _starts(w, src, ov)]
-    passes = len(tiles) + (1 if max(h, w) > SIZE else 0)
+    passes = len(tiles) + (1 if max(h, w) > size else 0)
     done = 0
     for x0, y0, src in tiles:
         tile = img[y0:y0 + src, x0:x0 + src]
         th, tw = tile.shape[:2]
-        z = SIZE / float(max(th, tw)) if max(th, tw) < SIZE else 1.0
+        z = size / float(max(th, tw)) if max(th, tw) < size else 1.0
         if z > 1.0:
             tile = cv2.resize(tile, (int(round(tw * z)), int(round(th * z))),
                               interpolation=cv2.INTER_CUBIC)
@@ -184,7 +197,7 @@ def candidates(img, conf=0.10, progress=None, zooms=ZOOMS):
         done += 1
         if progress:
             progress(done, passes)
-    if max(h, w) > SIZE:
+    if max(h, w) > size:
         b, s = _infer(img, max_side=0.6)     # the coarsest pass: big parts
         k = s >= conf
         all_b.append(b[k])
