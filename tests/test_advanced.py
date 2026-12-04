@@ -449,11 +449,18 @@ def test_cancel_kills_the_worker_at_once(tmp_path, worker, monkeypatch):
     assert not os.path.exists(os.path.join(p.folder, "advanced"))
 
 
-def test_retraining_replaces_the_pictures_rather_than_adding_more(tmp_path, faked):
+def test_retraining_adds_the_new_pictures_to_the_earlier_ones(tmp_path, faked):
+    """Positions pile up: a re-teach after a tilted board learns the new
+    pictures and keeps the earlier teachings'; unticked, it starts over."""
     p = job(tmp_path)
     assert run(A.Session(p, grabber()))["ok"]
     p = Project(p.folder)
-    assert run(A.Session(p, grabber()))["ok"]
+    st = run(A.Session(p, grabber()))
+    assert st["ok"] and st["earlier"] == 3 and st["result"]["pictures"] == 6
+    assert len(glob.glob(os.path.join(p.folder, "advanced", "good", "good_*.png"))) == 6
+    assert len(glob.glob(os.path.join(p.folder, "training", "u0", "ok", "*"))) == 6
+    p = Project(p.folder)
+    assert run(A.Session(p, grabber(), keep_earlier=False))["ok"]
     assert len(glob.glob(os.path.join(p.folder, "training", "u0", "ok", "*"))) == 3
     A.remove(p.folder)
     assert not os.path.exists(os.path.join(p.folder, "advanced"))
@@ -1098,3 +1105,112 @@ def test_the_engine_setting_reaches_the_training(qb, qapp, monkeypatch):
     qb.set_advanced_training(True)
     qb.teaching_run()
     assert sessions and sessions[0].engine == "ultralytics"
+
+
+def test_rounds_wait_for_the_board_and_take_one_picture_per_light_level(tmp_path, faked):
+    """Model teaching run on a camera: the board placed (tilted) by hand, then
+    ROUND pictures at the light levels in turn, as many rounds as wanted."""
+    class Light:
+        def __init__(self):
+            self.levels = []
+
+        def use_job_level(self, pid, level):
+            pass
+
+        def hold(self, token):
+            pass
+
+        def release(self, token):
+            pass
+
+        def settle(self):
+            pass
+
+        def job_level(self, pid, level):
+            return 100
+
+        def send_level(self, v):
+            self.levels.append(v)
+    p = job(tmp_path)
+    light = Light()
+    sess = A.Session(p, grabber(), light=light, pid="j", rounds=True).start()
+
+    def until(cond, what):
+        t0 = time.time()
+        while not cond(sess.snapshot()):
+            assert time.time() - t0 < 30, what
+            time.sleep(0.02)
+    until(lambda s: s["waiting"], "the first position was not waited for")
+    assert sess.snapshot()["taken"] == 0 and not sess.finish_capture(),         "trained with no pictures"
+    for k in (1, 2):
+        assert sess.take_round()
+        until(lambda s: s["waiting"] and s["taken"] == k * A.ROUND, "round %d" % k)
+    picture_levels = light.levels[:2 * A.ROUND]
+    assert sorted(set(picture_levels[:A.ROUND])) == sorted(
+        {max(1, min(255, int(round(100 * (1 + s))))) for s in A.LIGHT_STEPS}),         "a round did not go through every light level once"
+    assert sess.finish_capture()
+    assert sess.wait(60)
+    st = sess.snapshot()
+    assert st["ok"], st["error"]
+    assert st["result"]["pictures"] == 2 * A.ROUND
+    assert len(glob.glob(os.path.join(p.folder, "advanced", "good", "good_*.png"))) == 2 * A.ROUND
+
+
+def test_cancelled_while_waiting_for_the_board(tmp_path, faked):
+    p = job(tmp_path)
+    sess = A.Session(p, grabber(), rounds=True).start()
+    t0 = time.time()
+    while not sess.snapshot()["waiting"]:
+        assert time.time() - t0 < 30
+        time.sleep(0.02)
+    assert sess.cancel()
+    assert sess.wait(30) and sess.snapshot()["cancelled"]
+    assert not os.path.exists(os.path.join(p.folder, "advanced"))
+
+
+def test_the_window_takes_rounds_then_offers_the_live_test(qapp, tmp_path, faked):
+    from PySide6.QtWidgets import QMainWindow
+    from vision_station.ui.advanced_training import AdvancedTrainingDialog
+    win = QMainWindow()
+    win.show()
+    p = job(tmp_path)
+    s = A.Session(p, grabber(), rounds=True)
+    s.live_test = True
+    dlg = AdvancedTrainingDialog(win, s, "Job 1")
+    s.start()
+    dlg.show()
+    assert _pump(qapp, lambda: dlg.takeBtn.isEnabled() and dlg.roundBox.isVisible())
+    assert not dlg.trainBtn.isEnabled(), "Train offered before any picture"
+    dlg.takeBtn.click()
+    assert _pump(qapp, lambda: dlg.trainBtn.isEnabled(), 30)
+    assert str(A.ROUND) in dlg.trainBtn.text() and dlg.thumb.pixmap() is not None
+    dlg.trainBtn.click()
+    assert _pump(qapp, lambda: dlg.outcome == "ok", 60)
+    assert dlg.testBtn.isVisible() and not dlg.roundBox.isVisible()
+    dlg.testBtn.click()
+    assert s.want_live_test and not dlg.isVisible()
+    win.close()
+
+
+def test_the_live_test_shows_each_check_and_its_lowest_ai_confidence(qapp, tmp_path):
+    from vision_station.ui.live_test import LiveTestDialog
+    from vision_station.ui.main_window import records_for
+    p = job(tmp_path)
+    confs = iter([0.9, 0.4, 0.7])
+
+    def inspect(img):
+        res = p.inspect(img, source="live_test", keep_images=True)
+        c = next(confs, 0.7)
+        for t in res["tools"]:
+            t["values"] = dict(t.get("values") or {}, ai_confidence=c, ai_found=c > 0.5)
+        return res
+    dlg = LiveTestDialog(None, "Job 1", grabber(), inspect, records_for).start()
+    dlg.show()
+    assert _pump(qapp, lambda: dlg.frames >= 3, 30)
+    dlg.pauseBtn.setChecked(True)
+    assert "checks pass" in dlg.head.text()
+    rows = {dlg.table.item(i, 0).text(): dlg.table.item(i, 3).text()
+            for i in range(dlg.table.rowCount())}
+    assert rows["u0"] == "0.40", "the lowest confidence was not kept"
+    dlg.accept()
+    assert not dlg._thread.is_alive(), "the camera loop outlived the window"

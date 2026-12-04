@@ -143,6 +143,66 @@ def images_in(folder):
         return []
 
 
+def oldest_images(folder):
+    """A job folder's images, oldest written first: the order they arrived."""
+    try:
+        with os.scandir(folder) as it:
+            found = [(e.stat().st_mtime, e.name, e.path) for e in it
+                     if e.is_file() and e.name.lower().endswith(IMAGE_EXTS)]
+    except OSError:
+        return []
+    return [p for _t, _n, p in sorted(found)]
+
+
+# A picture written into a job folder less than this long ago may still be
+# being written; its size must hold still for SETTLE_S before it is read.
+SETTLE_S = 0.3
+WRITE_WAIT_S = 3.0
+
+
+def take_image(folder, wait_s=WRITE_WAIT_S):
+    """(image, path, error) for the oldest picture in a job folder, and the
+    picture deleted from the folder -- it is in memory now, inspected once and
+    never again. A picture still being written is waited for; one that will
+    not load once written in full is renamed '<name>.unreadable', out of the
+    queue, so a bad file cannot hold up every later board."""
+    files = oldest_images(folder)
+    if not files:
+        return None, None, "no images in %s" % folder
+    path = files[0]
+    deadline = time.time() + wait_s
+    last = None
+    while True:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None, None, "%s went away" % os.path.basename(path)
+        size = (st.st_size, st.st_mtime)
+        fresh = time.time() - st.st_mtime < SETTLE_S
+        if (not fresh and size == last) or (not fresh and last is None and st.st_size > 0):
+            img = imio.imread(path)
+            if img is not None:
+                break
+        if time.time() >= deadline:
+            img = imio.imread(path)
+            if img is not None:
+                break
+            try:
+                os.replace(path, path + ".unreadable")
+            except OSError:
+                pass
+            return None, None, "could not read %s - renamed .unreadable" % os.path.basename(path)
+        last = size
+        time.sleep(0.05)
+    try:
+        os.remove(path)
+    except OSError as e:
+        # still on disk: it would be inspected again on the next run
+        return None, None, "could not delete %s after reading it: %s" % (
+            os.path.basename(path), e.strerror or e)
+    return img, path, ""
+
+
 class ImageSource:
     """What feeds a job: its reference image, image files, a folder, or a
     camera. Taught with the job and saved in it (project.json, "image_source"),
@@ -163,6 +223,9 @@ class ImageSource:
         self.mode = "reference"
         self.files = []
         self.folder = ""
+        # A job folder: oldest picture first, deleted once taken, so no
+        # picture is inspected twice or for the wrong board (take_image)
+        self.consume = False
         self.index = -1
         self.camera = None
         self.camera_index = 0
@@ -189,6 +252,8 @@ class ImageSource:
         out = {"mode": self.mode, "paths": list(self.files) if self.mode == "files" else [],
                "folder": self.folder if self.mode == "folder" else "",
                "camera": int(self.camera_index)}
+        if self.mode == "folder" and self.consume:
+            out["consume"] = True
         if self.mono:
             out["mono"] = self.mono
         return out
@@ -203,6 +268,7 @@ class ImageSource:
             src.mode = "files" if src.files else "reference"
         elif mode == "folder" and spec.get("folder"):
             src.mode, src.folder = "folder", spec["folder"]
+            src.consume = bool(spec.get("consume"))
         elif mode == "camera":
             src.mode, src.camera_index = "camera", int(spec.get("camera", 0))
         src.mono = spec.get("mono") or None
@@ -224,10 +290,16 @@ class ImageSource:
         self.index = -1
         self.mode = "files" if self.files else "reference"
 
-    def use_folder(self, folder):
+    def use_folder(self, folder, consume=False):
         self.stop_camera()
         self.folder, self.files, self.index = folder, [], -1
+        self.consume = bool(consume)
         self.mode = "folder"
+
+    def waiting(self):
+        """A job folder with nothing in it: its next picture has not arrived."""
+        return (self.mode == "folder" and self.consume
+                and not oldest_images(self._abs(self.folder)))
 
     def use_camera(self, camera, index=0):
         """camera: anything with get_frame() -- a started CameraThread."""
@@ -247,7 +319,9 @@ class ImageSource:
     def grab(self):
         self.last_error = ""
         img, path = None, None
-        if self.mode in ("files", "folder"):
+        if self.mode == "folder" and self.consume:
+            img, path, self.last_error = take_image(self._abs(self.folder))
+        elif self.mode in ("files", "folder"):
             if self.mode == "folder" and (not self.files or self.index + 1 >= len(self.files)):
                 # Re-scan to pick up new images, then carry on AFTER the last
                 # one inspected. Restarting from the top re-inspected old parts
@@ -317,7 +391,7 @@ class ImageSource:
         if self.mode == "files":
             return "image files (%d), #%d" % (len(self.files), self.index + 1)
         if self.mode == "folder":
-            return "folder %s" % self.folder
+            return ("job folder %s" if self.consume else "folder %s") % self.folder
         if self.mode == "camera":
             return "camera %d" % self.camera_index
         return "reference image"
@@ -819,6 +893,8 @@ class Station(QObject):
                 # taken at -- before its picture; the grab waits for frames
                 # exposed after the change
                 self.light.use_job_level(pid, p.spec.get("light_level"))
+            if self.continuous and self.sources[pid].waiting():
+                continue                     # its next picture has not arrived yet
             img = self.sources[pid].grab()
             if img is None:
                 self.acquisition_errors += 1
@@ -2371,6 +2447,14 @@ class ImageSourceDialog(QDialog):
         self.folderEdit.textEdited.connect(lambda _t: self.rFolder.setChecked(True))
         browse = QPushButton("Browse...")
         browse.clicked.connect(lambda: self._pick_folder())
+        from PySide6.QtWidgets import QCheckBox
+        self.consume = QCheckBox("Job folder: oldest picture first, deleted once taken")
+        self.consume.setToolTip(
+            "Each picture is inspected once and removed from the folder, so a picture is "
+            "never inspected twice or for another board. Keep result pictures on in "
+            "Settings > Results to keep a copy. With barcodes, one job at a time, the "
+            "board's next job is taken as soon as a picture lands in its folder.")
+        self.consume.setChecked(self.src.mode == "folder" and self.src.consume)
         self.camIndex = QSpinBox()
         self.camIndex.setRange(0, 16)
         self.camIndex.setValue(self.src.camera_index)
@@ -2406,7 +2490,10 @@ class ImageSourceDialog(QDialog):
         frow = QHBoxLayout()
         frow.addWidget(self.folderEdit, 1)
         frow.addWidget(browse)
-        self.folderBox = indented(frow)
+        fcol = QVBoxLayout()
+        fcol.addLayout(frow)
+        fcol.addWidget(self.consume)
+        self.folderBox = indented(fcol)
         lay.addWidget(self.folderBox)
         lay.addWidget(self.rCam)
         crow = QHBoxLayout()
@@ -2466,7 +2553,7 @@ class ImageSourceDialog(QDialog):
             if not os.path.isdir(folder):
                 QMessageBox.warning(self, "Image Source", "That folder does not exist.")
                 return False
-            self.src.use_folder(folder)
+            self.src.use_folder(folder, consume=self.consume.isChecked())
         elif self.rCam.isChecked():
             try:
                 cam = self.open_camera(self.camIndex.value())
@@ -4634,6 +4721,12 @@ class QuickBuild(QMainWindow):
         rp.addWidget(self.boardPanel)
         self.cycle = None                   # the board being taken, or None
         self.last_cycle = None
+        # a board's job fed from a job folder is taken when its picture lands
+        self._folder_watch = QTimer(self)
+        self._folder_watch.setInterval(300)
+        self._folder_watch.timeout.connect(self._watch_job_folder)
+        self._folder_watch.start()
+        self._folder_tried = None
         self.scanner = SerialScanner(self)
         self.scanner.scanned.connect(self.barcode_scanned)
         self.scanner.error.connect(lambda m: self.statusBar().showMessage("Scanner: " + m, 10000))
@@ -5735,6 +5828,9 @@ class QuickBuild(QMainWindow):
         self.statusBar().showMessage("Board %s: %d job%s, one picture each" % (
             code, n, "" if n == 1 else "s"), 6000)
         self._show_cycle()
+        first = self.station.sources.get(self.cycle.current()["pid"]) if n else None
+        if first is not None and first.waiting():
+            return True                      # taken when its picture lands (_watch_job_folder)
         if capture and not self.station.running:
             self.capture_next()
         return True
@@ -5758,6 +5854,31 @@ class QuickBuild(QMainWindow):
         self._show_cycle()
         return started
 
+    def _watch_job_folder(self):
+        """The board waits for a job whose pictures come from a job folder
+        (Image Source > Folder, deleted once taken): the picture landing there
+        is the Capture press. A picture that already failed once is not
+        retried until another one arrives."""
+        c = self.cycle
+        if c is None or c.done or c.busy or self.station.running:
+            return
+        cur = c.current()
+        src = self.station.sources.get(cur["pid"]) if cur else None
+        if src is None or src.mode != "folder" or not src.consume:
+            return
+        files = oldest_images(src._abs(src.folder))
+        if not files:
+            return
+        try:
+            stamp = os.path.getmtime(files[0])   # a camera may reuse one file name
+        except OSError:
+            return
+        key = (c.code, cur["pid"], files[0], stamp)
+        if key == self._folder_tried:
+            return
+        self._folder_tried = key
+        self.capture_next()
+
     def _cycle_result(self, pid, res):
         """True when this result is the board's picture for the job being
         captured -- and only then is it counted toward the board."""
@@ -5774,9 +5895,13 @@ class QuickBuild(QMainWindow):
             self._finish_board()
         else:
             nxt = c.current()
-            self.statusBar().showMessage("Board %s: %d of %d taken - place it for %s and "
-                                         "press Capture" % (c.code, c.taken, c.total,
-                                                            nxt["name"]), 10000)
+            src = self.station.sources.get(nxt["pid"])
+            how = ("waiting for its picture in %s" % src.folder
+                   if src is not None and src.mode == "folder" and src.consume
+                   else "place it for %s and press Capture" % nxt["name"])
+            self.statusBar().showMessage("Board %s: %d of %d taken - %s%s" % (
+                c.code, c.taken, c.total, ("%s " % nxt["name"]) if "waiting" in how else "",
+                how), 10000)
         self._show_cycle()
 
     def _show_cycle(self):
@@ -6052,6 +6177,10 @@ class QuickBuild(QMainWindow):
                                 "Model teaching run...", lambda: self.teaching_run([pid]))
                 a.setEnabled(not self.station.running)
             if trained:
+                src = self.station.sources.get(pid)
+                a = m.addAction("Live test on camera...", lambda: self.live_test(pid))
+                a.setEnabled(not self.station.running and src is not None
+                             and src.mode == "camera")
                 m.addAction("Remove advanced model...", lambda: self.remove_advanced(pid))
             m.addSeparator()
         a = m.addAction("Add Job...", self.add_job)
@@ -6218,8 +6347,12 @@ class QuickBuild(QMainWindow):
         kw = dict(session_kw or {})
         kw.setdefault("model_size", self.advanced_model_size())
         kw.setdefault("engine", self.advanced_engine())
+        # a camera job is taught in rounds: the board placed and tilted by
+        # hand between them, each round's pictures one per light level
+        kw.setdefault("rounds", cam)
         sess = advanced.Session(p, grab, light=self.station.light if cam else None,
                                 light_level=p.spec.get("light_level"), pid=pid, **kw)
+        sess.live_test = cam
         self._adv_session = sess
         outcome = run_training(self, sess, self.job_name(pid))
         self._adv_session = None
@@ -6227,6 +6360,8 @@ class QuickBuild(QMainWindow):
             self.reload_job(pid)
             self.statusBar().showMessage("%s: advanced model trained and in use" %
                                          self.job_name(pid), 10000)
+            if getattr(sess, "want_live_test", False):
+                self.live_test(pid)
         else:
             self._adv_postponed.add(pid)
             self.statusBar().showMessage(
@@ -6234,6 +6369,32 @@ class QuickBuild(QMainWindow):
                     self.job_name(pid), "cancelled" if outcome == "cancelled" else "stopped"),
                 10000)
         return outcome
+
+    def live_test(self, pid):
+        """The job's camera picture inspected again and again, every check
+        found or missed with its AI confidence -- for tilting the board by
+        hand after a teaching run. Nothing saved or counted; the light is on
+        at the job's level while it is open."""
+        from vision_station.ui.live_test import LiveTestDialog
+        p = self.station.projects.get(pid)
+        src = self.station.sources.get(pid)
+        if p is None or src is None or src.mode != "camera" or self.station.running:
+            return None
+        light = self.station.light
+        light.use_job_level(pid, p.spec.get("light_level"))
+        light.hold("live test")
+        light.settle()
+
+        def inspect(img):
+            proj = self.station.projects.get(pid) or p
+            return proj.inspect(img, source="live_test", keep_images=True)
+        dlg = LiveTestDialog(self, self.job_name(pid), src.grab, inspect, records_for)
+        try:
+            dlg.start()
+            dlg.exec()
+        finally:
+            light.release("live test")
+        return dlg
 
     def remove_advanced(self, pid, confirm=True):
         """The job's advanced model and the good pictures it added, gone."""
@@ -6799,6 +6960,11 @@ class QuickBuild(QMainWindow):
         dlg.activateWindow()
         return dlg
 
+    def _live_angle_changed(self, index, angle):
+        dlg = getattr(self, "_settings_dialog", None)
+        if dlg and dlg.isVisible() and dlg.cameraPage.slot.value() == index:
+            dlg.cameraPage.rotation.setValue(angle)
+
     def show_live_camera(self, index=None):
         """The Live Camera window: one, brought forward if already open."""
         from vision_station.ui.live_view import LiveCameraWindow
@@ -6811,6 +6977,7 @@ class QuickBuild(QMainWindow):
             w = LiveCameraWindow(open_camera, self._settings(),
                                  index=0 if index is None else index, parent=self)
             w.setAttribute(Qt.WA_DeleteOnClose, True)
+            w.angleChanged.connect(self._live_angle_changed)
             self._live_camera = w
             # aiming and focusing need the part lit: the light is on while
             # Live Camera is open

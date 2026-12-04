@@ -33,10 +33,10 @@ never pays for it.
 import ctypes
 import sys
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import (QApplication, QDialog, QMainWindow, QMdiSubWindow, QMenu,
-                               QMessageBox, QWidget)
+from PySide6.QtWidgets import (QApplication, QDialog, QDockWidget, QMainWindow, QMdiSubWindow,
+                               QMenu, QMessageBox, QWidget)
 
 _state = {"on": False, "filter": None, "live": None, "hooked": False}
 
@@ -85,11 +85,24 @@ def _dwm_set(hwnd, attr, value):
     return ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
 
 
+# Kinds of top-level window that get the glass: main windows, dialogs, tool
+# windows and any plain widget opened as a window (Live Camera). Only
+# QMainWindow and QDialog did, so every other window stayed solid.
+_WINDOW_TYPES = (Qt.Window, Qt.Dialog, Qt.Tool)
+
+
 def _is_window(w):
-    """A main window or a dialog -- not a popup."""
-    if not isinstance(w, (QMainWindow, QDialog)) or not w.isWindow():
+    """A window of the application -- not a popup, menu, tooltip or a
+    floating dock (it docks back into its main window)."""
+    try:
+        if not isinstance(w, QWidget) or not w.isWindow():
+            return False
+        if isinstance(w, (QMenu, QDockWidget)) or _cls(w) in ("QComboBoxPrivateContainer",
+                                                              "QTipLabel"):
+            return False
+        return w.windowType() in _WINDOW_TYPES
+    except RuntimeError:                       # deleted
         return False
-    return not (w.windowFlags() & Qt.Popup) == Qt.Popup
 
 
 def _is_popup(w):
@@ -112,9 +125,17 @@ def has_alpha(w):
 
 
 def prepare(w):
-    """Before w is first shown: made with an alpha channel when glass is on."""
-    if live() and not w.testAttribute(Qt.WA_TranslucentBackground):
+    """Before w is first shown: made with an alpha channel when glass is on.
+    Its native window may exist already -- anything asking for its handle (a
+    dialog it owns, winId()) makes one -- and that one has no alpha: the main
+    window then had no glass at all. Not shown yet, so it is let go and made
+    anew, with alpha, when it is shown."""
+    if not live():
+        return
+    if not w.testAttribute(Qt.WA_TranslucentBackground):
         w.setAttribute(Qt.WA_TranslucentBackground, True)
+    if w.windowHandle() is not None and not has_alpha(w) and not w.isVisible():
+        w.destroy()
 
 
 def apply_live(w, on):
@@ -148,20 +169,20 @@ def remake(w):
         return
     state, geo = w.windowState(), w.geometry()
     w.setAttribute(Qt.WA_TranslucentBackground, True)
-    if isinstance(w, QDialog):
-        # a dialog with an owner is not made again by setting its flags:
-        # its native window is let go and made anew as it is shown
+    if not isinstance(w, QDialog):
+        w.setWindowFlags(w.windowFlags())
+        w.setGeometry(geo)
+        w.setWindowState(state)
+        w.show()
+    if isinstance(w, QDialog) or not has_alpha(w):
+        # a dialog or tool window with an owner is not made again by setting
+        # its flags: its native window is let go and made anew as it is shown
         w.hide()
         w.destroy()
         w.setGeometry(geo)
         w.show()
         w.raise_()
         w.activateWindow()
-        return
-    w.setWindowFlags(w.windowFlags())
-    w.setGeometry(geo)
-    w.setWindowState(state)
-    w.show()
 
 
 # The tint over the system's frost, as Windows' own frosted surfaces lay it:
@@ -212,10 +233,27 @@ class _Painter(QObject):
     the theme's plain colour where the window cannot be see-through."""
 
     def eventFilter(self, obj, ev):
-        if not _state["on"]:
-            return False
         et = ev.type()
+        if not _state["on"]:
+            # glass off: a window made see-through for it is painted solid --
+            # its background stayed see-through, with no frost behind it
+            if et == QEvent.Paint and isinstance(obj, QWidget) and _is_window(obj) \
+                    and obj.testAttribute(Qt.WA_TranslucentBackground):
+                if obj.property("_vsLive"):
+                    apply_live(obj, False)
+                p = QPainter(obj)
+                p.setClipRegion(ev.region())
+                p.setCompositionMode(QPainter.CompositionMode_Source)
+                p.fillRect(obj.rect(), _plain())
+                p.end()
+            return False
         if et == QEvent.Show and isinstance(obj, QWidget) and obj.isWindow() and live() \
+                and _is_window(obj) and not has_alpha(obj):
+            # made without an alpha channel (before glass was on, or a kind of
+            # window nothing prepared): made again once it is up -- not in
+            # this event, destroying a window inside its Show hangs
+            _remake_later(obj)
+        elif et == QEvent.Show and isinstance(obj, QWidget) and obj.isWindow() and live() \
                 and not obj.property("_vsLive") and (_is_window(obj) or _is_popup(obj)) \
                 and obj.testAttribute(Qt.WA_TranslucentBackground) and has_alpha(obj):
             apply_live(obj, True)
@@ -246,6 +284,27 @@ class _Painter(QObject):
                 p.fillRect(obj.rect(), _plain())
             p.end()
         return False
+
+
+def _remake_later(w):
+    """w made again with an alpha channel, after the event that showed it.
+    A modal dialog is left solid: hiding it would end its exec() as if
+    cancelled. Dialogs are made see-through as they are built, so only one
+    built before glass was switched on can be in that state."""
+    if w.property("_vsRemaking") or (isinstance(w, QDialog) and w.isModal()):
+        return
+    w.setProperty("_vsRemaking", True)
+
+    def go():
+        try:
+            w.setProperty("_vsRemaking", False)
+            if live() and w.isVisible() and not has_alpha(w):
+                remake(w)
+                if has_alpha(w):
+                    apply_live(w, True)
+        except RuntimeError:                   # closed and deleted meanwhile
+            pass
+    QTimer.singleShot(0, go)
 
 
 def _hook_dialogs():
@@ -294,7 +353,17 @@ def set_enabled(on, app=None):
     # main windows first: making one again makes the dialogs it owns again
     # too, and a dialog done before it lost its glass
     for w in sorted(app.topLevelWidgets(), key=lambda x: 0 if isinstance(x, QMainWindow) else 1):
-        if not w.isWindow() or not w.isVisible():
+        if not w.isWindow():
+            continue
+        if not w.isVisible():
+            # Hidden windows kept for later (Settings, panels) were skipped:
+            # they came back without glass, or still glass after it was
+            # switched off. Made right now, while nobody sees them.
+            if live_supported() and _is_window(w):
+                if on:
+                    prepare(w)
+                elif w.property("_vsLive"):
+                    apply_live(w, False)
             continue
         if live_supported() and (_is_window(w) or _is_popup(w)):
             if on:

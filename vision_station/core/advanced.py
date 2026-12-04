@@ -57,6 +57,12 @@ SYNTH_PER = 4               # positions each picture is also shown at, for train
 SHIFT = 0.06                # up to this share of the picture, either way, the board is put
 TURN = 4.0                  # up to this many degrees turned
 LIGHT_STEPS = (0.0, -0.08, 0.08, -0.04, 0.04)   # the light, around the job's level
+# Teaching in rounds: the board placed (moved, tilted) by hand, then ROUND
+# pictures, one at each light level -- never more than one picture per light
+# level and position, so no picture repeats another. A board tilted more
+# than TURN degrees is only learned from pictures of it tilted.
+ROUND = len(LIGHT_STEPS)
+MAX_GOOD = 60               # good pictures kept across teachings; the oldest go first
 IMGSZ = 1280                # the network's input, as the part finder's
 MIN_SIDE = 6                # px at the network's scale: smaller cannot be learned
 FIT = 0.7                   # a region at most this share of a tile
@@ -777,8 +783,17 @@ class Session:
     """
 
     def __init__(self, project, grab, light=None, light_level=None, pid=None,
-                 n_pictures=None, epochs=None, python=None, model_size=None, engine=None):
+                 n_pictures=None, epochs=None, python=None, model_size=None, engine=None,
+                 rounds=False, keep_earlier=True):
         self.project = project
+        # rounds: pictures taken ROUND at a time, each round when the window
+        # says so (take_round), until it says to train (finish_capture)
+        self.rounds = bool(rounds)
+        # the job's good pictures from earlier teachings taught again with
+        # the new ones: positions pile up rather than being replaced
+        self.keep_earlier = bool(keep_earlier)
+        self._take = threading.Event()
+        self._finish = threading.Event()
         self.model_size = model_size
         # the trainer asked for, or the other one when it is not installed
         self.python = python or train_python()
@@ -808,9 +823,33 @@ class Session:
                       "detail": "", "started": time.time(), "eta_s": None,
                       "done": False, "ok": False, "cancelled": False, "error": None,
                       "result": None, "can_cancel": True, "train_started": None,
-                      "epoch": 0, "epochs": 0}
+                      "epoch": 0, "epochs": 0, "waiting": False, "round": 0, "taken": 0,
+                      "earlier": 0, "last_picture": None}
 
     # -- the window's side -------------------------------------------------
+    def earlier_pictures(self):
+        """The job's good pictures from earlier teachings, oldest first."""
+        return sorted(glob.glob(os.path.join(self.adv, "good", "good_*.png")),
+                      key=lambda q: (os.path.getmtime(q), q))
+
+    def take_round(self):
+        """Rounds: the board is placed; take its ROUND pictures."""
+        if self.state.get("waiting"):
+            self._set(waiting=False)
+            self._take.set()
+            return True
+        return False
+
+    def finish_capture(self, keep_earlier=None):
+        """Rounds: enough positions; train on them."""
+        if not self.state.get("waiting") or self.state.get("taken", 0) < 1:
+            return False
+        if keep_earlier is not None:
+            self.keep_earlier = bool(keep_earlier)
+        self._set(waiting=False)
+        self._finish.set()
+        return True
+
     def start(self):
         self._thread = threading.Thread(target=self._run, name="advanced-training", daemon=True)
         self._thread.start()
@@ -820,6 +859,7 @@ class Session:
         if not self.state["can_cancel"]:
             return False
         self._cancel.set()
+        self._take.set()                  # a round being waited for ends too
         self._kill()
         return True
 
@@ -876,7 +916,11 @@ class Session:
                 shutil.rmtree(self.new, ignore_errors=True)   # a crash's leftovers
             os.makedirs(self.new, exist_ok=True)
             self._preflight()
+            self._set(earlier=len(self.earlier_pictures()))
             pics = self._capture()
+            self._dropped = []
+            if self.keep_earlier:
+                pics = self._earlier(pics) + pics
             fixtures, report = self._check_pictures(pics)
             data, zoom, items, skipped = self._prepare(pics, fixtures)
             onnx, metrics = self._train(data)
@@ -927,8 +971,43 @@ class Session:
         if self.project.reference is None:
             raise ValueError("The job has no reference picture.")
 
+    def _earlier(self, new):
+        """Earlier good pictures still fit to teach from: the camera's size
+        unchanged, and no more than MAX_GOOD with the new ones. The rest are
+        deleted when the model is installed."""
+        ref = self.project.reference.shape[:2]
+        fit, self._dropped = [], []
+        for q in self.earlier_pictures():
+            self._check()
+            img = imio.imread(q)
+            (fit if img is not None and img.shape[:2] == ref else self._dropped).append(q)
+        room = max(0, MAX_GOOD - len(new))
+        if len(fit) > room:
+            self._dropped += fit[:len(fit) - room]
+            fit = fit[len(fit) - room:]
+        return fit
+
+    def _wait_round(self):
+        """True: take the next round; False: the pictures are complete."""
+        k = self.state["round"] + 1
+        self._set(waiting=True, eta_s=None,
+                  message="Position %d: place or tilt the board, then take its pictures" % k,
+                  detail="%d picture%s taken" % (self.state["taken"],
+                                                 "" if self.state["taken"] == 1 else "s"))
+        while True:
+            self._check()
+            if self._finish.is_set():
+                return False
+            if self._take.wait(0.1):
+                self._take.clear()
+                self._check()
+                return True
+
     def _capture(self):
-        self._stage("capture", 0.0, "0 of %d" % self.n_pictures)
+        if self.rounds:
+            self._stage("capture", 0.0, "")
+        else:
+            self._stage("capture", 0.0, "0 of %d" % self.n_pictures)
         good = os.path.join(self.new, "good")
         os.makedirs(good, exist_ok=True)
         held = False
@@ -948,9 +1027,23 @@ class Session:
                 base = self.light.job_level(self.pid, self.light_level)                     if self.pid is not None else self.light_level
             except Exception:
                 base = self.light_level
+        now = time.time()
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now)) + "%03d" % (now % 1 * 1000)
         try:
             fails = 0
-            while len(pics) < self.n_pictures:
+            goal = self.n_pictures
+            if self.rounds:
+                if not self._wait_round():
+                    return pics
+                goal = ROUND
+            while True:
+                if len(pics) >= goal:
+                    if not self.rounds:
+                        break
+                    self._set(round=self.state["round"] + 1, taken=len(pics))
+                    if not self._wait_round():
+                        break
+                    goal = len(pics) + ROUND
                 self._check()
                 if base:
                     # the light a little brighter or darker from picture to
@@ -969,12 +1062,18 @@ class Session:
                                          img.shape[1], img.shape[0],
                                          self.project.reference.shape[1],
                                          self.project.reference.shape[0]))
-                p = os.path.join(good, "good_%02d.png" % (len(pics) + 1))
+                # named by when it was taken: kept beside earlier teachings'
+                p = os.path.join(good, "good_%s_%02d.png" % (stamp, len(pics) + 1))
                 if not imio.imwrite(p, img):
                     raise OSError("could not write %s" % p)
                 pics.append(p)
-                self._stage("capture", len(pics) / float(self.n_pictures),
-                            "%d of %d" % (len(pics), self.n_pictures))
+                if self.rounds:
+                    self._set(last_picture=p, taken=len(pics),
+                              detail="Position %d: picture %d of %d" % (
+                                  self.state["round"] + 1, len(pics) - (goal - ROUND), ROUND))
+                else:
+                    self._stage("capture", len(pics) / float(self.n_pictures),
+                                "%d of %d" % (len(pics), self.n_pictures))
         finally:
             if held:
                 try:
@@ -1312,12 +1411,26 @@ class Session:
                 "skipped": skipped, "pictures": n_pics}
         from vision_station.core import atomic
         atomic.write_json(os.path.join(adv, "model.json"), meta, indent=1)
-        # the pictures: the new set replaces an older one, as good examples
+        # the pictures, as good examples: added to the earlier teachings'
+        # (keep_earlier) or replacing them
         good_old = os.path.join(adv, "good")
         links = self._unlink_old()
-        if os.path.isdir(good_old):
+        if os.path.isdir(good_old) and not self.keep_earlier:
             shutil.rmtree(good_old, ignore_errors=True)
-        os.replace(os.path.join(self.new, "good"), good_old)
+        for q in getattr(self, "_dropped", []):
+            try:
+                os.remove(q)
+            except OSError:
+                pass
+        os.makedirs(good_old, exist_ok=True)
+        for q in sorted(glob.glob(os.path.join(self.new, "good", "*.png"))):
+            dst = os.path.join(good_old, os.path.basename(q))
+            k = 1
+            while os.path.exists(dst):          # never over an earlier teaching's
+                root, ext = os.path.splitext(os.path.basename(q))
+                dst = os.path.join(good_old, "%s_%d%s" % (root, k, ext))
+                k += 1
+            os.replace(q, dst)
         pics = sorted(glob.glob(os.path.join(good_old, "good_*.png")))
         added = 0
         for t in self.project.spec.get("tools", []):

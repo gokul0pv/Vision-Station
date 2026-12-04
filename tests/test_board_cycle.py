@@ -252,3 +252,74 @@ def test_a_cancelled_board_writes_no_xml(qb, tmp_path):
     assert not glob.glob(str(tmp_path / "pickup" / "*.xml"))
     assert qb.barcode_scanned("FIC99999999")
     _settle(qb)
+
+
+# ---------------------------------------------------------------- job folders
+def test_a_job_folder_gives_the_oldest_picture_once(tmp_path):
+    folder = tmp_path / "Job 1"
+    folder.mkdir()
+    old, new = folder / "b.png", folder / "a.png"
+    shutil.copy(GOOD, old)
+    shutil.copy(BAD, new)
+    os.utime(old, (time.time() - 60, time.time() - 60))
+    os.utime(new, (time.time() - 30, time.time() - 30))
+    img, path, err = V.take_image(str(folder))
+    assert img is not None and not err and path == str(old)
+    assert not old.exists(), "the picture stayed and would be inspected again"
+    img, path, err = V.take_image(str(folder))
+    assert path == str(new) and not new.exists()
+    img, path, err = V.take_image(str(folder))
+    assert img is None and "no images" in err
+
+
+def test_an_unreadable_picture_is_put_aside(tmp_path):
+    folder = tmp_path / "Job 1"
+    folder.mkdir()
+    bad = folder / "x.png"
+    bad.write_bytes(b"not a picture")
+    os.utime(bad, (time.time() - 60, time.time() - 60))
+    img, _p, err = V.take_image(str(folder), wait_s=0.2)
+    assert img is None and "unreadable" in err
+    assert not bad.exists() and (folder / "x.png.unreadable").exists()
+    assert V.take_image(str(folder))[0] is None, "a bad file blocked the queue"
+
+
+def test_the_job_folder_choice_is_saved_with_the_job(tmp_path):
+    class P:
+        spec = {}
+        reference = None
+    src = V.ImageSource(P())
+    src.use_folder(str(tmp_path), consume=True)
+    spec = src.to_spec()
+    assert spec["consume"] is True
+    again = V.ImageSource.from_spec(P(), spec)
+    assert again.mode == "folder" and again.consume and again.waiting()
+    src.use_folder(str(tmp_path))
+    assert "consume" not in src.to_spec()
+
+
+def test_a_board_takes_each_job_when_its_picture_lands(qb, tmp_path):
+    pids, _pics = _three_jobs(qb, tmp_path)
+    folders = []
+    for i, pid in enumerate(pids, 1):
+        f = tmp_path / ("Job %d" % i)
+        f.mkdir()
+        folders.append(f)
+        qb.station.sources[pid].use_folder(str(f), consume=True)
+    shutil.copy(GOOD, folders[1] / "early.png")     # job 2's picture, before its turn
+    assert qb.barcode_scanned(CODE)
+    _settle(qb)
+    c = qb.cycle
+    assert c.taken == 0, "job 1 was inspected with no picture in its folder"
+    assert (folders[1] / "early.png").exists(), "job 2's picture was taken for job 1"
+    shutil.copy(GOOD, folders[0] / "one.png")
+    for _ in range(3):                               # job 1 lands -> job 1, then job 2
+        qb._watch_job_folder()
+        _settle(qb)
+    assert c.taken == 2 and c.current()["pid"] == pids[2]
+    assert not list(folders[0].iterdir()) and not list(folders[1].iterdir())
+    shutil.copy(GOOD, folders[2] / "three.png")
+    qb._watch_job_folder()
+    _settle(qb)
+    assert qb.cycle is None and qb.last_cycle.done and qb.last_cycle.verdict() == "PASS"
+    assert not list(folders[2].iterdir())

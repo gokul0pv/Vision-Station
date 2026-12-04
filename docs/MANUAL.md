@@ -346,6 +346,11 @@ focusing and choosing an exposure. It has:
 - *Exposure* and *Gain* (labelled raw or dB to match the camera), applied live.
   They are remembered per camera and used whenever a job opens that camera, so
   set them here once the lighting is fixed. *Auto* is for looking around only.
+- Use *Camera angle* to level the board against a grid line. Release the slider
+  to save the angle for this camera. You can also enter the value in
+  *Settings > Camera*. Angles between quarter turns expand the frame to keep
+  its corners. Capture a fresh reference and verify existing check positions
+  after changing the camera angle.
 - *Guide*: a centre cross, a thirds grid or a 10 x 10 grid over the image, to
   line the part up the same way every time.
 - The status line: resolution, frames per second, brightness, the share of
@@ -450,7 +455,7 @@ check.
 
 In a job editor, **Find parts (AI)** opens a panel beside the picture:
 
-1. *Area*: the whole picture, or *Draw area...* and drag round the board.
+1. Choose *Whole picture*, or use *Draw area...* and set *Area angle* to line the search up with the board.
 2. *Find parts*: a neural network on the graphics card proposes every
    component -- a few seconds for a whole 20-megapixel board (5.4 s for the
    20-megapixel server board, 259 parts of 48 types, RTX 5060).
@@ -459,9 +464,9 @@ In a job editor, **Find parts (AI)** opens a panel beside the picture:
    box to drop it or bring it back; untick a type to drop all of them; name a
    type ("inductor") and its checks are called inductor_01, inductor_02...;
    *Sensitivity* re-filters at once without running the network again.
-   *Find all like this...*: drag round one part and every copy of it is found,
-   turned or not -- the 16 SFP cages in 45 ms. The network is weakest where a
-   board is most regular, and matching one example is strongest there.
+   With *Find all like this...*, draw tightly around one example. The matcher
+   checks orientations around a full turn inside the search area. Adjust *alike*
+   and draw the example again to change how closely copies must match.
 4. *Add N checks*: one **Part present** check per kept part, in one step
    (Ctrl+Z takes them all back). Each is an ordinary check: move, resize,
    rename or delete its box like any other.
@@ -834,7 +839,33 @@ whenever it is there, and says which model it uses.
   whole reference for every check (2-3 ms each). Reading a PNG from disk is
   about 130 ms of what remains; a camera does not pay it.
 
+## Model teaching run on a camera: positions
+
+A camera job is taught in rounds. Place the board, then press *Take 5
+pictures*: one picture is taken at each of the five light levels. Move or tilt
+the board and take another round. Three positions or more teach a tilted board
+best. The network's own synthetic copies turn a board only +-4 degrees, so a
+board that may lie tilted further must be photographed tilted. Press *Train now*
+when you have enough positions.
+
+The good pictures pile up: each teaching also learns from the earlier
+teachings' pictures (at most 60, oldest dropped first). They appear in each
+check's good examples. Untick *Also teach the N good pictures from earlier
+teachings* to start over.
+
+When the training finishes, *Test on live camera* inspects the camera picture
+again and again. It shows every check as passing or failing, its AI confidence
+now, and the lowest confidence since the test started, so you can tilt the
+board by hand and watch whether the checks hold. Nothing is saved or counted.
+The job's menu also has *Live test on camera...*.
+
 ## The look
+
+Frosted glass (Settings > General) now reaches every window: Live Camera, tool
+windows, and dialogs that were built before glass was switched on and kept
+hidden. A main window whose native window existed before glass was prepared is
+also made again. Switching glass off turns every window solid again, hidden
+ones included.
 
 Icons are the **Phosphor** set (MIT licence) through **QtAwesome** (MIT
 licence) -- one current family of line icons for every action and tool; the
@@ -1657,6 +1688,17 @@ error, shown in amber on that job, not an inspection.** It used to fall back to
 the reference image -- so a dropped camera would inspect the stored golden image
 and pass, the worst failure a vision system can have. Continuous runs keep
 retrying while the camera recovers.
+
+**Job folders.** Choose *Folder* and tick *Job folder: oldest picture first,
+deleted once taken*. Give each job its own folder (for example `Job 1`,
+`Job 2`, ... `Job N`). Each run takes the oldest picture in the job's folder
+and deletes it from the folder, so the same picture is never inspected twice or
+for another board. Pictures that are still being written are waited for. A
+picture that will not load is renamed `<name>.unreadable` so it does not block
+the folder. Keep result pictures on (Settings > Results) if you need a copy.
+With barcodes and *One job at a time*, a board's next job is inspected as soon
+as its picture lands in that job's folder; Capture is not needed. In a
+continuous run, a job whose folder is empty waits without an error.
 
 ### Jobs and Posted Items
 
