@@ -336,10 +336,6 @@ class GeneralPage(Page):
 
 
 # ---------------------------------------------------------------- Camera
-ROTATIONS = [("Upright", 0), ("Upside down (180°)", 180), ("90° clockwise", 90),
-             ("90° counter-clockwise", 270)]
-
-
 class CameraPage(Page):
     """Every camera setting, for one camera number."""
 
@@ -426,12 +422,15 @@ class CameraPage(Page):
                                "balance is held from then on")
         g.add_row("White balance", _row(self.wbOnce, QLabel("Auto"), self.autoWB),
                   help="Turn Auto off once the lighting is fixed")
-        self.rotation = _combo([(t, d) for t, d in ROTATIONS], 220)
-        self.rotation.setToolTip("For a camera mounted upside down or on its side. Inspections "
-                                 "set up before a change see the picture turned - set up their "
-                                 "reference picture again.")
-        g.add_row("Rotation", self.rotation,
-                  help="Upside down is done on the sensor itself, at no cost")
+        self.rotation = _dspin(-180, 180, 1, 0.1, "\u00b0")
+        self.rotationSlider = QSlider(Qt.Horizontal)
+        self.rotationSlider.setRange(-1800, 1800)
+        self.rotationSlider.setMinimumWidth(130)
+        self.rotationSlider.valueChanged.connect(lambda v: self.rotation.setValue(v / 10))
+        self.rotation.valueChanged.connect(lambda v: self.rotationSlider.setValue(round(v * 10)))
+        g.add_row("Camera angle", _row(self.rotationSlider, self.rotation),
+                  help="Positive turns clockwise. After changing the angle, capture a new "
+                       "reference and check existing region positions.")
         self.revX = make_switch()
         g.add_row("Mirror left-right", self.revX)
         self.revY = make_switch()
@@ -572,8 +571,8 @@ class CameraPage(Page):
         # not on the page: set by the AI reference image for a coloured light,
         # and kept unless automatic white balance is switched on here
         self._neutral = bool(getattr(s, "neutral_balance", False))
-        self.rotation.setCurrentIndex(max(0, self.rotation.findData(
-            int(getattr(s, "rotation", 0) or 0) % 360)))
+        angle = float(s.rotation or 0) % 360
+        self.rotation.setValue(angle - 360 if angle > 180 else angle)
         self._set_combo(self.pixfmt, [], s.pixel_format or "auto")
         self.gamma.setValue(0.0 if s.gamma in (None, "") else float(s.gamma))
         self.black.setValue(-1.0 if s.black_level in (None, "") else float(s.black_level))
@@ -614,7 +613,7 @@ class CameraPage(Page):
         s.auto_gain = self.autoGain.isChecked()
         s.auto_white_balance = self.autoWB.isChecked()
         s.neutral_balance = getattr(self, "_neutral", False) and not s.auto_white_balance
-        s.rotation = int(self.rotation.currentData() or 0)
+        s.rotation = round(self.rotation.value() % 360, 1)
         s.pixel_format = self.pixfmt.currentData() or "auto"
         s.gamma = float(self.gamma.value()) or None
         s.black_level = None if self.black.value() < 0 else float(self.black.value())
@@ -824,7 +823,7 @@ class CameraPage(Page):
         self.dlg.apply_camera()
         qb = self.dlg.qb
         if qb is not None and hasattr(qb, "show_live_camera"):
-            qb.show_live_camera()
+            qb.show_live_camera(self.slot.value())
 
     def _release(self):
         self._poll.stop()

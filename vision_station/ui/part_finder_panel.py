@@ -26,7 +26,6 @@ import math
 import threading
 import time
 
-import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QGraphicsItem,
@@ -339,6 +338,13 @@ class PartFinderPanel(QDialog):
         self.thresholds = {}
         # text checks: how sure the reader must be, for all of them
         from PySide6.QtWidgets import QDoubleSpinBox
+        self.areaRotation = QDoubleSpinBox()
+        self.areaRotation.setRange(-180, 180)
+        self.areaRotation.setDecimals(1)
+        self.areaRotation.setSingleStep(0.1)
+        self.areaRotation.setSuffix(" deg")
+        self.areaRotation.setEnabled(False)
+        self.areaRotation.valueChanged.connect(self._rotate_area)
         self.textConf = QDoubleSpinBox()
         self.textConf.setRange(0.05, 0.99)
         self.textConf.setSingleStep(0.05)
@@ -393,6 +399,11 @@ class PartFinderPanel(QDialog):
         r.addWidget(self.areaLabel, 1)
         r.addWidget(self.drawArea)
         r.addWidget(self.wholeBtn)
+        lay.addLayout(r)
+        r = QHBoxLayout()
+        r.addWidget(QLabel("Area angle"))
+        r.addWidget(self.areaRotation)
+        r.addStretch()
         lay.addLayout(r)
         lay.addWidget(self.findBtn)
         lay.addWidget(self.progress)
@@ -467,6 +478,8 @@ class PartFinderPanel(QDialog):
         found in the other mode is cleared -- it was for other checks."""
         mode = mode if mode in dict(MODES) else "parts"
         changed = mode != self.mode
+        if changed:
+            self._invalidate_search()
         was_text = self.text_mode
         self.mode = mode
         i = self.modeBox.findData(mode)
@@ -509,8 +522,11 @@ class PartFinderPanel(QDialog):
         self.status.setText(message + " on the picture.")
 
     def set_area(self, roi, angle=0.0):
+        self._invalidate_search()
         self.area = [int(v) for v in roi] if roi else None
         self.area_angle = float(angle or 0.0) if roi else 0.0
+        self.areaRotation.setEnabled(bool(self.area))
+        self._sync_area_angle()
         if self._area_item is not None:
             if self._area_item.scene() is not None:
                 self.canvas.sc.removeItem(self._area_item)
@@ -532,10 +548,28 @@ class PartFinderPanel(QDialog):
         self.raw = None
         self.status.setText("Press %s." % self.findBtn.text())
 
+    def _invalidate_search(self):
+        self.raw = None
+        if self._job:
+            self._job["cancelled"] = True
+
+    def _rotate_area(self, angle):
+        if self._area_item is not None:
+            self._area_item.angle = angle
+            self._area_item._sync()
+            self._area_moved(self.area, angle)
+
+    def _sync_area_angle(self):
+        self.areaRotation.blockSignals(True)
+        self.areaRotation.setValue(self.area_angle if -180 <= self.area_angle <= 180
+                                   else (self.area_angle + 180) % 360 - 180)
+        self.areaRotation.blockSignals(False)
+
     def _area_moved(self, roi, angle=0.0):
         self.area = list(roi)
         self.area_angle = float(angle or 0.0)
-        self.raw = None
+        self._invalidate_search()
+        self._sync_area_angle()
         self.areaLabel.setText("Area: %d x %d px%s" % (
             roi[2], roi[3], ("  turned %.1f deg" % self.area_angle) if self.area_angle else ""))
         self.status.setText("Area changed - press %s again." % self.findBtn.text())
@@ -550,20 +584,7 @@ class PartFinderPanel(QDialog):
             return crop, None, back
         return self.image, self.area, (lambda p: p)
 
-    def _area_bounds(self):
-        """The upright box round the area, turned or not (None: whole picture)."""
-        if not self.area:
-            return None
-        if not self.area_angle:
-            return list(self.area)
-        x, y, w, h = self.area
-        a = math.radians(self.area_angle)
-        ex = abs(w * math.cos(a)) + abs(h * math.sin(a))
-        ey = abs(w * math.sin(a)) + abs(h * math.cos(a))
-        cx, cy = x + w / 2.0, y + h / 2.0
-        return [int(cx - ex / 2), int(cy - ey / 2), int(ex), int(ey)]
-
-    def find(self, wait=False):
+    def find(self, wait=False, example=None):
         if self.image is None or self._job is not None:
             return
         self.findBtn.setEnabled(False)
@@ -571,19 +592,31 @@ class PartFinderPanel(QDialog):
         self.progress.setRange(0, 0)
         text = self.text_mode
         self.status.setText("Reading text..." if text else "Finding parts...")
-        img, area, back = self._search_view()
+        img, area, back = self._search_view() if example is None else (self.image, self.area, None)
+        angle = self.area_angle
+        threshold = self.match.value() / 100.0
+        self.likeBtn.setEnabled(False)
+        if example is not None:
+            self.status.setText("Finding copies at all angles...")
         sens = self.sens.value() / 100.0
         job = {"done": False, "result": None, "error": None, "progress": (0, 0), "text": text}
+
+        job["similar"] = example is not None
 
         def progress(i, n):
             job["progress"] = (i, n)
 
         def work():
             try:
-                r = (pf.find_text(img, area, progress=progress) if text else
-                     pf.find_parts(img, area, sens, progress=progress))
-                r["parts"] = [back(p) for p in r["parts"]]
-                job["result"] = r
+                if example is not None:
+                    job["result"] = pf.find_similar(img, example, area, threshold,
+                                                    area_angle=angle,
+                                                    cancelled=lambda: job.get("cancelled", False))
+                else:
+                    r = (pf.find_text(img, area, progress=progress) if text else
+                         pf.find_parts(img, area, sens, progress=progress))
+                    r["parts"] = [back(p) for p in r["parts"]]
+                    job["result"] = r
             except Exception as e:
                 job["error"] = e
             job["done"] = True
@@ -612,7 +645,10 @@ class PartFinderPanel(QDialog):
         self._timer.stop()
         self._job = None
         self.progress.setVisible(False)
-        self.findBtn.setEnabled(True)
+        self.findBtn.setEnabled(self.text_mode or pf.available())
+        self.likeBtn.setEnabled(True)
+        if job.get("cancelled"):
+            return
         if job["error"] is not None:
             self.status.setText("%s failed: %s" % ("Text reading" if job["text"] else
                                                    "The part finder", job["error"]))
@@ -620,6 +656,9 @@ class PartFinderPanel(QDialog):
         if job["text"] != self.text_mode:
             return                              # the mode changed while it ran
         r = job["result"]
+        if job["similar"]:
+            self._show_similar(r)
+            return
         self.raw = r.get("candidates")
         self.thresholds = {}                    # new types: thresholds start afresh
         self._show(r)
@@ -662,27 +701,23 @@ class PartFinderPanel(QDialog):
     def find_like(self, roi):
         if self.image is None or not roi or self.text_mode:
             return
-        found = pf.find_similar(self.image, roi, self._area_bounds(),
-                                min_score=self.match.value() / 100.0)
+        self.find(example=roi)
+
+    def _show_similar(self, found):
         if not found:
             self.status.setText("No copies found - lower 'alike', or draw the box tighter "
                                 "round the part.")
             return
         # a new type; parts already found where a copy is are replaced by it
         new_t = (max([p["type"] for p in self.parts]) + 1) if self.parts else 0
-        boxes = np.array([[*f["box"][:2], f["box"][0] + f["box"][2], f["box"][1] + f["box"][3]]
-                          for f in found], np.float32)
+        boxes = [pf.rotated_box(f) for f in found]
         keep_old = []
-        for i, p in enumerate(self.parts):
-            x, y, w, h = p["box"]
-            b = np.array([[x, y, x + w, y + h]], np.float32)
-            inter = pf._inter(b, boxes)[0]
-            if (inter / max(1.0, w * h) > 0.5).any():
-                continue
-            keep_old.append(i)
-        self.parts = [self.parts[i] for i in keep_old] + \
-            [{"box": f["box"], "score": f["score"], "type": new_t} for f in found]
-        self.dropped = set()
+        for i, part in enumerate(self.parts):
+            box = pf.rotated_box(part)
+            if not any(pf.overlap_fraction(box, other) > 0.5 for other in boxes):
+                keep_old.append(i)
+        self.dropped = {new for new, old in enumerate(keep_old) if old in self.dropped}
+        self.parts = [self.parts[i] for i in keep_old] + [dict(f, type=new_t) for f in found]
         self._fill()
         self.status.setText("Found %d copies (type %s). Name them in the list."
                             % (len(found), pf.type_name(new_t)))
@@ -999,6 +1034,7 @@ class PartFinderPanel(QDialog):
                 it.prepareGeometryChange()
 
     def closeEvent(self, e):
+        self._invalidate_search()
         try:
             self.canvas.zoomChanged.disconnect(self._zoomed)
         except (RuntimeError, TypeError):

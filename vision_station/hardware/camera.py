@@ -115,7 +115,7 @@ class CameraSettings:
 
     # Settings the camera only accepts while it is not grabbing: changing one
     # stops acquisition, applies everything, and starts it again.
-    STRUCTURAL = ("address", "pixel_format", "roi", "reverse_x", "reverse_y", "rotation",
+    STRUCTURAL = ("address", "pixel_format", "roi", "reverse_x", "reverse_y",
                   "packet_size", "trigger", "trigger_source", "trigger_edge",
                   "heartbeat_ms")
 
@@ -137,9 +137,7 @@ class CameraSettings:
         self.roi = None                # None = leave; "full" = whole sensor; [x, y, w, h]
         self.reverse_x = False
         self.reverse_y = False
-        # Turn the picture clockwise: 0, 90, 180 or 270 degrees -- for a camera
-        # mounted upside down (180) or on its side (90 / 270). 180 is done on
-        # the sensor (both mirror axes, no cost); 90 and 270 in software.
+        # Clockwise correction in degrees. A supported sensor handles an exact half turn.
         self.rotation = 0
         self.packet_size = 0           # GigE packet size (bytes); 0 = leave
         self.inter_packet_delay = 0    # GigE inter-packet delay (ticks)
@@ -168,13 +166,15 @@ class CameraSettings:
         return s
 
     def structural_key(self):
-        return tuple(repr(getattr(self, k, None)) for k in self.STRUCTURAL)
+        # Only toggling an exact half turn can change the sensor mirror nodes.
+        sensor_half_turn = float(self.rotation or 0) % 360 == 180
+        return tuple(repr(getattr(self, k, None)) for k in self.STRUCTURAL) + (sensor_half_turn,)
 
 
 def turn_code(rotation, done_on_sensor=False):
     """The cv2.rotate code for a clockwise turn still to be done in software,
     or None."""
-    rot = int(rotation or 0) % 360
+    rot = float(rotation or 0) % 360
     if rot == 90:
         return cv2.ROTATE_90_CLOCKWISE
     if rot == 270:
@@ -182,6 +182,21 @@ def turn_code(rotation, done_on_sensor=False):
     if rot == 180 and not done_on_sensor:
         return cv2.ROTATE_180
     return None
+
+
+def rotate_frame(frame, angle):
+    """Clockwise camera correction, retaining the full sensor field of view."""
+    angle = float(angle or 0) % 360
+    if not angle:
+        return np.ascontiguousarray(frame)
+    code = turn_code(angle)
+    if code is not None:
+        return cv2.rotate(frame, code)
+    h, w = frame.shape[:2]
+    matrix = cv2.getRotationMatrix2D(((w - 1) / 2, (h - 1) / 2), -angle, 1)
+    width, height = np.ceil(np.abs(matrix[:, :2]) @ [w, h]).astype(int)
+    matrix[:, 2] += [(width - w) / 2, (height - h) / 2]
+    return cv2.warpAffine(frame, matrix, (width, height))
 
 
 def list_devices():
@@ -322,7 +337,7 @@ class PylonCamera:
         self.info = {}
         self.last_grab_error = None
         self.is_gige = False
-        self.turn_code = None          # a software turn still to do on each frame
+        self.software_angle = 0.0
 
     def open(self, stop_event=None):
         tlf = pylon.TlFactory.GetInstance()
@@ -481,6 +496,8 @@ class PylonCamera:
             steps += [("heartbeat", self._apply_heartbeat), ("pixel format", self._apply_pixel_format),
                       ("mirror", self._apply_reverse), ("region", self._apply_roi),
                       ("packet size", self._apply_transport), ("trigger", self._apply_trigger)]
+        elif float(s.rotation or 0) % 360 != 180:
+            self.software_angle = float(s.rotation or 0) % 360
         steps += [("exposure", self._apply_exposure), ("gain", self._apply_gain),
                   ("white balance", self._apply_white_balance), ("gamma", self._apply_gamma),
                   ("black level", self._apply_black_level), ("frame rate", self._apply_frame_rate),
@@ -623,9 +640,8 @@ class PylonCamera:
     def _apply_reverse(self, s):
         """Mirroring and rotation. A half turn is the same as mirroring both
         ways, which the sensor does for free; it is combined with the mirror
-        settings here. Quarter turns -- and a half turn on a camera without
-        ReverseX/Y -- are done in software on each frame (turn_code)."""
-        rot = int(getattr(s, "rotation", 0) or 0) % 360
+        settings here. Other angles are applied to each captured frame."""
+        rot = float(getattr(s, "rotation", 0) or 0) % 360
         half = rot == 180
         ok_x = self._set_bool(["ReverseX"], bool(s.reverse_x) != half)
         ok_y = self._set_bool(["ReverseY"], bool(s.reverse_y) != half)
@@ -634,7 +650,7 @@ class PylonCamera:
             # undo whatever half-flip landed, then turn in software
             self._set_bool(["ReverseX"], bool(s.reverse_x))
             self._set_bool(["ReverseY"], bool(s.reverse_y))
-        self.turn_code = turn_code(rot, hardware_half)
+        self.software_angle = 0.0 if hardware_half else rot
 
     def _apply_roi(self, s):
         """A sensor region: smaller frames transfer faster. None leaves the
@@ -865,9 +881,7 @@ class PylonCamera:
             self.last_grab_error = None
             converted = self.converter.Convert(res)
             arr = converted.GetArray()
-            if self.turn_code is not None:
-                return cv2.rotate(arr, self.turn_code)       # a new, contiguous array
-            return np.ascontiguousarray(arr)
+            return rotate_frame(arr, self.software_angle)
         finally:
             try:
                 res.Release()
@@ -1106,9 +1120,7 @@ class CameraThread(threading.Thread):
                 self._mark_applied(gen)
             ok, frame = cap.read()
             if ok:
-                code = turn_code(getattr(self.settings, "rotation", 0))
-                if code is not None:
-                    frame = cv2.rotate(frame, code)
+                frame = rotate_frame(frame, self.settings.rotation)
                 with self._lock:
                     self._frame = frame
                     self._seq += 1

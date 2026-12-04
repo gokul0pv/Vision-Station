@@ -133,3 +133,43 @@ def test_seated_check_fails_a_lifted_end(app):
     # without the option the same lifted part passes, as before
     spec["params"]["check_seated"] = False
     assert make_tool(spec).run(lifted, Context(reference=ref)).status == "pass"
+
+def test_non_cardinal_copies_inside_turned_search_area():
+    import cv2
+    from vision_station.core import part_finder as pf
+
+    part = np.full((18, 34), 155, np.uint8)
+    part[3:14, 4:10] = 40
+    part[6:12, 19:29] = 220
+    image = np.full((260, 340), 80, np.uint8)
+    image[15:33, 10:44] = part
+    # The last copy is inside the area's upright bounds, outside its actual sides.
+    for cx, cy, angle in [(142, 107, 17), (209, 146, -24), (121, 158, 17)]:
+        matrix = cv2.getRotationMatrix2D((16.5, 8.5), -angle, 1)
+        matrix[:, 2] += [cx - 16.5, cy - 8.5]
+        cv2.warpAffine(part, matrix, (340, 260), dst=image, borderMode=cv2.BORDER_TRANSPARENT)
+    found = pf.find_similar(image, [10, 15, 34, 18], [75, 94, 200, 62],
+                            min_score=0.85, area_angle=30)
+    assert len(found) == 2, found
+    for expected_x, expected_y, expected_angle in [(142, 107, 17), (209, 146, -24)]:
+        (cx, cy), (w, h), angle = min(
+            (pf.rotated_box(p) for p in found), key=lambda box: abs(box[0][0] - expected_x))
+        assert abs(cx - expected_x) < 2 and abs(cy - expected_y) < 2
+        long_axis = angle if w > h else angle + 90
+        assert abs((long_axis - expected_angle + 90) % 180 - 90) < 4
+
+
+def test_camera_fine_rotation_preserves_field_and_turn_direction():
+    import cv2
+    from vision_station.hardware.camera import rotate_frame
+
+    frame = np.zeros((45, 81), np.uint8)
+    frame[5:10, 69:75] = 255
+    rotated = rotate_frame(frame, 20.5)
+    assert rotated.shape[0] > frame.shape[0] and rotated.shape[1] > frame.shape[1]
+    y, x = np.nonzero(rotated > 127)
+    assert len(y) >= 28
+    angle = math.radians(20.5)
+    assert abs(x.mean() - (rotated.shape[1]-1)/2 - (31.5*math.cos(angle)+15*math.sin(angle))) < 1
+    assert abs(y.mean() - (rotated.shape[0]-1)/2 - (31.5*math.sin(angle)-15*math.cos(angle))) < 1
+    assert np.array_equal(rotate_frame(frame, -90), cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE))
