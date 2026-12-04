@@ -27,6 +27,9 @@ README = """Vision Station {version}
 
 Start:        VisionStation.exe
 Classic UI:   VisionStation.exe --classic
+Result only:  VisionResult.exe [package.vsp] -- runs an exported application
+              (File > Export Package) on the line and shows its results;
+              nothing can be taught there. It reopens the last package.
 Your work:    the projects folder beside VisionStation.exe (created on first
               start, with a demo inside); logs in the logs folder.
 
@@ -98,6 +101,7 @@ def main(argv=None):
         f.write(README.format(version=v))
     shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(app_dir, "LICENSE.txt"))
     print("  application: %s" % os.path.join(app_dir, "VisionStation.exe"))
+    print("  result only: %s" % os.path.join(app_dir, "VisionResult.exe"))
 
     if "--no-zip" not in argv:
         z = os.path.join(DIST, "VisionStation-%s-win64.zip" % v)

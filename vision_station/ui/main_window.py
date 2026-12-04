@@ -241,6 +241,31 @@ class ImageSource:
         # were resolved against the current directory, so an application with
         # relative paths found no images when QuickBuild ran from elsewhere.
         self.base = ""
+        # The result-only program (vision_station/results_app) runs a job on
+        # the line: the stored reference picture is no source there
+        self.reference_ok = True
+
+    NOT_SET = "the exact job location is not set"
+
+    def location_problem(self):
+        """Why this job cannot take a picture on this PC before trying: the
+        folder or files it was taught with are not here -- an application
+        exported from another PC whose source was never changed. '' when
+        the source is there (a camera is checked when it is opened)."""
+        if self.mode == "folder":
+            folder = self._abs(self.folder)
+            if not folder or not os.path.isdir(folder):
+                return "%s: folder %s is not on this PC - change the source and run again" % (
+                    self.NOT_SET, self.folder or "(none)")
+        elif self.mode == "files":
+            gone = [f for f in self.files if not os.path.isfile(self._abs(f))]
+            if gone:
+                return "%s: %s is not on this PC - change the source and run again" % (
+                    self.NOT_SET, gone[0] if len(gone) == 1 else
+                    "%s and %d more files" % (gone[0], len(gone) - 1))
+        elif self.mode == "reference" and not self.reference_ok:
+            return "%s: this job has no image source - change the source and run again"                 % self.NOT_SET
+        return ""
 
     def _abs(self, path):
         if not path or os.path.isabs(path) or not self.base:
@@ -298,7 +323,7 @@ class ImageSource:
 
     def waiting(self):
         """A job folder with nothing in it: its next picture has not arrived."""
-        return (self.mode == "folder" and self.consume
+        return (self.mode == "folder" and self.consume and not self.location_problem()
                 and not oldest_images(self._abs(self.folder)))
 
     def use_camera(self, camera, index=0):
@@ -317,7 +342,9 @@ class ImageSource:
 
     # ---- acquiring ---------------------------------------------------
     def grab(self):
-        self.last_error = ""
+        self.last_error = self.location_problem()
+        if self.last_error:
+            return None
         img, path = None, None
         if self.mode == "folder" and self.consume:
             img, path, self.last_error = take_image(self._abs(self.folder))
@@ -7437,8 +7464,10 @@ class QuickBuild(QMainWindow):
         if getattr(self, "_queue_stood_aside", False):
             self.queueDock.show()          # saved as the person left it, not as an editor hid it
         s = self._settings()
-        s.setValue(self.LAYOUT_KEYS[0], self.saveGeometry())
-        s.setValue(self.LAYOUT_KEYS[1], self.saveState(LAYOUT_VERSION))
+        if not getattr(self, "results_only", False):
+            # the result program's hidden window never saves over this one's
+            s.setValue(self.LAYOUT_KEYS[0], self.saveGeometry())
+            s.setValue(self.LAYOUT_KEYS[1], self.saveState(LAYOUT_VERSION))
         for ed in list(self._tool_editors.values()) + list(self._job_editors.values()):
             ed.close()
         if self.line is not None:

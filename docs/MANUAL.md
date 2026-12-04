@@ -839,6 +839,43 @@ whenever it is there, and says which model it uses.
   whole reference for every check (2-3 ms each). Reading a PNG from disk is
   about 130 ms of what remains; a camera does not pay it.
 
+## Vision Result: the result-only program
+
+`VisionResult.exe` (beside `VisionStation.exe`; from source `run_result.bat`)
+runs an application on the line and shows its results. Nothing can be taught
+there. Teach in Vision Station, then use File > Export Package to write a
+`.vsp` file. Copy the file to the line PC, start Vision Result and open the
+package with the folder button. It reopens the last package at the next
+start; `VisionResult.exe D:\line\app.vsp` opens a given one.
+
+It runs everything Vision Station runs on the line: the camera, the light,
+the barcode gate and scanner, one job at a time with Undo and Cancel board,
+job folders, XML, result pictures and the line connection. The gear opens
+the same Settings (camera, light, barcode, XML, results). They are shared
+with Vision Station on the same PC.
+
+The screen shows:
+- A strip across the top with the board's path: barcode, each job, then the
+  result. Click a job to show its picture.
+- The picture with each check's region drawn as it is inspected, and the
+  checks below it, failures first.
+- The board card (scan field, Capture, Undo last job, Cancel board), or Run
+  once and Run continuously when barcodes are off.
+- The last board's PASS or FAIL, the recent boards, and the counts.
+
+**The exact job location is not set.** When a job's folder or files are not
+on this PC (the package came from another PC and the source was never
+changed), or the job has no image source, that job shows NOT SET in amber.
+It cannot be inspected until it is changed. Press *Change source...* to pick
+a folder of this PC; a job folder stays a job folder, so each picture is
+deleted once taken. *Use camera 0* switches the job to the camera instead.
+The change is kept with this package on this PC, in
+`%LOCALAPPDATA%\VisionResult\apps`. A newly exported package starts again
+from what was taught.
+
+F11 switches full screen. A USB scanner's keys reach the scan field wherever
+the focus is.
+
 ## Model teaching run on a camera: positions
 
 A camera job is taught in rounds. Place the board, then press *Take 5
