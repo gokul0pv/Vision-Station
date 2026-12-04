@@ -160,16 +160,19 @@ SETTLE_S = 0.3
 WRITE_WAIT_S = 3.0
 
 
-def take_image(folder, wait_s=WRITE_WAIT_S):
+def take_image(folder, wait_s=WRITE_WAIT_S, path=None):
     """(image, path, error) for the oldest picture in a job folder, and the
     picture deleted from the folder -- it is in memory now, inspected once and
     never again. A picture still being written is waited for; one that will
     not load once written in full is renamed '<name>.unreadable', out of the
-    queue, so a bad file cannot hold up every later board."""
-    files = oldest_images(folder)
-    if not files:
-        return None, None, "no images in %s" % folder
-    path = files[0]
+    queue, so a bad file cannot hold up every later board. path: that
+    picture, written in full already (the job's camera's, ImageSource._drop)."""
+    own = path is not None
+    if not own:
+        files = oldest_images(folder)
+        if not files:
+            return None, None, "no images in %s" % folder
+        path = files[0]
     deadline = time.time() + wait_s
     last = None
     while True:
@@ -178,7 +181,7 @@ def take_image(folder, wait_s=WRITE_WAIT_S):
         except OSError:
             return None, None, "%s went away" % os.path.basename(path)
         size = (st.st_size, st.st_mtime)
-        fresh = time.time() - st.st_mtime < SETTLE_S
+        fresh = not own and time.time() - st.st_mtime < SETTLE_S
         if (not fresh and size == last) or (not fresh and last is None and st.st_size > 0):
             img = imio.imread(path)
             if img is not None:
@@ -226,6 +229,9 @@ class ImageSource:
         # A job folder: oldest picture first, deleted once taken, so no
         # picture is inspected twice or for the wrong board (take_image)
         self.consume = False
+        # ... and the job's camera saves its picture into it first: Capture
+        # takes a picture, it lands in the folder and is taken from there
+        self.camera_feed = False
         self.index = -1
         self.camera = None
         self.camera_index = 0
@@ -279,6 +285,8 @@ class ImageSource:
                "camera": int(self.camera_index)}
         if self.mode == "folder" and self.consume:
             out["consume"] = True
+            if self.camera_feed:
+                out["camera_feed"] = True
         if self.mono:
             out["mono"] = self.mono
         return out
@@ -294,6 +302,8 @@ class ImageSource:
         elif mode == "folder" and spec.get("folder"):
             src.mode, src.folder = "folder", spec["folder"]
             src.consume = bool(spec.get("consume"))
+            src.camera_feed = src.consume and bool(spec.get("camera_feed"))
+            src.camera_index = int(spec.get("camera", 0) or 0)
         elif mode == "camera":
             src.mode, src.camera_index = "camera", int(spec.get("camera", 0))
         src.mono = spec.get("mono") or None
@@ -315,15 +325,28 @@ class ImageSource:
         self.index = -1
         self.mode = "files" if self.files else "reference"
 
-    def use_folder(self, folder, consume=False):
+    def use_folder(self, folder, consume=False, camera_feed=False, camera=None):
         self.stop_camera()
         self.folder, self.files, self.index = folder, [], -1
         self.consume = bool(consume)
+        self.camera_feed = self.consume and bool(camera_feed)
+        if camera is not None:
+            self.camera_index = int(camera)
         self.mode = "folder"
 
+    def fed_by_camera(self):
+        """A job folder the job's own camera saves its pictures into."""
+        return self.mode == "folder" and self.consume and self.camera_feed
+
+    def uses_camera(self):
+        """Takes its pictures with a camera: the light is switched for it."""
+        return self.mode == "camera" or self.fed_by_camera()
+
     def waiting(self):
-        """A job folder with nothing in it: its next picture has not arrived."""
-        return (self.mode == "folder" and self.consume and not self.location_problem()
+        """A job folder with nothing in it: its next picture has not arrived.
+        One the camera feeds never waits: Capture takes its picture."""
+        return (self.mode == "folder" and self.consume and not self.camera_feed
+                and not self.location_problem()
                 and not oldest_images(self._abs(self.folder)))
 
     def use_camera(self, camera, index=0):
@@ -346,7 +369,16 @@ class ImageSource:
         if self.last_error:
             return None
         img, path = None, None
-        if self.mode == "folder" and self.consume:
+        if self.fed_by_camera():
+            frame = self._grab_camera()
+            if frame is not None:
+                dropped, err = self._drop(frame)
+                if err:
+                    self.last_error = err
+                else:
+                    img, path, self.last_error = take_image(self._abs(self.folder),
+                                                            path=dropped)
+        elif self.mode == "folder" and self.consume:
             img, path, self.last_error = take_image(self._abs(self.folder))
         elif self.mode in ("files", "folder"):
             if self.mode == "folder" and (not self.files or self.index + 1 >= len(self.files)):
@@ -366,22 +398,7 @@ class ImageSource:
                 if img is None:
                     self.last_error = "could not read %s" % os.path.basename(path)
         elif self.mode == "camera":
-            if self.camera is None and self.camera_factory is not None:
-                try:
-                    self.camera = self.camera_factory(self.camera_index)
-                except Exception as e:
-                    self.last_error = "the camera would not open: %s" % e
-            if self.camera is not None:
-                img = self._camera_frame()
-                if img is not None and self.mono:
-                    from vision_station.core.light_tuning import to_mono
-                    img = to_mono(img, self.mono)
-                if img is None:
-                    err = getattr(self.camera, "last_error", None)
-                    self.last_error = ("the camera delivered no image"
-                                       + (": %s" % err if err else ""))
-            elif not self.last_error:
-                self.last_error = "no camera"
+            img = self._grab_camera()
         else:
             img = self.project.reference
             if img is None:
@@ -389,6 +406,52 @@ class ImageSource:
         if img is not None:
             self.current, self.current_path = img, path
         return img
+
+    def _grab_camera(self):
+        """The job's camera's picture, or None with last_error saying why."""
+        img = None
+        if self.camera is None and self.camera_factory is not None:
+            try:
+                self.camera = self.camera_factory(self.camera_index)
+            except Exception as e:
+                self.last_error = "the camera would not open: %s" % e
+        if self.camera is not None:
+            img = self._camera_frame()
+            if img is not None and self.mono:
+                from vision_station.core.light_tuning import to_mono
+                img = to_mono(img, self.mono)
+            if img is None:
+                err = getattr(self.camera, "last_error", None)
+                self.last_error = ("the camera delivered no image"
+                                   + (": %s" % err if err else ""))
+        elif not self.last_error:
+            self.last_error = "no camera"
+        return img
+
+    def _drop(self, img):
+        """The camera's picture saved into the job folder: (path, error).
+        BMP -- written and read back in 0.17 s where a 20-megapixel PNG took
+        1.4 s; it is deleted once taken. Written under a temporary name and
+        renamed, so nothing ever reads half a picture."""
+        folder = self._abs(self.folder)
+        name = "camera%d_%s.bmp" % (self.camera_index,
+                                    time.strftime("%Y%m%d_%H%M%S") + "_%03d" % (
+                                        int(time.time() * 1000) % 1000))
+        path = os.path.join(folder, name)
+        part = path + ".part"
+        try:
+            ok, buf = cv2.imencode(".bmp", img)
+            if not ok:
+                raise OSError("could not be encoded")
+            buf.tofile(part)
+            os.replace(part, path)
+        except Exception as e:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            return None, "the camera's picture could not be saved in %s: %s" % (self.folder, e)
+        return path, ""
 
     # Frames to let go by after the trigger. A free-running camera has frames
     # in flight that were exposed before it -- two on the acA5472-5gc -- and at
@@ -418,6 +481,8 @@ class ImageSource:
         if self.mode == "files":
             return "image files (%d), #%d" % (len(self.files), self.index + 1)
         if self.mode == "folder":
+            if self.fed_by_camera():
+                return "camera %d, through job folder %s" % (self.camera_index, self.folder)
             return ("job folder %s" if self.consume else "folder %s") % self.folder
         if self.mode == "camera":
             return "camera %d" % self.camera_index
@@ -861,7 +926,7 @@ class Station(QObject):
         # another: the frame being read out when the light switches is lit
         # in one part and dark in the rest. The grab waits for frames
         # exposed after it starts; the settle time is on top of that.
-        cam = any(self.sources[pid].mode == "camera" for pid in pids if pid in self.sources)
+        cam = any(self.sources[pid].uses_camera() for pid in pids if pid in self.sources)
         token = None
         if cam:
             self._light_runs = getattr(self, "_light_runs", 0) + 1
@@ -915,7 +980,7 @@ class Station(QObject):
             p = self.projects.get(pid)
             if p is None:
                 continue
-            if self.sources[pid].mode == "camera":
+            if self.sources[pid].uses_camera():
                 # the job's own light level -- the one its teach picture was
                 # taken at -- before its picture; the grab waits for frames
                 # exposed after the change
@@ -948,7 +1013,7 @@ class Station(QObject):
         self._cont_gate = gate
         # one part after another: the light stays on until Stop rather than
         # flashing for every part
-        if any(src.mode == "camera" for pid, src in self.sources.items()
+        if any(src.uses_camera() for pid, src in self.sources.items()
                if pids is None or pid in pids):
             self.light.hold("continuous")
         if not self.running:
@@ -1044,14 +1109,14 @@ class Station(QObject):
         if not (lt.enabled and lt.cfg.get("auto")) or res.get("input_image") is None:
             return
         p = self.projects.get(pid)
-        if p is None or self.sources.get(pid) is None or self.sources[pid].mode != "camera":
+        if p is None or self.sources.get(pid) is None or not self.sources[pid].uses_camera():
             return
         taught = p.spec.get("light_level")
         own = taught is not None or pid in (lt.cfg.get("job_levels") or {})
         if not own:
             first = next((j["pid"] for j in self.jobs
                           if self.sources.get(j["pid"]) is not None
-                          and self.sources[j["pid"]].mode == "camera"
+                          and self.sources[j["pid"]].uses_camera()
                           and self.projects.get(j["pid"]) is not None
                           and self.projects[j["pid"]].spec.get("light_level") is None), None)
             if pid != first:
@@ -2482,6 +2547,14 @@ class ImageSourceDialog(QDialog):
             "Settings > Results to keep a copy. With barcodes, one job at a time, the "
             "board's next job is taken as soon as a picture lands in its folder.")
         self.consume.setChecked(self.src.mode == "folder" and self.src.consume)
+        self.feed = QCheckBox("The camera saves its picture here (Capture takes one; "
+                              "camera number below)")
+        self.feed.setToolTip(
+            "Capture: the camera takes the picture, saves it in this folder, and the job "
+            "inspects it from there; it is deleted once taken, like any job folder picture.")
+        self.feed.setChecked(self.src.fed_by_camera())
+        self.feed.toggled.connect(lambda on: on and self.consume.setChecked(True))
+        self.consume.toggled.connect(lambda on: on or self.feed.setChecked(False))
         self.camIndex = QSpinBox()
         self.camIndex.setRange(0, 16)
         self.camIndex.setValue(self.src.camera_index)
@@ -2520,6 +2593,7 @@ class ImageSourceDialog(QDialog):
         fcol = QVBoxLayout()
         fcol.addLayout(frow)
         fcol.addWidget(self.consume)
+        fcol.addWidget(self.feed)
         self.folderBox = indented(fcol)
         lay.addWidget(self.folderBox)
         lay.addWidget(self.rCam)
@@ -2540,7 +2614,7 @@ class ImageSourceDialog(QDialog):
         ok_cancel(self, lay, self.apply)
         # Only the chosen source's settings are live: with every field enabled
         # it was unclear which of them the job would actually use.
-        for rb in (self.rRef, self.rFiles, self.rFolder, self.rCam):
+        for rb in (self.rRef, self.rFiles, self.rFolder, self.rCam, self.feed):
             rb.toggled.connect(self._mode_changed)
         self._mode_changed()
         guard_wheel(self)
@@ -2548,7 +2622,8 @@ class ImageSourceDialog(QDialog):
     def _mode_changed(self, *_):
         self.filesBox.setEnabled(self.rFiles.isChecked())
         self.folderBox.setEnabled(self.rFolder.isChecked())
-        self.camBox.setEnabled(self.rCam.isChecked())
+        self.camBox.setEnabled(self.rCam.isChecked() or (
+            self.rFolder.isChecked() and self.feed.isChecked()))
 
     def _add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Images", "",
@@ -2580,7 +2655,9 @@ class ImageSourceDialog(QDialog):
             if not os.path.isdir(folder):
                 QMessageBox.warning(self, "Image Source", "That folder does not exist.")
                 return False
-            self.src.use_folder(folder, consume=self.consume.isChecked())
+            self.src.use_folder(folder, consume=self.consume.isChecked(),
+                                camera_feed=self.feed.isChecked(),
+                                camera=self.camIndex.value())
         elif self.rCam.isChecked():
             try:
                 cam = self.open_camera(self.camIndex.value())
@@ -3298,7 +3375,7 @@ class JobEditor(QMainWindow):
         is created; kept here for a job that already exists."""
         st = self.qb.station
         src = st.sources.get(self.pid)
-        if src is None or src.mode != "camera":
+        if src is None or not src.uses_camera():
             QMessageBox.information(self, "AI reference image", "This job does not take its "
                                     "picture from the camera - set its image source to the "
                                     "camera first.")
@@ -5891,7 +5968,7 @@ class QuickBuild(QMainWindow):
             return
         cur = c.current()
         src = self.station.sources.get(cur["pid"]) if cur else None
-        if src is None or src.mode != "folder" or not src.consume:
+        if src is None or src.mode != "folder" or not src.consume or src.camera_feed:
             return
         files = oldest_images(src._abs(src.folder))
         if not files:
@@ -5925,6 +6002,7 @@ class QuickBuild(QMainWindow):
             src = self.station.sources.get(nxt["pid"])
             how = ("waiting for its picture in %s" % src.folder
                    if src is not None and src.mode == "folder" and src.consume
+                   and not src.camera_feed
                    else "place it for %s and press Capture" % nxt["name"])
             self.statusBar().showMessage("Board %s: %d of %d taken - %s%s" % (
                 c.code, c.taken, c.total, ("%s " % nxt["name"]) if "waiting" in how else "",
@@ -6207,7 +6285,7 @@ class QuickBuild(QMainWindow):
                 src = self.station.sources.get(pid)
                 a = m.addAction("Live test on camera...", lambda: self.live_test(pid))
                 a.setEnabled(not self.station.running and src is not None
-                             and src.mode == "camera")
+                             and src.uses_camera())
                 m.addAction("Remove advanced model...", lambda: self.remove_advanced(pid))
             m.addSeparator()
         a = m.addAction("Add Job...", self.add_job)
@@ -6370,7 +6448,7 @@ class QuickBuild(QMainWindow):
                 if img is None:
                     raise RuntimeError(src.last_error or "the camera gave no picture")
                 return img
-        cam = src is not None and src.mode == "camera"
+        cam = src is not None and src.uses_camera()
         kw = dict(session_kw or {})
         kw.setdefault("model_size", self.advanced_model_size())
         kw.setdefault("engine", self.advanced_engine())
@@ -6405,7 +6483,7 @@ class QuickBuild(QMainWindow):
         from vision_station.ui.live_test import LiveTestDialog
         p = self.station.projects.get(pid)
         src = self.station.sources.get(pid)
-        if p is None or src is None or src.mode != "camera" or self.station.running:
+        if p is None or src is None or not src.uses_camera() or self.station.running:
             return None
         light = self.station.light
         light.use_job_level(pid, p.spec.get("light_level"))

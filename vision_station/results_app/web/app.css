@@ -106,7 +106,18 @@ button { font: inherit; border: 0; cursor: pointer; }
 .vt .v-pass { color: var(--pass); } .vt .v-fail { color: var(--fail); }
 .stage { position: relative; flex: 1; min-height: 0; border-radius: calc(var(--r) - 6px);
   overflow: hidden; background: #1b1d21; display: grid; place-items: center; }
-.frame { position: relative; }
+.frame { position: relative; transform-origin: 0 0; will-change: transform; }
+.stage.zoomed { cursor: grab; }
+.stage.dragging { cursor: grabbing; }
+.zoom { position: absolute; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 4px;
+  padding: 4px; border-radius: 999px; background: rgba(20,24,31,.72); backdrop-filter: blur(12px);
+  color: #e5e7eb; font-size: 12px; opacity: .55; transition: opacity .2s; }
+.stage:hover .zoom, .stage.zoomed .zoom { opacity: 1; }
+.zoom button { border: 0; background: transparent; color: inherit; font: inherit; font-weight: 650;
+  min-width: 28px; height: 28px; border-radius: 999px; cursor: pointer; padding: 0 8px; }
+.zoom button:hover { background: rgba(255,255,255,.14); }
+.zoom span:empty { display: none; }
+.zoom span { padding: 0 4px; }
 .frame img { display: block; width: 100%; height: 100%; transition: opacity .35s; }
 .frame img.fresh { animation: develop .5s var(--ease); }
 @keyframes develop { from { opacity: .35; filter: blur(6px) saturate(.4); } }

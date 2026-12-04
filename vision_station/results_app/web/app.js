@@ -49,11 +49,13 @@ function render(s) {
     document.title = s.app.name + " - Vision Result";
   }
   if (changed("devices", s.devices)) drawDevices(s.devices);
-  if (changed("flow", [s.jobs, s.board, s.barcode, s.show && s.show.pid])) drawFlow(s);
   drawView(s.show, s);
+  // a result's job state and board verdict appear with its picture, not before
+  const fresh = !s.show || !s.show.image || s.show.image.key === shownKey;
+  if (fresh && changed("flow", [s.jobs, s.board, s.barcode, s.show && s.show.pid])) drawFlow(s);
   if (changed("board", [s.board, s.barcode, s.running, s.continuous, s.last_board && s.last_board.code])) drawBoard(s);
   if (changed("alerts", s.jobs.filter((j) => j.problem || j.state === "error").map((j) => [j.pid, j.problem, j.error, j.source]))) drawAlerts(s.jobs);
-  if (changed("verdict", [s.board && s.board.code, s.board && s.board.busy, s.last_board, s.barcode.cycles, s.show && s.show.verdict, s.show && s.show.pid, s.running])) drawVerdict(s);
+  if (fresh && changed("verdict", [s.board && s.board.code, s.board && s.board.busy, s.board && s.board.taken, s.last_board, s.barcode.cycles, s.show && s.show.verdict, s.show && s.show.pid, s.running, shownKey])) drawVerdict(s);
   if (changed("recent", s.recent)) drawRecent(s.recent);
   drawCounts(s.counts);
   toasts(s.messages || []);
@@ -95,39 +97,56 @@ function drawFlow(s) {
   $("flow").querySelectorAll(".node.job").forEach((n) => n.onclick = () => call("show", n.dataset.pid));
 }
 
-let picKey = "";
+// A new result is shown all at once: its picture, its outlines, its checks
+// and its verdict appear together when the picture has loaded. The checks
+// and outlines used to arrive first, over the previous picture.
+let picKey = "";            // the picture asked for
+let shownKey = "";          // the picture on screen, with its result
 function drawView(show, s) {
   const img = $("picture"), frame = $("frame");
   if (!show) { $("viewTitle").textContent = "-"; return; }
   const job = s.jobs.find((j) => j.pid === show.pid) || {};
   const busy = job.state === "busy" || (s.running && !s.barcode.cycles);
-  $("scanline").classList.toggle("on", !!busy);
-  if (changed("viewhead", [show.name, show.verdict, show.ms, job.state, s.board && s.board.code, s.jobs.length])) {
+  const im = show.image;
+  const ready = !im || shownKey === im.key;
+  $("scanline").classList.toggle("on", !!busy || !ready);
+  if (ready && changed("viewhead", [show.name, show.verdict, show.ms, job.state, s.board && s.board.code, s.jobs.length, busy])) {
     const idx = s.jobs.findIndex((j) => j.pid === show.pid) + 1;
     const v = show.verdict ? `<span class="v-${show.verdict === "PASS" ? "pass" : "fail"}">${show.verdict === "PASS" ? "PASS" : "FAIL"}</span>` : "";
     $("viewTitle").innerHTML = `<b>${esc(show.name)}</b> · job ${idx} of ${s.jobs.length} ${v ? "· " + v : ""}`;
     $("viewSub").textContent = job.state === "notset" ? "location not set" :
       busy ? "inspecting…" : show.ms != null ? fmtMs(show.ms) : "waiting for its picture";
   }
-  const im = show.image;
   $("empty").style.display = im ? "none" : "block";
   frame.style.display = im ? "block" : "none";
-  if (!im) { $("checks").innerHTML = ""; return; }
+  if (!im) { $("checks").innerHTML = ""; drawn.checks = ""; drawn.overlay = ""; return; }
   if (im.key !== picKey) {
     picKey = im.key;
-    const want = im.key;
-    const show = (url) => {
-      if (!url || want !== picKey) return;          // a newer result is on its way
+    const want = im.key, pid = show.pid, live = im.live;
+    const put = (url) => {
+      if (want !== picKey) return;                // a newer result is on its way
+      if (!url) { shownKey = want; return; }
+      const reveal = () => {
+        if (want !== picKey) return;
+        img.onload = null;
+        shownKey = want;
+        detailKey = "";
+        img.style.opacity = live ? 1 : .55;
+        img.classList.remove("fresh"); void img.offsetWidth; img.classList.add("fresh");
+        $("backdrop").style.backgroundImage = `url("${url}")`;
+        resetZoom();
+        if (S) render(S);                         // its outlines, checks and verdict now
+      };
+      img.onload = reveal;
       img.src = url;
-      img.classList.remove("fresh"); void img.offsetWidth; img.classList.add("fresh");
-      $("backdrop").style.backgroundImage = `url("${url}")`;
+      if (img.complete && img.naturalWidth) reveal();
     };
-    if (window.DEMO) show(im.url); else vs.picture(show.pid = S.show.pid, show);
-    img.style.opacity = im.live ? 1 : .55;
+    if (window.DEMO) put(im.url); else vs.picture(pid, put);
   }
   fit();
+  if (!ready) return;
   if (changed("overlay", [im.key, show.tools])) drawOverlay(show, im);
-  if (changed("checks", [show.pid, show.tools && show.tools.map((t) => [t.id, t.status, t.text])])) drawChecks(show.tools || []);
+  if (changed("checks", [show.pid, im.key, show.tools && show.tools.map((t) => [t.id, t.status, t.text])])) drawChecks(show.tools || []);
 }
 
 function fit() {
@@ -137,9 +156,88 @@ function fit() {
   const k = Math.min(st.clientWidth / im.w, st.clientHeight / im.h);
   fr.style.width = Math.floor(im.w * k) + "px";
   fr.style.height = Math.floor(im.h * k) + "px";
+  applyZoom();
 }
 addEventListener("resize", fit);
 new ResizeObserver(fit).observe(document.getElementById("stage"));
+
+// ---------------------------------------------------------------- zoom
+// Wheel: zoom at the pointer. Drag: move. Double-click: the whole picture.
+// Zoomed in, the picture is fetched again at the camera's resolution.
+const Z = { k: 1, x: 0, y: 0 };
+const ZMAX = 16;
+let detailKey = "";
+function applyZoom() {
+  const fr = $("frame");
+  // the frame is centred in the stage; zoom moves it about that place
+  fr.style.transform = Z.k === 1 ? "" : `translate(${Z.x}px, ${Z.y}px) scale(${Z.k})`;
+  $("stage").classList.toggle("zoomed", Z.k > 1);
+  $("zoomInfo").textContent = Z.k > 1 ? Math.round(Z.k * 100) + " %" : "";
+}
+function resetZoom() { Z.k = 1; Z.x = 0; Z.y = 0; applyZoom(); }
+function clampPan() {
+  const fr = $("frame"), st = $("stage");
+  const w = fr.offsetWidth * Z.k, h = fr.offsetHeight * Z.k;
+  // keep some of the picture in view
+  const mx = Math.max(0, (w - st.clientWidth) / 2 + st.clientWidth * .4);
+  const my = Math.max(0, (h - st.clientHeight) / 2 + st.clientHeight * .4);
+  const cx = (fr.offsetWidth * (Z.k - 1)) / 2, cy = (fr.offsetHeight * (Z.k - 1)) / 2;
+  Z.x = Math.min(mx - cx, Math.max(-mx - cx, Z.x));
+  Z.y = Math.min(my - cy, Math.max(-my - cy, Z.y));
+}
+function zoomAt(clientX, clientY, k) {
+  const fr = $("frame");
+  const r = fr.getBoundingClientRect();
+  // the picture point under the pointer stays under it
+  const px = (clientX - r.left) / Z.k, py = (clientY - r.top) / Z.k;
+  const nk = Math.min(ZMAX, Math.max(1, k));
+  Z.x += px * (Z.k - nk);
+  Z.y += py * (Z.k - nk);
+  Z.k = nk;
+  if (Z.k === 1) { Z.x = 0; Z.y = 0; } else clampPan();
+  applyZoom();
+  if (Z.k > 1.5) wantDetail();
+}
+function wantDetail() {
+  const show = S && S.show;
+  if (!show || !show.image || window.DEMO || !vs) return;
+  const key = show.image.key;
+  if (detailKey === key || shownKey !== key) return;
+  detailKey = key;
+  vs.detail(show.pid, (url) => {
+    if (url && detailKey === key && shownKey === key) $("picture").src = url;
+  });
+}
+(function () {
+  const st = $("stage");
+  st.addEventListener("wheel", (e) => {
+    if (!S || !S.show || !S.show.image) return;
+    e.preventDefault();
+    zoomAt(e.clientX, e.clientY, Z.k * Math.exp(-e.deltaY * 0.0015));
+  }, { passive: false });
+  let drag = null;
+  st.addEventListener("pointerdown", (e) => {
+    if (Z.k === 1 || e.button !== 0) return;
+    drag = { x: e.clientX, y: e.clientY, zx: Z.x, zy: Z.y };
+    st.setPointerCapture(e.pointerId);
+    st.classList.add("dragging");
+  });
+  st.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    Z.x = drag.zx + e.clientX - drag.x;
+    Z.y = drag.zy + e.clientY - drag.y;
+    clampPan(); applyZoom();
+  });
+  const end = () => { drag = null; st.classList.remove("dragging"); };
+  st.addEventListener("pointerup", end);
+  st.addEventListener("pointercancel", end);
+  st.addEventListener("dblclick", (e) => {
+    if (Z.k > 1) resetZoom(); else zoomAt(e.clientX, e.clientY, 4);
+  });
+  $("zoomIn").onclick = () => { const r = $("frame").getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, Z.k * 1.6); };
+  $("zoomOut").onclick = () => { const r = $("frame").getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, Z.k / 1.6); };
+  $("zoomFit").onclick = resetZoom;
+})();
 
 function drawOverlay(show, im) {
   const svg = $("overlay");
@@ -216,7 +314,7 @@ function drawVerdict(s) {
       cls = p ? "pass" : "fail"; w = p ? "PASS" : "FAIL"; cap = "Last board · " + s.last_board.code;
       sub = s.last_board.passed + " of " + s.last_board.total + " jobs passed";
     } else { w = "Ready"; sub = "Scan the first board"; }
-  } else if (s.show && s.show.verdict) {
+  } else if (s.show && s.show.verdict && (!s.show.image || s.show.image.key === shownKey)) {
     const p = s.show.verdict === "PASS";
     cls = p ? "pass" : "fail"; w = p ? "PASS" : "FAIL"; cap = "Last result · " + s.show.name;
   } else { w = s.running ? "…" : "Ready"; cap = "Result"; }

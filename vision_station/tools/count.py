@@ -464,6 +464,17 @@ class Presence(Tool):
         changed = None
         if ok and self.p.get("check_seated", False):
             seat, changed = self._seated(cg, tpl, loc, shift, examples)
+            # where the part belongs and how far it moved, in the picture: the
+            # run then compares the move with the parts around it
+            # (core/engine.py _seated_by_neighbours)
+            try:
+                c = np.float32([[home[0] + tw / 2.0, home[1] + th / 2.0],
+                                [loc[0] + tw / 2.0, loc[1] + th / 2.0]])
+                a, b = to_img(c)
+                seat["seat_at"] = [round(float(a[0]), 1), round(float(a[1]), 1)]
+                seat["seat_move"] = [round(float(b[0] - a[0]), 2), round(float(b[1] - a[1]), 2)]
+            except Exception:
+                pass
             if seat.get("why"):
                 ok = False
                 why = seat["why"]
@@ -527,12 +538,19 @@ class Presence(Tool):
         # them -- every part "moved" that far, and nothing would have failed.
         if max_shift > 0:
             out["shift_limit_px"] = round(max_shift, 2)
+        shift_why = ""
         if max_shift > 0 and shift > max_shift:
-            out["why"] = ("found %.1f px from its place (allowed %.1f) - lifted, turned or "
-                          "not on its pads?" % (shift, max_shift))
-            return out, None
+            # Not final: on a board lying turned the alignment is a little
+            # off across the board and every part there sits a few pixels
+            # from its place together. The run compares the move with the
+            # parts around it and takes this back when they all moved alike.
+            shift_why = ("found %.1f px from its place (allowed %.1f) - lifted, turned or "
+                         "not on its pads?" % (shift, max_shift))
+            out["shift_over"] = True
         limit = float(self.p.get("max_change", 4.0) or 0.0) / 100.0
         if limit <= 0:
+            if shift_why:
+                out["why"] = shift_why
             return out, None
         level = float(self.p.get("change_level", CHANGE_LEVEL) or CHANGE_LEVEL)
         found = cg[loc[1]:loc[1] + th, loc[0]:loc[0] + tw]
@@ -548,6 +566,8 @@ class Presence(Tool):
                           "%.0f %%) - lifted, tilted or solder missing?" % (100 * share,
                                                                            100 * limit))
             return out, mask
+        if shift_why:
+            out["why"] = shift_why
         return out, None
 
 

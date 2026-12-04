@@ -129,12 +129,19 @@ def test_a_package_runs_a_board_and_a_job_not_set_says_so(qapp, tmp_path, settin
         here = tmp_path / "line" / "Job 3 here"
         here.mkdir()
         pid = st["jobs"][2]["pid"]
+        from PySide6.QtWidgets import QMessageBox
         orig = QFileDialog.getExistingDirectory
+        orig_q = QMessageBox.question
         QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: str(here))
+        # "Should camera 0 save its picture in this folder?" - No: the line
+        # puts the pictures there
+        QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.No)
         try:
             assert host.command("source_folder", pid)["ok"]
         finally:
             QFileDialog.getExistingDirectory = orig
+            QMessageBox.question = orig_q
+        assert not host.qb.station.sources[pid].fed_by_camera()
         assert host.state()["jobs"][2]["state"] == "next"
         shutil.copy(GOOD, here / "c.png")
         host.qb._watch_job_folder()

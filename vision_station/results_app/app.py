@@ -21,7 +21,9 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBo
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 IMAGE_PX = 1600                       # the longest side of a picture sent to the page
+DETAIL_PX = 6000                      # ... once the operator zooms in: the camera's own
 RECENT = 12                           # boards (or runs) listed
+NL = chr(10)
 
 
 def settings():
@@ -89,10 +91,10 @@ class Host(QObject):
     def _devices(self):
         st, qb = self.qb.station, self.qb
         out = []
-        cams = sorted({s.camera_index for s in st.sources.values() if s.mode == "camera"})
+        cams = sorted({s.camera_index for s in st.sources.values() if s.uses_camera()})
         for i in cams:
             cam = next((s.camera for s in st.sources.values()
-                        if s.mode == "camera" and s.camera_index == i and s.camera), None)
+                        if s.uses_camera() and s.camera_index == i and s.camera), None)
             err = getattr(cam, "last_error", "") if cam is not None else ""
             ok = cam is not None and getattr(cam, "backend", None) is not None
             info = (getattr(cam, "info", None) or {}) if ok else {}
@@ -223,12 +225,13 @@ class Host(QObject):
             "time": time.strftime("%H:%M:%S"),
         }
 
-    def picture(self, pid):
+    def picture(self, pid, detail=False):
         """JPEG bytes of the job's last picture (or its reference picture
-        before one was taken), at most IMAGE_PX on its longer side."""
+        before one was taken), at most IMAGE_PX on its longer side -- or
+        DETAIL_PX, for a picture zoomed into."""
         import cv2
         v = self.versions.get(pid, 0)
-        got = self._jpeg.get(pid)
+        got = self._jpeg.get((pid, detail))
         if got is not None and got[0] == v:
             return got[1]
         res = self.qb.station.last.get(pid) or {}
@@ -239,15 +242,15 @@ class Host(QObject):
         if img is None:
             return None
         h, w = img.shape[:2]
-        k = min(1.0, IMAGE_PX / float(max(h, w)))
+        k = min(1.0, (DETAIL_PX if detail else IMAGE_PX) / float(max(h, w)))
         if k < 1.0:
             img = cv2.resize(img, (max(1, int(w * k)), max(1, int(h * k))),
                              interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90 if detail else 88])
         if not ok:
             return None
         data = buf.tobytes()
-        self._jpeg[pid] = (v, data)
+        self._jpeg[(pid, detail)] = (v, data)
         return data
 
     # -- commands -------------------------------------------------------------------
@@ -297,7 +300,22 @@ class Host(QObject):
             if not folder:
                 return {"ok": False}
             # a job folder stays a job folder (each picture deleted once taken)
-            src.use_folder(folder, consume=src.consume if src.mode == "folder" else True)
+            consume = src.consume if src.mode == "folder" else True
+            feed = False
+            if consume:
+                cam = src.camera_index
+                feed = QMessageBox.question(
+                    window, "Pictures for %s" % self.job_name(pid),
+                    ("Should camera %d save its picture in this folder when you press "
+                     "Capture?" % cam) + NL + NL +
+                    "Yes: the camera takes the picture, it is saved in the folder and "
+                    "inspected from there, then deleted." + NL +
+                    "No: another program puts the pictures there; the job takes each one "
+                    "as it lands.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.Yes if (src.fed_by_camera() or src.mode != "folder")
+                    else QMessageBox.No) == QMessageBox.Yes
+            src.use_folder(folder, consume=consume, camera_feed=feed)
         else:
             src.stop_camera()
             src.mode, src.camera_index = "camera", int(camera)
@@ -335,9 +353,17 @@ class Bridge(QObject):
     @Slot(str, result=str)
     def picture(self, pid):
         """The job's picture as a data: URL ('' when it has none)."""
+        return self._picture(pid, False)
+
+    @Slot(str, result=str)
+    def detail(self, pid):
+        """The same at the camera's resolution: the operator zoomed in."""
+        return self._picture(pid, True)
+
+    def _picture(self, pid, detail):
         import base64
         host = self.window.host
-        data = host.picture(pid) if host is not None else None
+        data = host.picture(pid, detail) if host is not None else None
         return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii") if data else ""
 
     @Slot(str, str, result=str)

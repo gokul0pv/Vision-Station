@@ -323,3 +323,82 @@ def test_a_board_takes_each_job_when_its_picture_lands(qb, tmp_path):
     _settle(qb)
     assert qb.cycle is None and qb.last_cycle.done and qb.last_cycle.verdict() == "PASS"
     assert not list(folders[2].iterdir())
+
+
+class _Camera:
+    """A stand-in camera: get_frame() returns the given picture."""
+    def __init__(self, img):
+        self.img = img
+        self.taken = 0
+
+    def get_frame(self):
+        self.taken += 1
+        return None if self.img is None else self.img.copy()
+
+
+def test_a_camera_fed_job_folder_is_saved_with_the_job(tmp_path):
+    class P:
+        spec = {}
+        reference = None
+    src = V.ImageSource(P())
+    src.use_folder(str(tmp_path), consume=True, camera_feed=True, camera=2)
+    spec = src.to_spec()
+    assert spec["camera_feed"] is True and spec["camera"] == 2
+    again = V.ImageSource.from_spec(P(), spec)
+    assert again.fed_by_camera() and again.camera_index == 2 and again.uses_camera()
+    assert not again.waiting(), "a camera-fed folder waited for a picture to land"
+    src.use_folder(str(tmp_path), consume=False, camera_feed=True)
+    assert "camera_feed" not in src.to_spec(), "a plain folder kept the camera"
+
+
+def test_the_camera_puts_its_picture_in_the_job_folder_and_it_is_taken(tmp_path, monkeypatch):
+    from vision_station.core import imio
+    class P:
+        spec = {}
+        reference = None
+    folder = tmp_path / "Job 1"
+    folder.mkdir()
+    cam = _Camera(imio.imread(GOOD))
+    src = V.ImageSource(P())
+    src.use_folder(str(folder), consume=True, camera_feed=True)
+    src.camera_factory = lambda i: cam
+    seen = []
+    real = V.take_image
+
+    def spy(f, wait_s=V.WRITE_WAIT_S, path=None):
+        seen.append(sorted(os.listdir(f)))
+        return real(f, wait_s, path)
+    monkeypatch.setattr(V, "take_image", spy)
+    shutil.copy(BAD, folder / "someone_else.png")   # not the picture Capture asked for
+    img = src.grab()
+    assert img is not None and not src.last_error and cam.taken == 1
+    assert img.shape == imio.imread(GOOD).shape
+    assert any(n.startswith("camera0_") and n.endswith(".bmp") for n in seen[0]), \
+        "the camera's picture was never in the job folder"
+    assert sorted(os.listdir(folder)) == ["someone_else.png"], \
+        "the camera's picture stayed, or another picture was taken in its place"
+    cam.img = None
+    assert src.grab() is None and "no image" in src.last_error
+    assert sorted(os.listdir(folder)) == ["someone_else.png"]
+
+
+def test_a_board_captures_a_camera_fed_job_without_waiting(qb, tmp_path):
+    from vision_station.core import imio
+    pids, _pics = _three_jobs(qb, tmp_path)
+    cam = _Camera(imio.imread(GOOD))
+    folders = []
+    for i, pid in enumerate(pids, 1):
+        f = tmp_path / ("Job %d" % i)
+        f.mkdir()
+        folders.append(f)
+        src = qb.station.sources[pid]
+        src.use_folder(str(f), consume=True, camera_feed=True)
+        src.camera_factory = lambda i: cam
+    assert qb.barcode_scanned(CODE)                 # auto run: job 1 at once
+    _settle(qb)
+    assert qb.cycle.taken == 1
+    for _ in range(2):
+        assert qb.capture_next()
+        _settle(qb)
+    assert qb.cycle is None and qb.last_cycle.done and qb.last_cycle.verdict() == "PASS"
+    assert cam.taken == 3 and not any(list(f.iterdir()) for f in folders)

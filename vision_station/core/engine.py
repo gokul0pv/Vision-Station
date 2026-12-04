@@ -152,6 +152,99 @@ def _outline_and_caption(tool, r, ctx, reads_transformed=False):
         r.caption = []
 
 
+def _local_fixture(H, x, y):
+    """The perspective map H (reference -> image) as the affine map that is
+    exact at (x, y) and turns and scales as H does there."""
+    v = H @ np.array([x, y, 1.0])
+    w = v[2]
+    u = v[:2] / w
+    J = (H[:2, :2] - np.outer(u, H[2, :2])) / w
+    A = np.eye(3)
+    A[:2, :2] = J
+    A[:2, 2] = u - J @ np.array([x, y])
+    return A
+
+
+def _tool_ctx(tool, ctx):
+    """The context a check runs in: the run's own, or -- when Align fitted
+    the whole board (tools/align.py _board_fit) and this check is under that
+    fixture -- a copy whose fixture is the board's map at the check's own
+    region. Everything else (results, images, records) is shared."""
+    bm = ctx.share.get("board_map") if isinstance(ctx.share, dict) else None
+    if bm is None or ctx.fixture is None or ctx.fixture is not bm[0]:
+        return ctx
+    if tool.type_name == "align" or getattr(tool, "is_fixture", False) or             getattr(tool, "changes_geometry", False):
+        return ctx
+    r = getattr(tool, "roi", None)
+    if r and len(r) == 4:
+        cx, cy = r[0] + r[2] / 2.0, r[1] + r[3] / 2.0
+    else:
+        pts = getattr(tool, "points", None)
+        if not pts:
+            return ctx
+        a = np.asarray(pts, np.float64)
+        cx, cy = float(a[:, 0].mean()), float(a[:, 1].mean())
+    import copy
+    t = copy.copy(ctx)
+    t.fixture = _local_fixture(bm[1], cx, cy).astype(np.float32)
+    return t
+
+
+SEAT_NEIGHBOURS = 6        # parts around a part that tell how the board moved there
+
+
+def _seated_by_neighbours(results, ctx):
+    """Part present's 'sits right' shift, judged against the parts around it.
+
+    Align puts the board back with one turn and shift; on a board lying a
+    degree turned that is a few pixels off far from the fixture (the fixture
+    is small, the board is tall in places, the lens bends the edges). Every
+    part there was then found 3-8 px from its place, together, and each one
+    failed as lifted -- the whole board NG for nothing. A lifted or pushed
+    part moves differently from its neighbours; the board's own error moves
+    them all alike. So each part's move is compared with the middle move of
+    the SEAT_NEIGHBOURS nearest parts: under the limit it sits right (even
+    when all of them sit away from the taught place), over it -- even when
+    near its taught place while its neighbours all moved -- it does not."""
+    import numpy as np
+    from vision_station.core import annotate
+    seated = [r for r in results if "seat_move" in (r.values or {})
+              and (r.values or {}).get("shift_limit_px")]
+    if len(seated) < 4:
+        return                               # too few to tell the board's move
+    at = np.array([r.values["seat_at"] for r in seated], np.float64)
+    mv = np.array([r.values["seat_move"] for r in seated], np.float64)
+    k = min(SEAT_NEIGHBOURS, len(seated) - 1)
+    for i, r in enumerate(seated):
+        v = r.values
+        d = np.hypot(*(at - at[i]).T)
+        d[i] = np.inf
+        near = np.argsort(d)[:k]
+        board = np.median(mv[near], axis=0)
+        off = float(np.hypot(*(mv[i] - board)))
+        limit = float(v["shift_limit_px"])
+        v["shift_local_px"] = round(off, 2)
+        v["board_move"] = [round(float(board[0]), 2), round(float(board[1]), 2)]
+        shift_fail = r.status == "fail" and v.get("shift_over") and \
+            r.message.startswith("found ") and "from its place" in r.message
+        if shift_fail and off <= limit:
+            r.status, r.message = "pass", ""
+        elif r.status == "pass" and off > limit:
+            r.status = "fail"
+            r.message = ("found %.1f px from where the parts around it put it (allowed %.1f) - "
+                         "lifted, turned or not on its pads?" % (off, limit))
+        else:
+            continue
+        for g in r.graphics:
+            if g.status in ("pass", "fail"):
+                g.status = r.status
+        tool = (getattr(ctx, "tools", None) or {}).get(r.tool_id)
+        try:
+            r.caption = annotate.caption(r, tool.p if tool is not None else {})
+        except Exception:
+            pass
+
+
 def _resolve_link(ref, by_id):
     """'tool.key' -> that earlier tool's result value; 'tool.score' and
     'tool.status' work too. None when the tool has not run or has no such
@@ -383,7 +476,9 @@ class Project:
                     batch.append(t)
                 if len(batch) > 1:
                     for t in batch:
-                        ahead[t.id] = pool.submit(_compute, t, frame, ctx)
+                        ahead[t.id] = pool.submit(_compute, t, frame, _tool_ctx(t, ctx))
+            # the board's own map at this check's place (Align's board fit)
+            tctx = _tool_ctx(tool, ctx)
             try:
                 if problem:
                     r = ToolResult(tool.id, tool.type_name, "error", message=problem)
@@ -394,24 +489,24 @@ class Project:
                         if err is not None:
                             raise err
                     else:
-                        r = tool.run(frame, ctx)
-                        r = tool.correct_graphics(r, ctx)
+                        r = tool.run(frame, tctx)
+                        r = tool.correct_graphics(r, tctx)
                     if getattr(self, "advanced", None) is not None:
                         from vision_station.core import advanced
-                        r = advanced.apply(self, tool, r, frame, ctx)
+                        r = advanced.apply(self, tool, r, frame, tctx)
                 if ctx.images:
                     # a processed image becomes readable by every later tool
                     for k, v in ctx.images.items():
                         frames.setdefault(k, v)
             except Exception as e:
                 r = ToolResult(tool.id, tool.type_name, "error", message=f"{type(e).__name__}: {e}")
-            _outline_and_caption(tool, r, ctx, reads_transformed)
+            _outline_and_caption(tool, r, tctx, reads_transformed)
             gopt = tool.p.get("graphics")
             if gopt:
                 r.graphics = filter_graphics(r.graphics, gopt)
             if ctx.want_records and tool.roi is not None and tool.type_name != "align":
                 try:
-                    patch, _o = tool.crop(frame, ctx)
+                    patch, _o = tool.crop(frame, tctx)
                     if patch is not None and patch.size:
                         ctx.records.setdefault(tool.id, {}).setdefault(
                             "LastRun.RegionImage", patch.copy())
@@ -446,6 +541,8 @@ class Project:
 
         from vision_station.tools import count as _count
         _count.release_pictures()            # example pictures: decoded once per run
+        if not aborted:
+            _seated_by_neighbours(results, ctx)
         crit_fail = [r for r in results
                      if r.status in ("fail", "error")
                      and next((t.critical for t in self.tools if t.id == r.tool_id), True)]

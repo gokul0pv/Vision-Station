@@ -1665,7 +1665,7 @@ class LightPage(Page):
             return None
         for j in st.jobs:
             src = st.sources.get(j["pid"])
-            if src is not None and src.mode == "camera":
+            if src is not None and src.uses_camera():
                 p = st.projects.get(j["pid"])
                 return getattr(p, "reference", None)
         return None
