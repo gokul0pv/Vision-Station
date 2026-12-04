@@ -790,7 +790,8 @@ or `CPU` by hand still decides.
 |---|---|
 | Networks (text reading, Find parts, Trained surface, YOLO, Classify) | the processor when it has 16 threads or more and 16 GB of memory -- checks then run side by side, faster than DirectML (line PC: 1.1 s against 2.2 s per picture); else the GPU when a GPU runtime is installed and the card has 2 GB of its own or more; else the processor |
 | Text-reading models | medium on a GPU with 6 GB or more (when present); on the processor the smallest first |
-| Training a part detector | an NVIDIA card with 4 GB or more and driver R570+ (CUDA 12.8): YOLO11 small at batch 4 with 8 GB, nano with less |
+| Model teaching run with Vision on Rust | any graphics card with 4 GB or more (Vulkan): network n at batch 16 with 8 GB, fewer at once with less |
+| Training a part detector | an NVIDIA card with 4 GB or more and driver R570+ (CUDA 12.8): YOLO11 small at batch 4 with 8 GB, nano with less | (Ultralytics) |
 
 **Minimum and recommended**
 
@@ -895,6 +896,55 @@ again and again. It shows every check as passing or failing, its AI confidence
 now, and the lowest confidence since the test started, so you can tilt the
 board by hand and watch whether the checks hold. Nothing is saved or counted.
 The job's menu also has *Live test on camera...*.
+
+## The AI engine: Vision on Rust
+
+Settings > General > **AI engine** chooses what trains a job's model in a
+Model teaching run:
+
+- **Vision on Rust** (the default) is this application's own detector. Its
+  network, training and ONNX export are written in Rust on the burn library
+  (MIT or Apache-2.0), and it is trained from scratch on the job's own
+  pictures. No Ultralytics code or weights are involved, and there is no
+  Python training environment to install. It runs on any graphics card with
+  4 GB or more (Vulkan), not only NVIDIA.
+- **Ultralytics YOLO** is the earlier engine. It needs the training
+  environment (`vision-station-train`) and an NVIDIA card. The weights are
+  AGPL-3.0.
+
+When the chosen engine is not installed, the other one is used.
+
+*AI model size* picks Vision on Rust's network:
+
+| Setting | Network | Batch on an 8 GB card |
+|---|---|---|
+| Small | n | 16 |
+| Medium | s | 8 |
+| Large | m | 4 |
+| Extra large | l | 2 |
+
+The YOLO26 sizes take the network of the same size.
+
+The network looks at the teaching tiles at 640 px. Vision Station's tiles
+are 1280 px, so `model.json` stores zoom / 2 and imgsz 640, and the run reads
+the model at that scale.
+
+A first teaching run trains 40 passes. A teaching run after that starts from
+the job's last model (`advanced/model.vfm`) and trains half as many.
+
+Measured with the teaching run's own test, on two real jobs:
+
+| Job | Checks learned | Missing parts caught | Test time | Ultralytics yolo11 |
+|---|---|---|---|---|
+| A | 22/22 | 22/22 | 13 s | 22/22, 22/22, 162 s |
+| B | 31/31 | 30/30 | 11 s | 30/31, 30/30, 56 s |
+
+A whole teaching run on job B took 25 minutes on the RTX 5060.
+
+**Where the files are:** the trainer is `models/forge/vforge.exe`, with
+`WebView2Loader.dll` beside it. `VS_FORGE` can point elsewhere. The packaged
+application ships the folder. Vision on Rust is its own project, with its own
+window for training outside a job: see its README.
 
 ## The look
 

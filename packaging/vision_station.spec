@@ -29,7 +29,9 @@ def tree(src, dest, skip=("__pycache__", "results", "dataset")):
 
 datas = []
 datas += tree(os.path.join(ROOT, "assets"), "assets")
-for sub in ("ocr", "backbone", "parts"):                 # the networks the application runs
+# the networks the application runs; forge = Vision on Rust (vforge.exe, the
+# teaching run's trainer, + WebView2Loader.dll and any CUDA files beside it)
+for sub in ("ocr", "backbone", "parts", "forge"):
     if os.path.isdir(os.path.join(ROOT, "models", sub)):
         datas += tree(os.path.join(ROOT, "models", sub), os.path.join("models", sub))
 datas += tree(os.path.join(ROOT, "projects", "demo_led_panel"), os.path.join("demo", "demo_led_panel"))
