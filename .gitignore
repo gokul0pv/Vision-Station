@@ -61,3 +61,6 @@ dist/
 
 # YOLO base weights for training (scripts/train_parts.py downloads them)
 models/base/
+
+# Vision Forge trainer (built in the vision-forge repo, ~130 MB)
+models/forge/

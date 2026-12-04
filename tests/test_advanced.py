@@ -351,7 +351,8 @@ def test_every_way_it_cannot_train_says_why_and_leaves_nothing(tmp_path, faked, 
     assert not os.path.exists(os.path.join(p.folder, "advanced"))
 
 
-def test_without_the_training_environment_it_says_so(tmp_path, faked):
+def test_without_the_training_environment_it_says_so(tmp_path, faked, monkeypatch):
+    monkeypatch.setattr(A, "forge_cmd", lambda: None)
     p = job(tmp_path)
     sess = A.Session(p, grabber())
     sess.python = None
@@ -396,6 +397,7 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setattr(A.Session, "_validate", fake_validate)
     monkeypatch.setattr(A, "N_PICTURES", 2)
     monkeypatch.setattr(A, "base_weights", lambda size=None: ("yolo11n.pt", 4))
+    monkeypatch.setattr(A, "forge_cmd", lambda: None)
     return w
 
 
@@ -925,9 +927,12 @@ def test_restore_defaults_on_general_and_security(qb, qapp, monkeypatch):
     g.parallel.setChecked(True)
     g.useAdvanced.setChecked(True)
     g.modelSize.setCurrentIndex(g.modelSize.findData("large"))
+    g.engine.setCurrentIndex(g.engine.findData("ultralytics"))
+    assert qb.advanced_engine() == "ultralytics"
     g.restore_defaults()
     assert not qb.aParallel.isChecked() and not qb.advanced_training_on()
     assert qb.advanced_model_size() == "small" and not qb.advanced
+    assert qb.advanced_engine() == "forge"
     # security: the default is no password -- removing one needs it
     sec = dlg.securityPage
     qb.set_supervisor_password("1234")
@@ -944,3 +949,152 @@ def test_restore_defaults_on_general_and_security(qb, qapp, monkeypatch):
         lp.restore_defaults()
         assert lp.port.value() == 4100 and not lp.broadcast.isChecked()
     dlg.close()
+
+
+# ---------------------------------------------------------------- Vision Forge
+FAKE_FORGE = r"""
+import json, os, sys
+a = sys.argv
+out = a[a.index("--out") + 1]
+with open(os.environ["FAKE_ARGS"], "a") as f:
+    f.write(json.dumps(a[1:]) + "\n")
+def say(**k):
+    print(json.dumps(k), flush=True)
+batch = int(a[a.index("--batch") + 1])
+if os.environ.get("FAKE_MODE") == "oom" and batch > 4:
+    say(t="error", message="wgpu: Out of memory while allocating a buffer"); sys.exit(1)
+say(t="start", epochs=2, batches=3, device="Vulkan(DiscreteGpu(0))")
+for e in (1, 2):
+    for b in (1, 2, 3):
+        say(t="batch", epoch=e, batch=b, batches=3)
+    say(t="epoch", epoch=e, epochs=2, metrics={"precision": .95, "recall": .97,
+                                               "map50": .99, "map": .8}, loss={"box": .1})
+for n in ("best.onnx", "best.vfm"):
+    open(os.path.join(out, n), "wb").write(n.encode())
+say(t="export", path="")
+say(t="done", metrics={"precision": .99, "recall": 1.0, "map50": 1.0, "map": .9},
+    model=os.path.join(out, "best.vfm"), onnx=os.path.join(out, "best.onnx"), seconds=1.0)
+"""
+
+
+@pytest.fixture
+def forge(tmp_path, monkeypatch):
+    w = tmp_path / "fake_vforge.py"
+    w.write_text(FAKE_FORGE)
+    args = tmp_path / "args.jsonl"
+    monkeypatch.setenv("FAKE_ARGS", str(args))
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    monkeypatch.setattr(A, "forge_cmd", lambda: [sys.executable, str(w)])
+    monkeypatch.setattr(A, "forge_size", lambda size=None: (
+        A.FORGE_SIZES.get(str(size or "small").replace("26-", ""), "n"), 16))
+    seen = {}
+
+    def val(self, onnx, pics, fixtures, zoom, items):
+        seen["zoom"], seen["onnx"] = zoom, onnx
+        return fake_validate(self, onnx, pics, fixtures, zoom, items)
+    monkeypatch.setattr(A.Session, "_validate", val)
+    monkeypatch.setattr(A, "N_PICTURES", 2)
+
+    def calls():
+        return [json.loads(l) for l in open(args)] if args.exists() else []
+    return {"calls": calls, "seen": seen}
+
+
+def _arg(cmd, k):
+    return cmd[cmd.index(k) + 1]
+
+
+def test_vision_forge_trains_by_default_at_640_and_installs_its_weights(tmp_path, forge):
+    p = job(tmp_path)
+    sess = A.Session(p, grabber())
+    assert sess.engine == "forge"
+    st = run(sess)
+    assert st["ok"], st["error"]
+    cmd = forge["calls"]()[0]
+    assert cmd[0] == "train" and _arg(cmd, "--size") == "n"
+    assert _arg(cmd, "--imgsz") == "640" and _arg(cmd, "--epochs") == str(A.FORGE_EPOCHS)
+    assert "--start" not in cmd
+    meta = json.load(open(os.path.join(p.folder, "advanced", "model.json")))
+    assert meta["engine"] == "forge" and meta["imgsz"] == 640 and meta["base"] == "forge-n"
+    # the tiles were cut for 1280: the 640 network sees them at half size
+    assert meta["zoom"] == pytest.approx(forge["seen"]["zoom"])
+    det = A.Detector(p.folder, meta)
+    assert det.src == int(round(640 / meta["zoom"]))
+    assert os.path.isfile(os.path.join(p.folder, "advanced", "model.vfm"))
+    assert st["result"]["metrics"]["recall"] == 1.0
+
+
+def test_vision_forge_zoom_is_half_the_tiles_zoom(tmp_path, forge, monkeypatch):
+    p = job(tmp_path)
+    got = {}
+    real = A.Session._prepare
+
+    def prep(self, pics, fixtures):
+        r = real(self, pics, fixtures)
+        got["zoom"] = r[1]
+        return r
+    monkeypatch.setattr(A.Session, "_prepare", prep)
+    assert run(A.Session(p, grabber()))["ok"]
+    assert forge["seen"]["zoom"] == pytest.approx(got["zoom"] * 640 / A.IMGSZ)
+
+
+def test_vision_forge_retrains_from_the_jobs_own_model(tmp_path, forge):
+    p = job(tmp_path)
+    assert run(A.Session(p, grabber()))["ok"]
+    assert run(A.Session(p, grabber()))["ok"]
+    first, second = forge["calls"]()
+    assert _arg(second, "--start") == os.path.join(p.folder, "advanced", "model.vfm")
+    assert int(_arg(second, "--epochs")) < int(_arg(first, "--epochs"))
+    # another size is a different network: from scratch
+    assert run(A.Session(p, grabber(), model_size="medium"))["ok"]
+    third = forge["calls"]()[2]
+    assert _arg(third, "--size") == "s" and "--start" not in third
+
+
+def test_vision_forge_out_of_memory_halves_the_batch(tmp_path, forge, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "oom")
+    p = job(tmp_path)
+    st = run(A.Session(p, grabber()))
+    assert st["ok"], st["error"]
+    assert [_arg(c, "--batch") for c in forge["calls"]()] == ["16", "8", "4"]
+
+
+def test_the_engine_falls_back_to_whichever_is_installed(tmp_path, monkeypatch):
+    p = job(tmp_path)
+    monkeypatch.setattr(A, "forge_cmd", lambda: None)
+    monkeypatch.setattr(A, "train_python", lambda: sys.executable)
+    assert A.Session(p, grabber(), engine="forge").engine == "ultralytics"
+    monkeypatch.setattr(A, "forge_cmd", lambda: ["vforge.exe"])
+    monkeypatch.setattr(A, "train_python", lambda: None)
+    assert A.Session(p, grabber(), engine="ultralytics").engine == "forge"
+    monkeypatch.setattr(A, "train_python", lambda: sys.executable)
+    assert A.Session(p, grabber(), engine="ultralytics").engine == "ultralytics"
+    assert A.Session(p, grabber()).engine == "forge"
+
+
+def test_with_vision_forge_any_big_enough_graphics_card_can_train(monkeypatch):
+    from vision_station.core import system_profile as SP
+    amd = {"gpus": [{"vendor": "AMD", "name": "Radeon RX 7600", "vram_gb": 8.0}]}
+    monkeypatch.setattr(SP, "current", lambda: (amd, SP.plan(amd)))
+    monkeypatch.setattr(A, "forge_cmd", lambda: ["vforge.exe"])
+    ok, why = A.can_train()
+    assert ok and "Vision Forge" in why and "Radeon" in why
+    monkeypatch.setattr(A, "forge_cmd", lambda: None)
+    assert not A.can_train()[0]                 # Ultralytics needs NVIDIA
+
+
+def test_the_engine_setting_reaches_the_training(qb, qapp, monkeypatch):
+    from vision_station.ui.settings_dialog import SettingsDialog
+    monkeypatch.setattr(A, "can_train", lambda: (True, "fake"))
+    assert qb.advanced_engine() == "forge"
+    dlg = SettingsDialog(qb, qb._settings(), qb=qb)
+    combo = dlg.generalPage.engine
+    combo.setCurrentIndex(combo.findData("ultralytics"))
+    assert qb.advanced_engine() == "ultralytics"
+    dlg.close()
+    sessions = _fake_training(monkeypatch)
+    monkeypatch.setattr(A, "forge_cmd", lambda: ["vforge.exe"])
+    monkeypatch.setattr(A, "train_python", lambda: sys.executable)
+    qb.set_advanced_training(True)
+    qb.teaching_run()
+    assert sessions and sessions[0].engine == "ultralytics"

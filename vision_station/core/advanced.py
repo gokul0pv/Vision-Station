@@ -115,6 +115,45 @@ def train_python():
 
 WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "advanced_worker.py")
 
+# ---------------------------------------------------------------- the trainers
+# "forge": Vision Forge (vforge.exe), this application's own detector --
+# network, training and ONNX export written in Rust on burn (MIT/Apache),
+# trained from scratch on the job's own pictures: no Ultralytics code or
+# weights (AGPL), no Python environment, any graphics card (Vulkan).
+# "ultralytics": YOLO in the training environment (advanced_worker.py).
+# Measured on two real jobs with the validation below: job A 22/22 learned,
+# 22/22 missing caught (yolo11m the same), test 15 s vs 174 s; job B 31/31
+# learned (yolo11 30/31), 30/30 missing caught.
+ENGINES = ("forge", "ultralytics")
+FORGE_IMGSZ = 640           # the 1280 px tiles at half size: the network sees zoom / 2
+FORGE_SIZES = {"small": "n", "medium": "s", "large": "m", "xlarge": "l"}
+FORGE_BATCH = {"n": 16, "s": 8, "m": 4, "l": 2}     # tiles per step on an 8 GB card
+FORGE_EPOCHS = 40
+
+
+def forge_exe():
+    """vforge.exe: VS_FORGE, or models/forge/vforge.exe."""
+    for c in (os.environ.get("VS_FORGE", ""), paths.model("forge", "vforge.exe")):
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def forge_cmd():
+    """The command that starts Vision Forge, or None."""
+    exe = forge_exe()
+    return [exe] if exe else None
+
+
+def _training_gpu():
+    """(name, GB) of the biggest graphics card of any make, or None."""
+    from vision_station.core import system_profile
+    gpus = sorted(system_profile.current()[0].get("gpus") or [],
+                  key=lambda g: -g.get("vram_gb", 0))
+    if gpus and gpus[0].get("vram_gb", 0) >= system_profile.MIN_VRAM_TRAIN:
+        return gpus[0].get("name") or "the graphics card", float(gpus[0]["vram_gb"])
+    return None
+
 
 def can_train():
     """(True, how) or (False, why not) -- for this PC."""
@@ -124,6 +163,15 @@ def can_train():
         t = p["train"]
     except Exception as e:
         return False, "this PC could not be looked at: %s" % e
+    if forge_cmd() is not None:
+        try:
+            g = _training_gpu()
+        except Exception:
+            g = None
+        if g is not None:
+            return True, "Vision Forge on %s (%.0f GB)" % g
+        if t["possible"]:
+            return True, "Vision Forge " + t["why"]
     if not t["possible"]:
         return False, t["why"]
     py = train_python()
@@ -170,6 +218,22 @@ def base_weights(size=None):
         if os.path.isfile(p):
             return p, batch
     return name, batch
+
+
+def forge_size(size=None):
+    """(Vision Forge size letter, batch) for a model size setting; YOLO26
+    sizes take the same-sized forge network."""
+    key = str(size or "small").replace("26-", "")
+    letter = FORGE_SIZES.get(key, "n")
+    vram = 8.0
+    try:
+        g = _training_gpu()
+        if g is not None:
+            vram = g[1]
+    except Exception:
+        pass
+    # "8 GB" cards report a little under
+    return letter, max(1, int(FORGE_BATCH[letter] * max(0.25, min(2.0, vram / 7.5))))
 
 
 # ---------------------------------------------------------------- regions
@@ -713,16 +777,25 @@ class Session:
     """
 
     def __init__(self, project, grab, light=None, light_level=None, pid=None,
-                 n_pictures=None, epochs=None, python=None, model_size=None):
+                 n_pictures=None, epochs=None, python=None, model_size=None, engine=None):
         self.project = project
         self.model_size = model_size
+        # the trainer asked for, or the other one when it is not installed
+        self.python = python or train_python()
+        self.forge = forge_cmd()
+        want = engine if engine in ENGINES else ("ultralytics" if python else "forge")
+        if want == "forge" and self.forge is None and self.python:
+            want = "ultralytics"
+        elif want == "ultralytics" and self.python is None and self.forge:
+            want = "forge"
+        self.engine = want
+        self.net_imgsz = IMGSZ        # the network's input; Vision Forge's is smaller
         self.grab = grab
         self.light = light
         self.light_level = light_level
         self.pid = pid
         self.n_pictures = int(n_pictures or N_PICTURES)
         self.epochs = epochs
-        self.python = python or train_python()
         self.folder = project.folder
         self.adv = folder_of(self.folder)
         self.new = os.path.join(self.adv, "new")
@@ -807,6 +880,8 @@ class Session:
             fixtures, report = self._check_pictures(pics)
             data, zoom, items, skipped = self._prepare(pics, fixtures)
             onnx, metrics = self._train(data)
+            # the tiles were cut at IMGSZ; a smaller network sees them shrunk
+            zoom = zoom * self.net_imgsz / float(IMGSZ)
             val = self._validate(onnx, pics, fixtures, zoom, items)
             self._set(can_cancel=False)
             result = self._install(onnx, metrics, val, zoom, items, skipped, report, len(pics))
@@ -837,8 +912,10 @@ class Session:
             pass
 
     def _preflight(self):
-        if self.python is None:
-            raise RuntimeError("The training environment is not installed on this PC.")
+        if self.engine == "forge" and self.forge is None or \
+                self.engine == "ultralytics" and self.python is None:
+            raise RuntimeError("The training environment is not installed on this PC "
+                               "(Vision Forge: models/forge/vforge.exe).")
         items, skip = learnable(self.project.spec)
         if not items:
             raise ValueError("This job has no part or text checks to learn. Mark the parts "
@@ -1001,6 +1078,9 @@ class Session:
     def _epochs_for(self, batches):
         if self.epochs:
             return int(self.epochs)
+        if self.engine == "forge":
+            # from scratch, no COCO start: 40 passes (tested on 1132 and 1780 tiles)
+            return FORGE_EPOCHS
         # about 2400 steps in all: enough for one board, a few minutes on a GPU
         return int(max(15, min(60, round(2400.0 / max(1, batches)))))
 
@@ -1010,7 +1090,7 @@ class Session:
         what the network already knows of this board instead of from COCO,
         and needs about half the epochs. Validation afterwards is the same,
         so a model that did not learn the changes is still refused."""
-        pt = os.path.join(self.adv, "model.pt")
+        pt = os.path.join(self.adv, "model.vfm" if self.engine == "forge" else "model.pt")
         if self.epochs or not os.path.isfile(pt):
             return None
         try:
@@ -1018,26 +1098,31 @@ class Session:
                 meta = json.load(f)
         except (OSError, ValueError):
             return None
-        if meta.get("base") != os.path.basename(base) or meta.get("imgsz") != IMGSZ or \
-                meta.get("classes") != CLASSES:
+        if meta.get("base") != os.path.basename(base) or \
+                meta.get("imgsz") != self.net_imgsz or meta.get("classes") != CLASSES:
             return None
         return pt
 
     def _train(self, data):
-        base, batch = base_weights(self.model_size)
+        if self.engine == "forge":
+            letter, batch = forge_size(self.model_size)
+            base = "forge-" + letter
+            self.net_imgsz = FORGE_IMGSZ
+        else:
+            base, batch = base_weights(self.model_size)
+            self.net_imgsz = IMGSZ
         self.base_name = os.path.basename(base)
         batches = max(1, int(np.ceil(self.tiles["train"] / float(batch))))
         epochs = self._epochs_for(batches)
         warm = self._warm_start(base)
         if warm:
-            base = warm
             epochs = max(12, int(round(0.5 * epochs)))
             self._set(detail="starting from this job's last model")
         for attempt in range(3):
             self._check()
             out = os.path.join(self.new, "runs")
             shutil.rmtree(out, ignore_errors=True)
-            got = self._train_once(data, out, base, epochs, batch)
+            got = self._train_once(data, out, base, epochs, batch, warm)
             if got.get("oom") and batch > 1:
                 batch = max(1, batch // 2)           # too big for this card: smaller steps
                 self._set(detail="graphics memory full - trying again with smaller batches")
@@ -1047,11 +1132,20 @@ class Session:
             return got["onnx"], got.get("metrics") or {}
         raise RuntimeError("Training stopped: the graphics card has too little memory.")
 
-    def _train_once(self, data, out, base, epochs, batch):
+    def _train_once(self, data, out, base, epochs, batch, warm=None):
         os.makedirs(out, exist_ok=True)
         err_path = os.path.join(self.new, "worker_stderr.txt")
-        cmd = [self.python, "-u", WORKER, "--data", data, "--out", out, "--model", base,
-               "--epochs", str(epochs), "--imgsz", str(IMGSZ), "--batch", str(batch)]
+        forge = self.engine == "forge"
+        if forge:
+            cmd = list(self.forge) + [
+                "train", "--data", data, "--out", out, "--size", base.split("-")[-1],
+                "--imgsz", str(self.net_imgsz), "--epochs", str(epochs), "--batch", str(batch)]
+            if warm:
+                cmd += ["--start", warm]
+        else:
+            cmd = [self.python, "-u", WORKER, "--data", data, "--out", out,
+                   "--model", warm or base, "--epochs", str(epochs), "--imgsz", str(IMGSZ),
+                   "--batch", str(batch)]
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         for k in ("PYTHONPATH", "PYTHONHOME", "VS_DEVICE"):
             env.pop(k, None)
@@ -1073,7 +1167,8 @@ class Session:
                 t = m.get("t")
                 if t == "start":
                     self._set(epochs=int(m.get("epochs") or epochs))
-                    self._stage("train", 0.0, "on %s" % m.get("device", "the GPU"))
+                    self._stage("train", 0.0, "Vision Forge, on the graphics card" if forge
+                                else "on %s" % m.get("device", "the GPU"))
                 elif t == "batch":
                     e, b, nb = int(m["epoch"]), int(m["batch"]), max(1, int(m["batches"]))
                     E = max(1, self.state["epochs"])
@@ -1089,8 +1184,12 @@ class Session:
                     self._stage("train", 1.0, "exporting the model")
                 elif t == "done":
                     got = {"onnx": m.get("onnx"), "metrics": m.get("metrics") or last}
+                    if m.get("model"):
+                        got["weights"] = m["model"]
                 elif t == "error":
-                    got = {"error": m.get("message"), "oom": bool(m.get("oom"))}
+                    msg = m.get("message") or ""
+                    got = {"error": msg, "oom": bool(m.get("oom")) or
+                           "out of memory" in msg.lower()}
             self._proc.wait()
         self._check()
         if not got:
@@ -1121,7 +1220,7 @@ class Session:
         out not found. A check not found everywhere is left to its classic
         test."""
         self._stage("validate", 0.0)
-        meta = {"zoom": zoom, "imgsz": IMGSZ, "min_conf": AI_MIN,
+        meta = {"zoom": zoom, "imgsz": self.net_imgsz, "min_conf": AI_MIN,
                 "tools": {it["id"]: it["cls"] for it in items}}
         det = Detector(self.folder, meta)
         det.path = onnx
@@ -1197,13 +1296,15 @@ class Session:
         shutil.copyfile(onnx, tmp)
         os.replace(tmp, model_path(self.folder))
         # its weights, for the next teaching run to start from (_warm_start)
-        pt = os.path.splitext(onnx)[0] + ".pt"
-        if os.path.isfile(pt):
-            shutil.copyfile(pt, os.path.join(adv, "model.pt.tmp"))
-            os.replace(os.path.join(adv, "model.pt.tmp"), os.path.join(adv, "model.pt"))
+        for ext in (".pt", ".vfm"):                 # Ultralytics' or Vision Forge's
+            w = os.path.splitext(onnx)[0] + ext
+            if os.path.isfile(w):
+                shutil.copyfile(w, os.path.join(adv, "model%s.tmp" % ext))
+                os.replace(os.path.join(adv, "model%s.tmp" % ext),
+                           os.path.join(adv, "model" + ext))
         learned = {it["id"]: it["cls"] for it in items if it["id"] in val["learned"]}
-        meta = {"classes": CLASSES, "zoom": zoom, "imgsz": IMGSZ, "min_conf": AI_MIN,
-                "base": getattr(self, "base_name", ""),
+        meta = {"classes": CLASSES, "zoom": zoom, "imgsz": self.net_imgsz, "min_conf": AI_MIN,
+                "base": getattr(self, "base_name", ""), "engine": self.engine,
                 "tools": learned, "trained_at": time.time(), "metrics": metrics,
                 "validation": {k: v for k, v in val.items()
                                if k not in ("conf_min", "thresholds")},

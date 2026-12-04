@@ -238,7 +238,7 @@ class GeneralPage(Page):
         g = self.add(FormGroup("AI training", footer=(
             "Adds Model teaching run to Run's dropdown (Normal run stays the default): more "
             "pictures of the good part are taken, added to every check's good pictures, and "
-            "a YOLO model learns the parts and text the job checks. It then confirms those "
+            "a detector learns the parts and text the job checks. It then confirms those "
             "checks on every run. Training: %s." % (why if possible else "not possible on "
                                                      "this PC - " + why))))
         on = bool(qb is not None and hasattr(qb, "advanced_training_on")
@@ -252,14 +252,31 @@ class GeneralPage(Page):
             and qb.set_advanced_training(v))
         # not possible here: it can be switched off, never on
         self.useAdvanced.setEnabled(possible or on)
-        self.modelSize = _combo([("YOLO11 small - fastest", "small"),
-                                 ("YOLO11 medium", "medium"),
-                                 ("YOLO11 large", "large"),
-                                 ("YOLO11 extra large", "xlarge"),
-                                 ("YOLO26 small (newest)", "26-small"),
-                                 ("YOLO26 medium (newest)", "26-medium"),
-                                 ("YOLO26 large (newest)", "26-large"),
-                                 ("YOLO26 extra large (newest) - slowest", "26-xlarge")], 280)
+        self.engine = _combo([("Vision Forge - own model, no licence limits", "forge"),
+                              ("Ultralytics YOLO - needs its training environment",
+                               "ultralytics")], 280)
+        self.engine.setObjectName("advancedEngine")
+        cur = qb.advanced_engine() if qb is not None and hasattr(qb, "advanced_engine") \
+            else "forge"
+        self.engine.setCurrentIndex(max(0, self.engine.findData(cur)))
+        g.add_row("AI engine", self.engine,
+                  help="Vision Forge is this application's own detector, trained from scratch "
+                       "on the job's pictures (no Python, any graphics card). Ultralytics "
+                       "YOLO is AGPL-licensed. When the chosen one is not installed, the "
+                       "other is used.")
+        self.engine.currentIndexChanged.connect(
+            lambda _i: qb is not None and hasattr(qb, "set_advanced_engine")
+            and qb.set_advanced_engine(self.engine.currentData()))
+        self.engine.setEnabled(possible)
+        self.modelSize = _combo([("Small - fastest", "small"),
+                                 ("Medium", "medium"),
+                                 ("Large", "large"),
+                                 ("Extra large", "xlarge"),
+                                 ("YOLO26 small (Ultralytics)", "26-small"),
+                                 ("YOLO26 medium (Ultralytics)", "26-medium"),
+                                 ("YOLO26 large (Ultralytics)", "26-large"),
+                                 ("YOLO26 extra large (Ultralytics) - slowest", "26-xlarge")],
+                                280)
         self.modelSize.setObjectName("advancedModelSize")
         cur = qb.advanced_model_size() if qb is not None and hasattr(qb, "advanced_model_size")             else "small"
         self.modelSize.setCurrentIndex(max(0, self.modelSize.findData(cur)))
@@ -287,7 +304,8 @@ class GeneralPage(Page):
         pc.setTextInteractionFlags(Qt.TextSelectableByMouse)
         g.add_widget(pc)
         if qb is None:
-            for w in (self.advanced, self.parallel, check, self.useAdvanced, self.modelSize):
+            for w in (self.advanced, self.parallel, check, self.useAdvanced, self.engine,
+                      self.modelSize):
                 w.setEnabled(False)
         self.finish()
 
@@ -298,6 +316,7 @@ class GeneralPage(Page):
         self.advanced.setChecked(False)
         self.parallel.setChecked(False)
         self.useAdvanced.setChecked(False)
+        self.engine.setCurrentIndex(self.engine.findData("forge"))
         self.modelSize.setCurrentIndex(self.modelSize.findData("small"))
 
     def _glass(self, on):
@@ -1845,7 +1864,8 @@ class SettingsDialog(QDialog):
         they are now -- building every page again took most of a second.
         What was changed and not applied last time is gone, as after Cancel."""
         g, qb, qs = self.generalPage, self.qb, self.qs
-        boxes = [g.appearance, g.glass, g.advanced, g.parallel, g.useAdvanced, g.modelSize]
+        boxes = [g.appearance, g.glass, g.advanced, g.parallel, g.useAdvanced, g.engine,
+                 g.modelSize]
         for w in boxes:
             w.blockSignals(True)
         try:
@@ -1862,6 +1882,8 @@ class SettingsDialog(QDialog):
                 if hasattr(qb, "advanced_model_size"):
                     g.modelSize.setCurrentIndex(max(0, g.modelSize.findData(
                         qb.advanced_model_size())))
+                if hasattr(qb, "advanced_engine"):
+                    g.engine.setCurrentIndex(max(0, g.engine.findData(qb.advanced_engine())))
         finally:
             for w in boxes:
                 w.blockSignals(False)

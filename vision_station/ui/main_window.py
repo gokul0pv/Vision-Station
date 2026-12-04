@@ -6098,6 +6098,16 @@ class QuickBuild(QMainWindow):
     def set_advanced_model_size(self, size):
         self._settings().setValue("advanced_training/model", size)
 
+    def advanced_engine(self):
+        """Settings > General > AI engine: forge (Vision Forge, default) or
+        ultralytics."""
+        from vision_station.core.advanced import ENGINES
+        v = str(self._settings().value("advanced_training/engine", "forge") or "forge")
+        return v if v in ENGINES else "forge"
+
+    def set_advanced_engine(self, engine):
+        self._settings().setValue("advanced_training/engine", engine)
+
     def set_advanced_training(self, on):
         self._settings().setValue(self.ADVANCED_KEY, bool(on))
         if hasattr(self, "aRunTeach"):
@@ -6207,6 +6217,7 @@ class QuickBuild(QMainWindow):
         cam = src is not None and src.mode == "camera"
         kw = dict(session_kw or {})
         kw.setdefault("model_size", self.advanced_model_size())
+        kw.setdefault("engine", self.advanced_engine())
         sess = advanced.Session(p, grab, light=self.station.light if cam else None,
                                 light_level=p.spec.get("light_level"), pid=pid, **kw)
         self._adv_session = sess
