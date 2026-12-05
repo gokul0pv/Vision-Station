@@ -149,6 +149,14 @@ class PictureIndex:
             self._dirty = True
             self.version += 1
 
+    def remove(self, paths):
+        """Pictures deleted (Undo): no longer found."""
+        with self._lock:
+            for p in paths or []:
+                self._items.pop(os.path.normcase(os.path.abspath(p)), None)
+            self._dirty = True
+            self.version += 1
+
     def __len__(self):
         return len(self._items)
 

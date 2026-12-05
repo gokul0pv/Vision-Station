@@ -25,10 +25,19 @@ def nvidia(name, vram, driver="610.88"):
 
 
 def test_the_line_pc_rtx_5060():
+    # 28 threads: the networks run faster on the processor, checks side by
+    # side (1.12 s against 2.16 s per uop picture); training still uses the card
     p = S.plan(pc([nvidia("NVIDIA GeForce RTX 5060", 8.0)], cores=28, mem=32))
-    assert p["device"] == "GPU" and p["ocr_models"] == "medium"
+    assert p["device"] == "CPU" and p["ocr_models"] == "small"
     assert p["train"]["possible"] and p["train"]["model"] == "yolo11s.pt"
     assert p["train"]["batch"] == 4 and not p["warnings"]
+
+
+def test_a_smaller_processor_keeps_the_graphics_card():
+    p = S.plan(pc([nvidia("NVIDIA GeForce RTX 5060", 8.0)], cores=8, mem=32))
+    assert p["device"] == "GPU" and p["ocr_models"] == "medium"
+    p = S.plan(pc([nvidia("NVIDIA GeForce RTX 5060", 8.0)], cores=28, mem=8))
+    assert p["device"] == "GPU", "too little memory for the processor route"
 
 
 def test_integrated_graphics_stay_on_the_processor():

@@ -410,7 +410,7 @@ def test_settle_waits_only_for_what_is_left():
 
 
 def test_a_shiny_teach_picture_does_not_turn_the_light_down():
-    ref = _picture(0.43, clipped=0.06)                   # the uop teach picture: 6 % white
+    ref = _picture(0.43, clipped=0.06)                   # a real job's teach picture: 6 % white
     cfg = {"target": "reference", "max_clipped": 0.5}
     assert L.clip_limit(cfg, ref) > 0.07
     assert L.next_level(200, 0.43, 0.05, 0.43, L.clip_limit(cfg, ref)) == 200

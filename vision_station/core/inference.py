@@ -31,6 +31,7 @@ when it reports a GPU device of its own (Intel graphics). With no GPU runtime
 available it falls back to the CPU rather than failing the inspection; the
 Model's `providers` attribute says where it actually runs.
 """
+import contextlib
 import os
 import threading
 
@@ -145,6 +146,10 @@ class Model:
             self._in = self._sess.get_inputs()[0].name
             if "DmlExecutionProvider" in self.providers:
                 self._lock = _DML_LOCK
+            elif self.providers == ["CPUExecutionProvider"]:
+                # onnxruntime's Run is thread-safe on the CPU: checks run side
+                # by side (engine.PARALLEL_TYPES) each call the model at once
+                self._lock = contextlib.nullcontext()
 
     def _compile(self, shape):
         """OpenVINO compiles for a concrete input shape; recompile only when the
@@ -199,14 +204,30 @@ class Model:
             return {}
 
 
+def file_stamp(path):
+    """(modified time, size) of a model file, part of every cache key: a model
+    retrained and written to the same path is a different model. Keyed by the
+    path alone, the old weights kept running until the program restarted."""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
 def load(path, backend="auto", precision="accuracy", device=None):
     """Cached: building a session or compiling a model is slow, and doing it per
     inspection would dominate the cycle time. Locked, so two jobs starting at
     once build one model, not two. `device` None means default_device()."""
     device = resolve_device(device)
-    key = (os.path.abspath(path), backend, precision, device)
+    full = os.path.abspath(path)
+    key = (full, backend, precision, device, file_stamp(full))
     with _CACHE_LOCK:
         if key not in _CACHE:
+            for old in [k for k in _CACHE if k[:4] == key[:4]]:
+                m = _CACHE.pop(old)               # the file was replaced
+                if getattr(m, "device", "CPU") == "GPU" and m.backend == "onnxruntime":
+                    _RETIRED.append(m)            # never destroyed mid-run (see _RETIRED)
             _CACHE[key] = Model(path, backend, precision, device)
         return _CACHE[key]
 

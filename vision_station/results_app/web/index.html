@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vision Result</title>
+<link rel="stylesheet" href="app.css">
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+</head>
+<body>
+<div class="backdrop" id="backdrop"></div><div class="veil"></div>
+
+<div class="app" id="app">
+  <header class="bar glass">
+    <div class="logo"></div>
+    <div class="title"><span id="appName">Vision Result</span><small id="appSub"></small></div>
+    <div class="devices" id="devices"></div>
+    <div class="actions">
+      <button class="icon" id="btnSettings" title="Settings: camera, light, barcode, XML, results">
+        <svg viewBox="0 0 24 24"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+      </button>
+      <button class="icon" id="btnOpen" title="Open another application package (.vsp)">
+        <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+      </button>
+      <button class="icon" id="btnFull" title="Full screen (F11)">
+        <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+      </button>
+      <div class="clock mono" id="clock">--:--:--</div>
+    </div>
+  </header>
+
+  <section class="flow glass" id="flow"></section>
+
+  <section class="view glass">
+    <div class="vh">
+      <div class="vt" id="viewTitle">-</div>
+      <div class="vs cap" id="viewSub"></div>
+    </div>
+    <div class="stage" id="stage">
+      <div class="frame" id="frame">
+        <img id="picture" alt="">
+        <svg id="overlay" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="empty" id="empty">No picture yet</div>
+      <div class="scan" id="scanline"></div>
+      <div class="zoom" id="zoomBar" title="Wheel: zoom at the pointer · drag: move · double-click: zoom / whole picture">
+        <button id="zoomOut" aria-label="Zoom out">−</button>
+        <span id="zoomInfo" class="mono"></span>
+        <button id="zoomIn" aria-label="Zoom in">+</button>
+        <button id="zoomFit" aria-label="Whole picture">Fit</button>
+      </div>
+    </div>
+    <div class="checks" id="checks"></div>
+  </section>
+
+  <aside class="side">
+    <div class="board glass" id="boardCard">
+      <div class="cap">Board</div>
+      <div class="code mono" id="boardCode">-</div>
+      <form class="scanbox" id="scanForm" autocomplete="off">
+        <input id="scanInput" placeholder="Scan or type the barcode" spellcheck="false">
+      </form>
+      <div class="btns" id="boardBtns"></div>
+    </div>
+    <div class="alerts" id="alerts"></div>
+    <div class="verdict glass" id="verdictCard">
+      <div class="cap" id="verdictCap">Last board</div>
+      <div class="word" id="verdictWord">-</div>
+      <div class="vsub" id="verdictSub"></div>
+    </div>
+    <div class="recent glass">
+      <div class="cap">Recent</div>
+      <div id="recent"></div>
+    </div>
+  </aside>
+
+  <section class="kpis">
+    <div class="kpi glass"><div class="cap">Inspected</div><div class="v" id="kTotal">0</div></div>
+    <div class="kpi glass"><div class="cap">Accepted</div><div class="v ok" id="kOk">0</div></div>
+    <div class="kpi glass"><div class="cap">Rejected</div><div class="v ng" id="kNg">0</div></div>
+    <div class="kpi glass"><div class="cap">Yield</div><div class="v" id="kYield">-</div></div>
+    <div class="kpi glass"><div class="cap">Cycle</div><div class="v" id="kCycle">-</div></div>
+  </section>
+</div>
+
+<div class="welcome" id="welcome">
+  <div class="card glass">
+    <div class="logo big"></div>
+    <h1>Vision Result</h1>
+    <p>Runs an application taught and exported in Vision Station<br>
+       (File &gt; Export Package) and shows its results.</p>
+    <p class="err" id="welcomeErr"></p>
+    <button class="primary" id="welcomeOpen">Open application package…</button>
+  </div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>

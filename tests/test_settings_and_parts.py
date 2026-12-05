@@ -435,7 +435,7 @@ def test_a_camera_mounted_upside_down_is_turned_on_the_sensor():
         assert _wait(lambda: t.get_frame() is not None), t.last_error
         n = dev.nodes
         assert n["ReverseX"].value is True and n["ReverseY"].value is True
-        assert t._pylon_cam.turn_code is None, "a half turn was done in software too"
+        assert t._pylon_cam.software_angle == 0, "a half turn was done in software too"
 
         s2 = s.copy()
         s2.reverse_x = True                          # mirrored as well: X flips back
@@ -473,9 +473,10 @@ def test_rotation_is_kept_in_settings(qapp, tmp_path):
     assert sd.load_camera_settings(qs, 0).rotation == 180
     dlg = sd.SettingsDialog(None, qs)
     assert dlg.cameraPage.settings().rotation == 180
-    dlg.cameraPage.rotation.setCurrentIndex(dlg.cameraPage.rotation.findData(270))
+    dlg.cameraPage.rotationSlider.setValue(-37)
+    assert dlg.cameraPage.rotation.value() == -3.7
     assert dlg.apply()
-    assert sd.load_camera_settings(qs, 0).rotation == 270
+    assert sd.load_camera_settings(qs, 0).rotation == 356.3
     for key in ("general", "camera", "results", "line", "security"):
         assert dlg.show_page(key) is dlg.stack.currentWidget()
     dlg.close()
@@ -614,7 +615,12 @@ def test_text_found_in_an_area_becomes_verify_text_checks(qapp, tmp_path):
         panel = ed.find_parts()
         panel.set_mode("ocv")
         assert panel.findBtn.text() == "Find text"
+        assert not panel.areaRotation.isEnabled()
         panel.set_area([100, 200, 340, 120])
+        assert panel.areaRotation.isEnabled()
+        panel.areaRotation.setValue(-3.7)
+        assert panel.area_angle == panel._area_item.rotation() == -3.7
+        panel.areaRotation.setValue(0)
         panel.find(wait=True)
         QApplication.processEvents()
         assert [p["text"] for p in panel.parts] == ["AB123456"], panel.parts

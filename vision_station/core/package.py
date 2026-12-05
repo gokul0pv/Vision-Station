@@ -19,6 +19,7 @@ This is Vision Station's own format. Cognex's .vpp is proprietary serialized
 .NET that only VisionPro reads, so it is neither produced nor readable here.
 """
 import fnmatch
+import hashlib
 import json
 import os
 import time
@@ -71,40 +72,69 @@ def export_package(app_folder, out_path, include_training=False, include_runtime
                 "training_included": bool(include_training)}
     out_dir = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(out_dir, exist_ok=True)       # exporting into a new folder is ordinary
-    tmp = out_path + ".partial"
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("manifest.json", json.dumps(manifest, indent=2))
-        for root, dirs, files in os.walk(app_folder):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
-                             and (include_training or d != "training"))
+    # Gathered first: the manifest, written first in the zip, lists every
+    # file with its SHA-256 (vsruntime.verify_zip / verify_folder).
+    entries = []                              # (file on disk, name in the package, compression)
+
+    def add(full, arc, compress=None):
+        entries.append((full, arc.replace(os.sep, "/"), compress))
+
+    for root, dirs, files in os.walk(app_folder):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
+                         and (include_training or d != "training"))
+        for f in sorted(files):
+            if fnmatch.fnmatch(f, "*.pyc") or f.endswith(".partial"):
+                continue
+            # the advanced model's training weights: only a later teaching
+            # run starts from them; the package runs the .onnx
+            if f in ("model.pt", "model.vfm") and os.path.basename(root) == "advanced" \
+                    and not include_training:
+                continue
+            full = os.path.join(root, f)
+            add(full, os.path.join("app", os.path.relpath(full, app_folder)))
+    if include_runtime:
+        for root, dirs, files in os.walk(paths.PACKAGE_DIR):
+            dirs[:] = sorted(d for d in dirs if d not in RUNTIME_SKIP)
             for f in sorted(files):
-                if fnmatch.fnmatch(f, "*.pyc") or f.endswith(".partial"):
-                    continue
-                full = os.path.join(root, f)
-                z.write(full, os.path.join("app", os.path.relpath(full, app_folder)))
-        if include_runtime:
-            for root, dirs, files in os.walk(paths.PACKAGE_DIR):
-                dirs[:] = sorted(d for d in dirs if d not in RUNTIME_SKIP)
-                for f in sorted(files):
-                    if f.endswith(".py"):
-                        full = os.path.join(root, f)
-                        rel = os.path.relpath(full, paths.ROOT)
-                        z.write(full, os.path.join("runtime", rel))
-            if TEXT_TYPES & set(types):
-                # The text reader's networks travel with the package: the line
-                # PC then reads text with onnxruntime alone, no PaddleOCR to
-                # install and nothing to download there.
-                ocr_dir = paths.model("ocr")
-                if os.path.isdir(ocr_dir):
-                    for f in sorted(os.listdir(ocr_dir)):
-                        if f.endswith((".onnx", ".txt")):
-                            z.write(os.path.join(ocr_dir, f),
-                                    os.path.join("runtime", "models", "ocr", f),
-                                    zipfile.ZIP_STORED)
-            # at the top level too, so the .vsp can go straight onto sys.path
-            z.write(os.path.join(paths.PACKAGE_DIR, "core", "vsruntime.py"), "vsruntime.py")
+                if f.endswith(".py"):
+                    full = os.path.join(root, f)
+                    rel = os.path.relpath(full, paths.ROOT)
+                    add(full, os.path.join("runtime", rel))
+        if TEXT_TYPES & set(types):
+            # The text reader's networks travel with the package: the line
+            # PC then reads text with onnxruntime alone, no PaddleOCR to
+            # install and nothing to download there.
+            ocr_dir = paths.model("ocr")
+            if os.path.isdir(ocr_dir):
+                for f in sorted(os.listdir(ocr_dir)):
+                    if f.endswith((".onnx", ".txt")):
+                        add(os.path.join(ocr_dir, f),
+                            os.path.join("runtime", "models", "ocr", f),
+                            zipfile.ZIP_STORED)
+        # at the top level too, so the .vsp can go straight onto sys.path
+        add(os.path.join(paths.PACKAGE_DIR, "core", "vsruntime.py"), "vsruntime.py")
+    # every file's SHA-256: a damaged copy, a file swapped or added, or an
+    # unpacked copy changed on the line PC is refused when it is loaded.
+    # Not a signature -- anyone can recompute it -- a check against accidents.
+    manifest["files"] = {arc: _sha256(full) for full, arc, _c in entries}
+    tmp = out_path + ".partial"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest, indent=2))
+        for full, arc, compress in entries:
+            if compress is None:
+                zf.write(full, arc)
+            else:
+                zf.write(full, arc, compress)
     os.replace(tmp, out_path)          # never leave a half-written package behind
     return manifest
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def import_package(path, projects_root):
@@ -117,6 +147,8 @@ def import_package(path, projects_root):
     while os.path.exists(os.path.join(projects_root, app_id)):
         app_id, n = "%s_%d" % (base, n), n + 1
     dest = os.path.join(projects_root, app_id)
+    from vision_station.core.vsruntime import verify_zip
+    verify_zip(path, m)                # damaged or changed: nothing is unpacked
     with zipfile.ZipFile(path) as z:
         for info in z.infolist():
             if not info.filename.startswith("app/") or info.is_dir():

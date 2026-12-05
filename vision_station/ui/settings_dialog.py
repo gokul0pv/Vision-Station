@@ -9,6 +9,8 @@ rows with the control on the right.
                      GigE network -- with ranges read from the camera
     Results          where each part's picture is saved, and what an exported
                      job file does with its results
+    XML              one XML file per scanned board (serial number, PASS/FAIL)
+                     in a pickup folder and an archive kept three months
     Line connection  the TCP/IP interface a PLC or robot uses
     Security         Operator Mode and the supervisor password
 
@@ -23,7 +25,7 @@ from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QSlider, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
+                               QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
 from vision_station.hardware import camera as camera_mod
@@ -150,6 +152,8 @@ class Page(QScrollArea):
         super().__init__()
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.NoFrame)
+        # a settings page reads top to bottom: it never scrolls sideways
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.title = title
         body = QWidget()
         body.setObjectName("prefContent")
@@ -207,6 +211,14 @@ class GeneralPage(Page):
         self.appearance.setCurrentIndex(max(0, self.appearance.findData(cur)))
         g.add_row("Appearance", self.appearance)
         self.appearance.currentIndexChanged.connect(self._theme)
+        qb = dialog.qb
+        self.glass = make_switch(bool(qb.glass_on()) if qb is not None and
+                                 hasattr(qb, "glass_on") else False)
+        g.add_row("Frosted glass", self.glass,
+                  help="Windows 11's frosted glass: what is behind the window shows through, "
+                       "blurred live by Windows, as in its own Settings and Start menu. "
+                       "Picture views stay solid.")
+        self.glass.toggled.connect(self._glass)
 
         g = self.add(FormGroup("Working", footer="Advanced mode shows the engineering view: "
                                                  "menu bar, Toolbox, every tool and setting, "
@@ -226,7 +238,7 @@ class GeneralPage(Page):
         g = self.add(FormGroup("AI training", footer=(
             "Adds Model teaching run to Run's dropdown (Normal run stays the default): more "
             "pictures of the good part are taken, added to every check's good pictures, and "
-            "a YOLO model learns the parts and text the job checks. It then confirms those "
+            "a detector learns the parts and text the job checks. It then confirms those "
             "checks on every run. Training: %s." % (why if possible else "not possible on "
                                                      "this PC - " + why))))
         on = bool(qb is not None and hasattr(qb, "advanced_training_on")
@@ -240,14 +252,31 @@ class GeneralPage(Page):
             and qb.set_advanced_training(v))
         # not possible here: it can be switched off, never on
         self.useAdvanced.setEnabled(possible or on)
-        self.modelSize = _combo([("YOLO11 small - fastest", "small"),
-                                 ("YOLO11 medium", "medium"),
-                                 ("YOLO11 large", "large"),
-                                 ("YOLO11 extra large", "xlarge"),
-                                 ("YOLO26 small (newest)", "26-small"),
-                                 ("YOLO26 medium (newest)", "26-medium"),
-                                 ("YOLO26 large (newest)", "26-large"),
-                                 ("YOLO26 extra large (newest) - slowest", "26-xlarge")], 280)
+        self.engine = _combo([("Vision on Rust - own model, no licence limits", "forge"),
+                              ("Ultralytics YOLO - needs its training environment",
+                               "ultralytics")], 280)
+        self.engine.setObjectName("advancedEngine")
+        cur = qb.advanced_engine() if qb is not None and hasattr(qb, "advanced_engine") \
+            else "forge"
+        self.engine.setCurrentIndex(max(0, self.engine.findData(cur)))
+        g.add_row("AI engine", self.engine,
+                  help="Vision on Rust is this application's own detector, trained from scratch "
+                       "on the job's pictures (no Python, any graphics card). Ultralytics "
+                       "YOLO is AGPL-licensed. When the chosen one is not installed, the "
+                       "other is used.")
+        self.engine.currentIndexChanged.connect(
+            lambda _i: qb is not None and hasattr(qb, "set_advanced_engine")
+            and qb.set_advanced_engine(self.engine.currentData()))
+        self.engine.setEnabled(possible)
+        self.modelSize = _combo([("Small - fastest", "small"),
+                                 ("Medium", "medium"),
+                                 ("Large", "large"),
+                                 ("Extra large", "xlarge"),
+                                 ("YOLO26 small (Ultralytics)", "26-small"),
+                                 ("YOLO26 medium (Ultralytics)", "26-medium"),
+                                 ("YOLO26 large (Ultralytics)", "26-large"),
+                                 ("YOLO26 extra large (Ultralytics) - slowest", "26-xlarge")],
+                                280)
         self.modelSize.setObjectName("advancedModelSize")
         cur = qb.advanced_model_size() if qb is not None and hasattr(qb, "advanced_model_size")             else "small"
         self.modelSize.setCurrentIndex(max(0, self.modelSize.findData(cur)))
@@ -275,7 +304,8 @@ class GeneralPage(Page):
         pc.setTextInteractionFlags(Qt.TextSelectableByMouse)
         g.add_widget(pc)
         if qb is None:
-            for w in (self.advanced, self.parallel, check, self.useAdvanced, self.modelSize):
+            for w in (self.advanced, self.parallel, check, self.useAdvanced, self.engine,
+                      self.modelSize):
                 w.setEnabled(False)
         self.finish()
 
@@ -286,7 +316,15 @@ class GeneralPage(Page):
         self.advanced.setChecked(False)
         self.parallel.setChecked(False)
         self.useAdvanced.setChecked(False)
+        self.engine.setCurrentIndex(self.engine.findData("forge"))
         self.modelSize.setCurrentIndex(self.modelSize.findData("small"))
+
+    def _glass(self, on):
+        qb = self.dlg.qb
+        if qb is not None and hasattr(qb, "set_glass"):
+            qb.set_glass(on)
+        elif self.dlg.qs is not None:
+            self.dlg.qs.setValue("glass", bool(on))
 
     def _theme(self):
         key = self.appearance.currentData()
@@ -298,10 +336,6 @@ class GeneralPage(Page):
 
 
 # ---------------------------------------------------------------- Camera
-ROTATIONS = [("Upright", 0), ("Upside down (180°)", 180), ("90° clockwise", 90),
-             ("90° counter-clockwise", 270)]
-
-
 class CameraPage(Page):
     """Every camera setting, for one camera number."""
 
@@ -388,12 +422,15 @@ class CameraPage(Page):
                                "balance is held from then on")
         g.add_row("White balance", _row(self.wbOnce, QLabel("Auto"), self.autoWB),
                   help="Turn Auto off once the lighting is fixed")
-        self.rotation = _combo([(t, d) for t, d in ROTATIONS], 220)
-        self.rotation.setToolTip("For a camera mounted upside down or on its side. Inspections "
-                                 "set up before a change see the picture turned - set up their "
-                                 "reference picture again.")
-        g.add_row("Rotation", self.rotation,
-                  help="Upside down is done on the sensor itself, at no cost")
+        self.rotation = _dspin(-180, 180, 1, 0.1, "\u00b0")
+        self.rotationSlider = QSlider(Qt.Horizontal)
+        self.rotationSlider.setRange(-1800, 1800)
+        self.rotationSlider.setMinimumWidth(130)
+        self.rotationSlider.valueChanged.connect(lambda v: self.rotation.setValue(v / 10))
+        self.rotation.valueChanged.connect(lambda v: self.rotationSlider.setValue(round(v * 10)))
+        g.add_row("Camera angle", _row(self.rotationSlider, self.rotation),
+                  help="Positive turns clockwise. After changing the angle, capture a new "
+                       "reference and check existing region positions.")
         self.revX = make_switch()
         g.add_row("Mirror left-right", self.revX)
         self.revY = make_switch()
@@ -534,8 +571,8 @@ class CameraPage(Page):
         # not on the page: set by the AI reference image for a coloured light,
         # and kept unless automatic white balance is switched on here
         self._neutral = bool(getattr(s, "neutral_balance", False))
-        self.rotation.setCurrentIndex(max(0, self.rotation.findData(
-            int(getattr(s, "rotation", 0) or 0) % 360)))
+        angle = float(s.rotation or 0) % 360
+        self.rotation.setValue(angle - 360 if angle > 180 else angle)
         self._set_combo(self.pixfmt, [], s.pixel_format or "auto")
         self.gamma.setValue(0.0 if s.gamma in (None, "") else float(s.gamma))
         self.black.setValue(-1.0 if s.black_level in (None, "") else float(s.black_level))
@@ -576,7 +613,7 @@ class CameraPage(Page):
         s.auto_gain = self.autoGain.isChecked()
         s.auto_white_balance = self.autoWB.isChecked()
         s.neutral_balance = getattr(self, "_neutral", False) and not s.auto_white_balance
-        s.rotation = int(self.rotation.currentData() or 0)
+        s.rotation = round(self.rotation.value() % 360, 1)
         s.pixel_format = self.pixfmt.currentData() or "auto"
         s.gamma = float(self.gamma.value()) or None
         s.black_level = None if self.black.value() < 0 else float(self.black.value())
@@ -786,7 +823,7 @@ class CameraPage(Page):
         self.dlg.apply_camera()
         qb = self.dlg.qb
         if qb is not None and hasattr(qb, "show_live_camera"):
-            qb.show_live_camera()
+            qb.show_live_camera(self.slot.value())
 
     def _release(self):
         self._poll.stop()
@@ -1079,6 +1116,236 @@ class BarcodePage(Page):
         self.form.show_values(dict(rules.DEFAULTS, **{k: v[k] for k in
                                                       ("source", "port", "baud", "folder")
                                                       if k in v}))
+
+
+# ---------------------------------------------------------------- XML
+class XmlPage(Page):
+    """Settings > XML: one XML file per scanned board -- its serial number
+    (the barcode) and PASS / FAIL -- once every job has its picture."""
+
+    def __init__(self, dialog):
+        super().__init__("XML", "An XML file for each board: its serial number and PASS "
+                                "or FAIL, written when every job has been inspected.")
+        from vision_station.core import xml_report
+        self.dlg = dialog
+        g = self.add(FormGroup("XML result files", footer=(
+            "Needs Settings > Barcode on: the scanned barcode is the serial number. "
+            "One file per board, written once every job of the application has its "
+            "picture inspected. PASS only when every job passed; any rejected job makes "
+            "the board FAIL. A cancelled board writes no file.")))
+        self.enabled = make_switch(False)
+        g.add_row("Write an XML file for each board", self.enabled)
+        self.example = QLabel("")
+        self.example.setObjectName("mono")
+        self.example.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        g.add_widget(self.example)
+
+        # The layout, editable: the preview above shows what the template
+        # below writes, with an example board, as it is typed.
+        self.template = ""                       # "" = the built-in layout
+        self.editBtn = QPushButton("Edit layout...")
+        self.editBtn.setToolTip("Change the XML the company's system receives")
+        self.editBtn.setCheckable(True)
+        self.editBtn.toggled.connect(self._edit_mode)
+        self.resetBtn = QPushButton("Reset to default")
+        self.resetBtn.setToolTip("Back to the built-in layout")
+        self.resetBtn.clicked.connect(self._reset_template)
+        self.layoutNote = QLabel("")
+        self.layoutNote.setObjectName("statusLine")
+        h = _row(self.editBtn, self.resetBtn, self.layoutNote)
+        h.addStretch(1)
+        g.add_row("Layout", h)
+        self.editor = QPlainTextEdit()
+        self.editor.setObjectName("monoField")
+        self.editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.editor.setMinimumHeight(275)
+        self.editor.setTabChangesFocus(True)
+        self.editor.textChanged.connect(self._template_typed)
+        self.editor.hide()
+        g.add_widget(self.editor)
+        self.passWord = QLineEdit("PASS")
+        self.passWord.setFixedWidth(110)
+        self.failWord = QLineEdit("FAIL")
+        self.failWord.setFixedWidth(110)
+        for w in (self.passWord, self.failWord):
+            w.textChanged.connect(self._template_typed)
+        self.wordsRow = QWidget()
+        wr = _row(QLabel("A pass is written"), self.passWord,
+                  QLabel("  a fail"), self.failWord)
+        wr.setContentsMargins(0, 0, 0, 0)
+        wr.addStretch(1)
+        self.wordsRow.setLayout(wr)
+        self.wordsRow.hide()
+        g.add_widget(self.wordsRow)
+        self.help = QLabel(
+            "Placeholders: {SerialNo}  {Result}  {DateTime}  {Date}  {Time}  "
+            "{Application}  {JobCount}.  Repeated once per job: "
+            "{each job} ... {JobName} {JobResult} ... {end}.  Values are escaped "
+            "for XML when they are put in; a layout that is not well-formed XML "
+            "cannot be saved.")
+        self.help.setObjectName("statusLine")
+        self.help.setWordWrap(True)
+        self.help.hide()
+        g.add_widget(self.help)
+
+        g = self.add(FormGroup("Company pickup folder", footer=(
+            "The company's system reads the XML files from here and deletes each one when "
+            "it has fetched it. Every file is written complete under a temporary name "
+            "and then renamed, so a half-written file is never picked up.")))
+        self.pickup = QLineEdit()
+        self.pickup.setPlaceholderText("Not written")
+        self.pickup.setFixedWidth(300)
+        b = QPushButton("Browse...")
+        b.clicked.connect(lambda: self._browse(self.pickup))
+        o = QPushButton("Show")
+        o.setToolTip("Open the folder in Explorer")
+        o.clicked.connect(lambda: self._open(self.pickup))
+        g.add_row("Folder", _row(self.pickup, b, o))
+
+        g = self.add(FormGroup("Archive folder on this PC", footer=(
+            "A copy of every XML file, kept at least three months; older files are deleted "
+            "automatically - when the application starts, after every board, and every six "
+            "hours while it runs. Only .xml files in this folder are ever deleted.")))
+        self.archive = QLineEdit()
+        self.archive.setPlaceholderText("Not kept")
+        self.archive.setFixedWidth(300)
+        b = QPushButton("Browse...")
+        b.clicked.connect(lambda: self._browse(self.archive))
+        o = QPushButton("Show")
+        o.setToolTip("Open the folder in Explorer")
+        o.clicked.connect(lambda: self._open(self.archive))
+        g.add_row("Folder", _row(self.archive, b, o))
+        self.keep = _ispin(3, 120, 1, suffix=" months", width=130)
+        g.add_row("Keep files for", self.keep, help="Three months at the least")
+        self.status = QLabel("")
+        self.status.setObjectName("statusLine")
+        self.status.setWordWrap(True)
+        g.add_widget(self.status)
+        self.enabled.toggled.connect(self._update)
+        self.pickup.textChanged.connect(self._update)
+        self.archive.textChanged.connect(self._update)
+        self.show_values(xml_report.load(dialog.qs))
+        self.finish()
+
+    def show_values(self, d):
+        from vision_station.core import xml_report
+        d = dict(xml_report.DEFAULTS, **(d or {}))
+        self.enabled.setChecked(bool(d.get("enabled")))
+        self.pickup.setText(d.get("pickup_folder") or "")
+        self.archive.setText(d.get("archive_folder") or "")
+        self.keep.setValue(max(3, round(int(d.get("keep_days") or 90) / 30.0)))
+        self.template = d.get("template") or ""
+        for w, v in ((self.passWord, d.get("pass_word") or "PASS"),
+                     (self.failWord, d.get("fail_word") or "FAIL")):
+            w.blockSignals(True)
+            w.setText(v)
+            w.blockSignals(False)
+        self.editor.blockSignals(True)
+        self.editor.setPlainText(self.template or xml_report.DEFAULT_TEMPLATE)
+        self.editor.blockSignals(False)
+        self._update()
+
+    def values(self):
+        return {"enabled": self.enabled.isChecked(),
+                "pickup_folder": self.pickup.text().strip(),
+                "archive_folder": self.archive.text().strip(),
+                "keep_days": int(self.keep.value()) * 30,
+                "template": self.template,
+                "pass_word": self.passWord.text().strip() or "PASS",
+                "fail_word": self.failWord.text().strip() or "FAIL"}
+
+    def layout_problem(self):
+        """What is wrong with the edited layout, or "" (checked on Apply)."""
+        from vision_station.core import xml_report
+        return xml_report.check(self.template, self.passWord.text().strip() or "PASS",
+                                self.failWord.text().strip() or "FAIL")
+
+    def _edit_mode(self, on):
+        for w in (self.editor, self.wordsRow, self.help):
+            w.setVisible(on)
+        self.editBtn.setText("Close editor" if on else "Edit layout...")
+        if on:
+            self.editor.setFocus()
+
+    def _template_typed(self, *_a):
+        from vision_station.core import xml_report
+        text = self.editor.toPlainText()
+        # the built-in layout typed back in unchanged is no edit at all
+        same = text.strip() == xml_report.DEFAULT_TEMPLATE.strip()
+        self.template = "" if same else text
+        self._update()
+
+    def _reset_template(self):
+        from vision_station.core import xml_report
+        self.template = ""
+        for w, v in ((self.passWord, "PASS"), (self.failWord, "FAIL")):
+            w.blockSignals(True)
+            w.setText(v)
+            w.blockSignals(False)
+        self.editor.blockSignals(True)
+        self.editor.setPlainText(xml_report.DEFAULT_TEMPLATE)
+        self.editor.blockSignals(False)
+        self._update()
+
+    def _update(self, *_a):
+        from vision_station.core import xml_report
+        on = self.enabled.isChecked()
+        for w in (self.pickup, self.archive, self.keep):
+            w.setEnabled(on)
+        problem = self.layout_problem()
+        if problem:
+            text = None                          # keep the last good preview
+            self.layoutNote.setText("Not valid: %s" % problem)
+            theme.set_tone(self.layoutNote, "fail")
+        else:
+            ex = xml_report.EXAMPLE
+            text = xml_report.make(self.values(), ex["serial"], ex["result"], ex["jobs"],
+                                   ex["application"]).decode("utf-8").strip()
+            self.layoutNote.setText("Edited layout" if self.template else "Built-in layout")
+            theme.set_tone(self.layoutNote, "warn" if self.template else "idle")
+        self.resetBtn.setEnabled(bool(self.template) or
+                                 self.passWord.text().strip() not in ("", "PASS") or
+                                 self.failWord.text().strip() not in ("", "FAIL"))
+        if text is not None:
+            self.example.setText(text.replace("&", "&amp;").replace("<", "&lt;")
+                                 .replace(">", "&gt;").replace("\n", "<br>")
+                                 .replace("  ", "&nbsp;&nbsp;"))
+        v = self.values()
+        if not on:
+            self.status.setText("")
+            theme.set_tone(self.status, "idle")
+        elif not v["pickup_folder"] and not v["archive_folder"]:
+            self.status.setText("Choose at least one folder - no XML is written without one.")
+            theme.set_tone(self.status, "warn")
+        else:
+            gate_on = False
+            if self.dlg.qs is not None:
+                from vision_station.core import barcode as rules
+                gate_on = rules.load(self.dlg.qs).get("enabled")
+            self.status.setText("" if gate_on else
+                                "Settings > Barcode is off: no board has a serial number, "
+                                "so no XML is written until it is on.")
+            theme.set_tone(self.status, "idle" if gate_on else "warn")
+
+    KEEPS = "the two folders"
+
+    def restore_defaults(self):
+        from vision_station.core import xml_report
+        v = self.values()
+        self.show_values(dict(xml_report.DEFAULTS, pickup_folder=v["pickup_folder"],
+                              archive_folder=v["archive_folder"]))
+
+    def _browse(self, field):
+        d = QFileDialog.getExistingDirectory(self, "Choose a folder",
+                                             field.text() or os.path.expanduser("~"))
+        if d:
+            field.setText(os.path.normpath(d))
+
+    def _open(self, field):
+        d = field.text().strip()
+        if d:
+            os.makedirs(d, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(d))
 
 
 # ---------------------------------------------------------------- Light
@@ -1398,7 +1665,7 @@ class LightPage(Page):
             return None
         for j in st.jobs:
             src = st.sources.get(j["pid"])
-            if src is not None and src.mode == "camera":
+            if src is not None and src.uses_camera():
                 p = st.projects.get(j["pid"])
                 return getattr(p, "reference", None)
         return None
@@ -1497,6 +1764,7 @@ class LightPage(Page):
 # ---------------------------------------------------------------- the window
 PAGES = [("general", "General", "sliders"), ("camera", "Camera", "image_source"),
          ("light", "Light", "light"), ("results", "Results", "photo"), ("barcode", "Barcode", "barcode"),
+         ("xml", "XML", "export"),
          ("line", "Line connection", "network"), ("security", "Security", "lock")]
 
 
@@ -1526,10 +1794,12 @@ class SettingsDialog(QDialog):
         self.linePage = LinePage(self)
         self.securityPage = SecurityPage(self)
         self.barcodePage = BarcodePage(self)
+        self.xmlPage = XmlPage(self)
         self.lightPage = LightPage(self)
         self._pages = {"general": self.generalPage, "camera": self.cameraPage,
                        "light": self.lightPage,
                        "results": self.resultsPage, "barcode": self.barcodePage,
+                       "xml": self.xmlPage,
                        "line": self.linePage, "security": self.securityPage}
         for key, text, ic in PAGES:
             it = QListWidgetItem(icons.icon(ic), text)
@@ -1587,6 +1857,54 @@ class SettingsDialog(QDialog):
         self.lightPage.show_values(_light.load(qs))
         self.show_page(page)
 
+    # ---- shown again --------------------------------------------------
+    def reload(self, page="general"):
+        """The window kept from last time, shown again with the values as
+        they are now -- building every page again took most of a second.
+        What was changed and not applied last time is gone, as after Cancel."""
+        g, qb, qs = self.generalPage, self.qb, self.qs
+        boxes = [g.appearance, g.glass, g.advanced, g.parallel, g.useAdvanced, g.engine,
+                 g.modelSize]
+        for w in boxes:
+            w.blockSignals(True)
+        try:
+            cur = str(qs.value("theme", "system") or "system") if qs is not None else "system"
+            g.appearance.setCurrentIndex(max(0, g.appearance.findData(cur)))
+            if qb is not None:
+                if hasattr(qb, "glass_on"):
+                    g.glass.setChecked(bool(qb.glass_on()))
+                g.advanced.setChecked(bool(getattr(qb, "advanced", False)))
+                if hasattr(qb, "aParallel"):
+                    g.parallel.setChecked(qb.aParallel.isChecked())
+                if hasattr(qb, "advanced_training_on"):
+                    g.useAdvanced.setChecked(bool(qb.advanced_training_on()))
+                if hasattr(qb, "advanced_model_size"):
+                    g.modelSize.setCurrentIndex(max(0, g.modelSize.findData(
+                        qb.advanced_model_size())))
+                if hasattr(qb, "advanced_engine"):
+                    g.engine.setCurrentIndex(max(0, g.engine.findData(qb.advanced_engine())))
+        finally:
+            for w in boxes:
+                w.blockSignals(False)
+        self.cameraPage.load(self.cameraPage.slot.value())
+        self.resultsPage.show_values(load_result_settings(qs))
+        from vision_station.hardware import light as _light
+        self.lightPage.show_values(_light.load(qs))
+        from vision_station.core import barcode as _rules
+        self.barcodePage.form.show_values(_rules.load(qs))
+        from vision_station.core import xml_report as _xml
+        self.xmlPage.show_values(_xml.load(qs))
+        lp = self.linePage
+        if lp.available and qb is not None and hasattr(qb, "comms_settings"):
+            try:
+                c = qb.comms_settings()
+                lp.enabled.setChecked(bool(c.get("enabled")))
+                lp.port.setValue(int(c.get("port", 3000)))
+                lp.broadcast.setChecked(bool(c.get("broadcast")))
+            except Exception:
+                pass
+        self.show_page(page)
+
     # ---- pages -------------------------------------------------------
     def show_page(self, key):
         keys = [k for k, _t, _i in PAGES]
@@ -1633,6 +1951,28 @@ class SettingsDialog(QDialog):
             self.qb.apply_barcode(v, save=False)
         return v
 
+    def apply_xml(self):
+        from vision_station.core import xml_report
+        v = self.xmlPage.values()
+        problem = self.xmlPage.layout_problem()
+        if problem:
+            # never saved: a broken layout would reach the company's system
+            self.show_page("xml")
+            self.xmlPage.editBtn.setChecked(True)
+            raise ValueError("The XML layout is not valid: %s" % problem)
+        for key in ("pickup_folder", "archive_folder"):
+            if v["enabled"] and v[key]:
+                try:
+                    os.makedirs(v[key], exist_ok=True)
+                except OSError as e:
+                    self.show_page("xml")
+                    raise ValueError("The XML folder cannot be created: %s" % e)
+        if self.qs is not None:
+            xml_report.save(self.qs, v)
+        if self.qb is not None and hasattr(self.qb, "apply_xml"):
+            self.qb.apply_xml(v, save=False)
+        return v
+
     def apply_light(self):
         from vision_station.hardware import light
         v = self.lightPage.values()
@@ -1667,6 +2007,12 @@ class SettingsDialog(QDialog):
             self.cameraPage._say(str(e), "fail")
             return False
         self.apply_barcode()
+        try:
+            self.apply_xml()
+        except ValueError as e:
+            self.xmlPage.status.setText(str(e))
+            theme.set_tone(self.xmlPage.status, "fail")
+            return False
         self.apply_light()
         try:
             self.apply_line()

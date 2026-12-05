@@ -27,6 +27,9 @@ README = """Vision Station {version}
 
 Start:        VisionStation.exe
 Classic UI:   VisionStation.exe --classic
+Result only:  VisionResult.exe [package.vsp] -- runs an exported application
+              (File > Export Package) on the line and shows its results;
+              nothing can be taught there. It reopens the last package.
 Your work:    the projects folder beside VisionStation.exe (created on first
               start, with a demo inside); logs in the logs folder.
 
@@ -66,16 +69,12 @@ def version():
 
 
 def make_icon(path):
-    """The application's own logo (ui/icons.py) as a multi-size .ico."""
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication
-    from PIL import Image
-    app = QApplication.instance() or QApplication([])
-    from vision_station.ui import icons
-    png = path[:-4] + "_256.png"
-    icons.app_icon().pixmap(256, 256).save(png)
-    Image.open(png).save(path, sizes=[(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
-    del app
+    """The application's icon (assets/icon, made by scripts/make_icon.py) as
+    the .exe's .ico -- every size drawn at its own size."""
+    import shutil
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import make_icon as mk
+    shutil.copyfile(mk.main(), path)
 
 
 def main(argv=None):
@@ -89,6 +88,10 @@ def main(argv=None):
     for need in ("ocr", "backbone", "parts"):
         if not os.path.isdir(os.path.join(ROOT, "models", need)):
             print("  note: models/%s is missing - the application will run without it" % need)
+    if not os.path.isfile(os.path.join(ROOT, "models", "forge", "vforge.exe")):
+        print("  note: models/forge/vforge.exe is missing - Model teaching run will need the "
+              "Ultralytics training environment (copy vforge.exe and WebView2Loader.dll from "
+              "the Vision on Rust build)")
 
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
            "--distpath", DIST, "--workpath", os.path.join(ROOT, "build", "pyinstaller"),
@@ -102,6 +105,7 @@ def main(argv=None):
         f.write(README.format(version=v))
     shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(app_dir, "LICENSE.txt"))
     print("  application: %s" % os.path.join(app_dir, "VisionStation.exe"))
+    print("  result only: %s" % os.path.join(app_dir, "VisionResult.exe"))
 
     if "--no-zip" not in argv:
         z = os.path.join(DIST, "VisionStation-%s-win64.zip" % v)

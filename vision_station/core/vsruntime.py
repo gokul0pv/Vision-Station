@@ -98,6 +98,65 @@ def _extract(path):
     return dest
 
 
+class PackageDamaged(ValueError):
+    """The package, or its unpacked copy, is not what was exported."""
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compare(listed, found, where, extras=True):
+    missing = sorted(set(listed) - set(found))
+    extra = sorted(set(found) - set(listed)) if extras else []
+    changed = sorted(n for n in set(listed) & set(found) if listed[n] != found[n])
+    if missing or extra or changed:
+        bits = []
+        for what, names in (("missing", missing), ("added", extra), ("changed", changed)):
+            if names:
+                bits.append("%s %s%s" % (what, ", ".join(names[:3]),
+                                          " (+%d more)" % (len(names) - 3) if len(names) > 3 else ""))
+        raise PackageDamaged("%s is damaged or was changed after export: %s"
+                             % (where, "; ".join(bits)))
+
+
+def verify_zip(path, manifest):
+    """Every file in a .vsp against the SHA-256 list in its manifest. Packages
+    made before the list existed have none and are not checked."""
+    listed = (manifest or {}).get("files")
+    if not listed:
+        return
+    found = {}
+    with zipfile.ZipFile(path) as z:
+        for info in z.infolist():
+            if info.is_dir() or info.filename == "manifest.json":
+                continue
+            h = hashlib.sha256()
+            with z.open(info) as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            found[info.filename] = h.hexdigest()
+    _compare(listed, found, path)
+
+
+def verify_folder(root, manifest):
+    """An unpacked package against its manifest's SHA-256 list. Files the
+    runtime makes beside them (results, compiled Python) are not counted."""
+    listed = (manifest or {}).get("files")
+    if not listed:
+        return
+    found = {}
+    for rel in listed:
+        full = os.path.join(root, *rel.split("/"))
+        if os.path.isfile(full):
+            found[rel] = _sha256_file(full)
+    _compare(listed, found, root, extras=False)
+
+
 def read_manifest(path):
     with zipfile.ZipFile(path) as z:
         m = json.loads(z.read("manifest.json").decode("utf-8"))
@@ -142,6 +201,16 @@ def load(path):
     if os.path.isfile(path):
         manifest = read_manifest(path)
         root = _extract(path)
+        try:
+            verify_folder(root, manifest)
+        except PackageDamaged:
+            # the unpacked copy was changed on this PC: unpack again from the
+            # package; if the package itself is wrong, that is refused
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
+            verify_zip(path, manifest)
+            root = _extract(path)
+            verify_folder(root, manifest)
         runtime = os.path.join(root, "runtime")
         _use_runtime(runtime if os.path.isdir(runtime) else
                      (_install_root() or os.path.dirname(os.path.abspath(__file__))))
@@ -434,6 +503,8 @@ class Application:
         """PASS only if every job ran and passed; INCOMPLETE if one had no
         image. results: the dict run_all returns, or the list run_taught does."""
         results = results if isinstance(results, dict) else {i: r for i, r in enumerate(results)}
+        if not results:
+            return "INCOMPLETE"                # nothing inspected is never a pass
         if any(r.verdict == "ERROR" for r in results.values()):
             return "INCOMPLETE"
         done = {r.job_id for r in results.values()}

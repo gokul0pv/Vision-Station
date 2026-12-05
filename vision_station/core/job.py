@@ -27,7 +27,7 @@ import time
 
 import cv2
 
-from vision_station.core import imio
+from vision_station.core import atomic, imio
 from vision_station.core.engine import Context, Project
 from vision_station.tools import make_tool
 
@@ -282,16 +282,15 @@ class Job:
         return next((s for s in self.sides if s.side_id == side_id), None)
 
     def save(self):
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(self.spec, f, indent=2)
+        atomic.write_json(self.path, self.spec)
 
     def add_side(self, side_id, name, reference, tools=None):
         folder = os.path.join(self.folder, "sides", side_id)
         os.makedirs(os.path.join(folder, "models"), exist_ok=True)
         if not imio.imwrite(os.path.join(folder, "reference.png"), reference):
             raise IOError("could not write the reference image in %s" % folder)
-        with open(os.path.join(folder, "project.json"), "w", encoding="utf-8") as f:
-            json.dump({"id": side_id, "name": name, "tools": tools or []}, f, indent=2)
+        atomic.write_json(os.path.join(folder, "project.json"),
+                          {"id": side_id, "name": name, "tools": tools or []})
         self.spec.setdefault("sides", []).append({"id": side_id, "name": name})
         self.save()
         self.load()
@@ -362,6 +361,5 @@ class Job:
 
 def create_job(folder, name):
     os.makedirs(os.path.join(folder, "sides"), exist_ok=True)
-    with open(os.path.join(folder, "job.json"), "w", encoding="utf-8") as f:
-        json.dump({"name": name, "sides": []}, f, indent=2)
+    atomic.write_json(os.path.join(folder, "job.json"), {"name": name, "sides": []})
     return Job(folder)

@@ -13,9 +13,10 @@ shows the training's results in per cent, or why it stopped.
 import time
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QDialog, QGraphicsBlurEffect, QGridLayout, QHBoxLayout, QLabel,
-                               QMessageBox, QProgressBar, QPushButton, QToolBar, QVBoxLayout,
-                               QWidget, QDockWidget)
+from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtWidgets import (QCheckBox, QDialog, QGraphicsBlurEffect, QGridLayout, QHBoxLayout,
+                               QLabel, QMessageBox, QProgressBar, QPushButton, QToolBar,
+                               QVBoxLayout, QWidget, QDockWidget)
 
 POLL_MS = 200
 
@@ -31,6 +32,11 @@ def fmt_time(s):
 
 def pct(v):
     return "-" if v is None else "%.1f %%" % (100.0 * float(v))
+
+
+def _round_size():
+    from vision_station.core.advanced import ROUND
+    return ROUND
 
 
 class Blur:
@@ -115,6 +121,45 @@ class AdvancedTrainingDialog(QDialog):
         self.note.setWordWrap(True)
         self.note.setObjectName("rowHelp")
         lay.addWidget(self.note)
+        # rounds (session.rounds): the board placed by hand between rounds,
+        # moved and tilted as it may lie on the line
+        self.roundBox = QWidget()
+        rb = QVBoxLayout(self.roundBox)
+        rb.setContentsMargins(0, 6, 0, 0)
+        rb.setSpacing(6)
+        self.roundHelp = QLabel(
+            "Place the board under the camera - each position a little moved or tilted, as it "
+            "can lie on the line - then press Take pictures. Each position gets %d pictures, "
+            "one at each light level. Three positions or more teach a tilted board best."
+            % _round_size())
+        self.roundHelp.setWordWrap(True)
+        self.roundHelp.setObjectName("rowHelp")
+        rb.addWidget(self.roundHelp)
+        self.thumb = QLabel()
+        self.thumb.setAlignment(Qt.AlignCenter)
+        self.thumb.setMinimumHeight(0)
+        rb.addWidget(self.thumb)
+        self.keepEarlier = QCheckBox("")
+        self.keepEarlier.setChecked(True)
+        self.keepEarlier.setToolTip("Untick to start over: the earlier pictures are deleted "
+                                    "when this training is installed.")
+        self.keepEarlier.hide()
+        rb.addWidget(self.keepEarlier)
+        rrow = QHBoxLayout()
+        rrow.addStretch(1)
+        self.trainBtn = QPushButton("Train now")
+        self.trainBtn.setMinimumWidth(110)
+        self.trainBtn.clicked.connect(self.train_now)
+        self.takeBtn = QPushButton("Take %d pictures" % _round_size())
+        self.takeBtn.setObjectName("primaryButton")
+        self.takeBtn.setMinimumWidth(150)
+        self.takeBtn.clicked.connect(self.take_round)
+        rrow.addWidget(self.trainBtn)
+        rrow.addWidget(self.takeBtn)
+        rb.addLayout(rrow)
+        self.roundBox.hide()
+        lay.addWidget(self.roundBox)
+        self._thumb_path = None
         # the results, shown at the end
         self.results = QWidget()
         self.grid = QGridLayout(self.results)
@@ -138,7 +183,14 @@ class AdvancedTrainingDialog(QDialog):
         self.okBtn.setMinimumWidth(110)
         self.okBtn.clicked.connect(self.accept)
         self.okBtn.hide()
+        # after training: the live camera, every check found or missed, so
+        # the board can be tilted and watched (session.live_test)
+        self.testBtn = QPushButton("Test on live camera")
+        self.testBtn.setMinimumWidth(150)
+        self.testBtn.clicked.connect(self.live_test)
+        self.testBtn.hide()
         btns.addWidget(self.cancelBtn)
+        btns.addWidget(self.testBtn)
         btns.addWidget(self.okBtn)
         lay.addLayout(btns)
         self.timer = QTimer(self)
@@ -172,7 +224,9 @@ class AdvancedTrainingDialog(QDialog):
             if not self._cancelling:
                 self.stage.setText(st.get("message") or "")
                 self.detail.setText(st.get("detail") or "")
-            self.note.setVisible(st.get("stage") == "capture" and not self._cancelling)
+            self._show_round(st)
+            self.note.setVisible(st.get("stage") == "capture" and not self._cancelling
+                                 and not st.get("waiting"))
             self.cancelBtn.setEnabled(bool(st.get("can_cancel")) and not self._cancelling)
             return
         self.timer.stop()
@@ -183,6 +237,68 @@ class AdvancedTrainingDialog(QDialog):
             self._finished(st)
         else:
             self._failed(st)
+
+    # -- rounds ----------------------------------------------------------------
+    def _show_round(self, st):
+        rounds = getattr(self.session, "rounds", False)
+        waiting = bool(rounds and st.get("waiting") and not self._cancelling)
+        if rounds and st.get("stage") == "capture" and not self._cancelling:
+            self.roundBox.show()
+        else:
+            self.roundBox.hide()
+            return
+        taken = int(st.get("taken") or 0)
+        self.takeBtn.setEnabled(waiting)
+        self.trainBtn.setEnabled(waiting and taken > 0)
+        self.trainBtn.setText("Train now (%d pictures)" % taken if taken else "Train now")
+        earlier = int(st.get("earlier") or 0)
+        if earlier:
+            self.keepEarlier.setText("Also teach the %d good picture%s from earlier teachings"
+                                     % (earlier, "" if earlier == 1 else "s"))
+            self.keepEarlier.show()
+            self.keepEarlier.setEnabled(waiting)
+        path = st.get("last_picture")
+        if path and path != self._thumb_path:
+            self._thumb_path = path
+            self._set_thumb(path)
+
+    def _set_thumb(self, path):
+        try:
+            from vision_station.core import imio
+            import cv2
+            img = imio.imread(path)
+            if img is None:
+                return
+            h, w = img.shape[:2]
+            k = 300.0 / max(w, h)
+            small = cv2.resize(img, (max(1, int(w * k)), max(1, int(h * k))),
+                               interpolation=cv2.INTER_AREA)
+            if small.ndim == 2:
+                small = cv2.cvtColor(small, cv2.COLOR_GRAY2BGR)
+            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+            q = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0],
+                       QImage.Format_RGB888).copy()
+            self.thumb.setPixmap(QPixmap.fromImage(q))
+            self.thumb.setToolTip("The last picture taken")
+        except Exception:
+            pass
+
+    def take_round(self):
+        if self.session.take_round():
+            self.takeBtn.setEnabled(False)
+            self.trainBtn.setEnabled(False)
+
+    def train_now(self):
+        keep = self.keepEarlier.isChecked() if self.keepEarlier.isVisible() else True
+        if self.session.finish_capture(keep_earlier=keep):
+            self.takeBtn.setEnabled(False)
+            self.trainBtn.setEnabled(False)
+
+    def live_test(self):
+        """Closes the window; the caller opens the live test (run_training's
+        caller reads session.want_live_test)."""
+        self.session.want_live_test = True
+        self.accept()
 
     def _finished(self, st):
         self.outcome = "ok"
@@ -244,6 +360,9 @@ class AdvancedTrainingDialog(QDialog):
             self.extra.setText("\n".join(notes))
             self.extra.show()
         self.cancelBtn.hide()
+        self.roundBox.hide()
+        if getattr(self.session, "live_test", False):
+            self.testBtn.show()
         self.okBtn.show()
         self.okBtn.setFocus()
         self.adjustSize()
@@ -257,6 +376,7 @@ class AdvancedTrainingDialog(QDialog):
                             "runs with its classic checks.")
         self.left.setText("")
         self.note.hide()
+        self.roundBox.hide()
         self.cancelBtn.hide()
         self.okBtn.setText("Close")
         self.okBtn.show()

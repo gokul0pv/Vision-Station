@@ -1,5 +1,7 @@
-# PyInstaller recipe for VisionStation.exe -- run through packaging/build.py,
-# which makes the icon and version resource this file refers to.
+# PyInstaller recipe for VisionStation.exe and VisionResult.exe (the
+# result-only program, vision_station/results_app) in one folder -- run
+# through packaging/build.py, which makes the icon and version resource this
+# file refers to.
 #
 # One folder, not one file: a single-file program unpacks a gigabyte of Qt,
 # OpenCV and the camera driver into a temporary folder on every start.
@@ -27,7 +29,9 @@ def tree(src, dest, skip=("__pycache__", "results", "dataset")):
 
 datas = []
 datas += tree(os.path.join(ROOT, "assets"), "assets")
-for sub in ("ocr", "backbone", "parts"):                 # the networks the application runs
+# the networks the application runs; forge = Vision on Rust (vforge.exe, the
+# teaching run's trainer, + WebView2Loader.dll and any CUDA files beside it)
+for sub in ("ocr", "backbone", "parts", "forge"):
     if os.path.isdir(os.path.join(ROOT, "models", sub)):
         datas += tree(os.path.join(ROOT, "models", sub), os.path.join("models", sub))
 datas += tree(os.path.join(ROOT, "projects", "demo_led_panel"), os.path.join("demo", "demo_led_panel"))
@@ -35,8 +39,13 @@ datas += tree(os.path.join(ROOT, "projects", "demo_led_panel"), os.path.join("de
 # line PC can run it with plain Python. The user interface is not part of it.
 for f in glob.glob(os.path.join(ROOT, "vision_station", "**", "*.py"), recursive=True):
     rel = os.path.relpath(os.path.dirname(f), ROOT)
-    if not rel.replace("\\", "/").startswith(("vision_station/ui", "vision_station/glass")):
+    if not rel.replace("\\", "/").startswith(("vision_station/ui", "vision_station/glass",
+                                              "vision_station/results_app")):
         datas.append((f, rel))
+
+# the result program's page (HTML, CSS, JavaScript)
+datas += tree(os.path.join(ROOT, "vision_station", "results_app", "web"),
+              os.path.join("vision_station", "results_app", "web"))
 
 binaries = collect_dynamic_libs("pyzbar") + collect_dynamic_libs("pylibdmtx")
 # the icon fonts (Phosphor) QtAwesome draws the interface's icons from
@@ -98,4 +107,31 @@ exe = EXE(
     console=False,
     upx=False,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="VisionStation", upx=False)
+
+# VisionResult.exe: the same program without teaching, its page drawn by Qt
+# WebEngine -- which Vision Station itself leaves out
+web = ["PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebChannel",
+       "PySide6.QtQuick", "PySide6.QtQml"]
+r = Analysis(
+    [os.path.join(SPECPATH, "launcher_result.py")],
+    pathex=[ROOT],
+    binaries=binaries,
+    datas=[],
+    hiddenimports=["PySide6.QtSerialPort", "qtawesome", "qtpy"] + web,
+    excludes=[e for e in excludes if e not in web and e != "PySide6.QtWebEngineQuick"],
+    noarchive=False,
+)
+r.binaries = [b for b in r.binaries if not _stray_pylon(b)]
+rexe = EXE(
+    PYZ(r.pure),
+    r.scripts,
+    [],
+    exclude_binaries=True,
+    name="VisionResult",
+    icon=os.path.join(WORK, "VisionStation.ico"),
+    version=os.path.join(WORK, "version.txt"),
+    console=False,
+    upx=False,
+)
+coll = COLLECT(exe, rexe, a.binaries + r.binaries, a.datas + r.datas,
+               name="VisionStation", upx=False)

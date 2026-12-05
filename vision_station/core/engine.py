@@ -2,8 +2,10 @@
 and an ordered list of tools. Load it once at startup and run it thousands of
 times — loading per inspection is the classic mistake that kills cycle time."""
 
+import copy
 import json
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -12,12 +14,73 @@ from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 
-from vision_station.core import imio
+from vision_station.core import atomic, imio
 from vision_station.tools import make_tool, ToolResult
 
 from vision_station import paths
 
 PROJECT_ROOT = paths.PROJECTS
+
+# Steps that prepare an image or a scale and always report "pass": they look
+# at nothing on the part. A recipe made of these alone must not pass parts.
+NOT_CHECKS = {"image_process", "affine_transform", "polar_unwrap", "image_combine",
+              "construct", "calibrate_scale", "calibrate_npoint"}
+
+# Checks run side by side. A run of consecutive checks of these types --
+# each reads the picture and the fixture and changes nothing another check
+# reads -- is computed on a thread pool as soon as the loop reaches its first
+# one; the loop then takes their results in order, so the verdict, the
+# aborts and every drawing are exactly as one after another. On the CPU the
+# text models then run in parallel (onnxruntime's Run is thread-safe there):
+# uop, 172 checks, 4.1 s -> 1.2 s per picture, 2064/2064 results identical.
+# On DirectML the model calls stay one at a time (inference._DML_LOCK), and
+# text checks queued for it ran slower (2.2 -> 2.5 s): with the text models
+# on the GPU only presence checks run side by side.
+# VS_CHECK_THREADS: how many at once; 0 or 1 = one after another.
+PARALLEL_TYPES = {"presence", "ocr", "ocv"}
+TEXT_TYPES = {"ocr", "ocv"}
+CHECK_THREADS = int(os.environ.get("VS_CHECK_THREADS", "8") or 0)
+_POOL = None
+_POOL_LOCK = threading.Lock()
+
+
+def _check_pool():
+    global _POOL
+    if CHECK_THREADS <= 1:
+        return None
+    with _POOL_LOCK:
+        if _POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _POOL = ThreadPoolExecutor(max_workers=CHECK_THREADS, thread_name_prefix="check")
+        return _POOL
+
+
+def _text_on_cpu():
+    """The text models run on the CPU (where calls can overlap)."""
+    try:
+        from vision_station.tools import ocr_engine
+        dev = ocr_engine._STATE.get("device") or ocr_engine._device()
+        return str(dev).upper() == "CPU"
+    except Exception:
+        return False
+
+
+def _parallel_ok(tool, geo_types, text_ok=True):
+    """A check that may be computed ahead, beside its neighbours."""
+    p = tool.p
+    if tool.type_name in TEXT_TYPES and not text_ok:
+        return False
+    return (tool.enabled and tool.type_name in PARALLEL_TYPES
+            and (p.get("capture") or "default") == "default" and "default" not in geo_types
+            and (p.get("fixture") or "auto") == "auto" and not p.get("links"))
+
+
+def _compute(tool, frame, ctx):
+    """A check's own result, as the loop computes it: (result, exception)."""
+    try:
+        return tool.correct_graphics(tool.run(frame, ctx), ctx), None
+    except Exception as e:
+        return None, e
 
 
 @dataclass
@@ -89,6 +152,99 @@ def _outline_and_caption(tool, r, ctx, reads_transformed=False):
         r.caption = []
 
 
+def _local_fixture(H, x, y):
+    """The perspective map H (reference -> image) as the affine map that is
+    exact at (x, y) and turns and scales as H does there."""
+    v = H @ np.array([x, y, 1.0])
+    w = v[2]
+    u = v[:2] / w
+    J = (H[:2, :2] - np.outer(u, H[2, :2])) / w
+    A = np.eye(3)
+    A[:2, :2] = J
+    A[:2, 2] = u - J @ np.array([x, y])
+    return A
+
+
+def _tool_ctx(tool, ctx):
+    """The context a check runs in: the run's own, or -- when Align fitted
+    the whole board (tools/align.py _board_fit) and this check is under that
+    fixture -- a copy whose fixture is the board's map at the check's own
+    region. Everything else (results, images, records) is shared."""
+    bm = ctx.share.get("board_map") if isinstance(ctx.share, dict) else None
+    if bm is None or ctx.fixture is None or ctx.fixture is not bm[0]:
+        return ctx
+    if tool.type_name == "align" or getattr(tool, "is_fixture", False) or             getattr(tool, "changes_geometry", False):
+        return ctx
+    r = getattr(tool, "roi", None)
+    if r and len(r) == 4:
+        cx, cy = r[0] + r[2] / 2.0, r[1] + r[3] / 2.0
+    else:
+        pts = getattr(tool, "points", None)
+        if not pts:
+            return ctx
+        a = np.asarray(pts, np.float64)
+        cx, cy = float(a[:, 0].mean()), float(a[:, 1].mean())
+    import copy
+    t = copy.copy(ctx)
+    t.fixture = _local_fixture(bm[1], cx, cy).astype(np.float32)
+    return t
+
+
+SEAT_NEIGHBOURS = 6        # parts around a part that tell how the board moved there
+
+
+def _seated_by_neighbours(results, ctx):
+    """Part present's 'sits right' shift, judged against the parts around it.
+
+    Align puts the board back with one turn and shift; on a board lying a
+    degree turned that is a few pixels off far from the fixture (the fixture
+    is small, the board is tall in places, the lens bends the edges). Every
+    part there was then found 3-8 px from its place, together, and each one
+    failed as lifted -- the whole board NG for nothing. A lifted or pushed
+    part moves differently from its neighbours; the board's own error moves
+    them all alike. So each part's move is compared with the middle move of
+    the SEAT_NEIGHBOURS nearest parts: under the limit it sits right (even
+    when all of them sit away from the taught place), over it -- even when
+    near its taught place while its neighbours all moved -- it does not."""
+    import numpy as np
+    from vision_station.core import annotate
+    seated = [r for r in results if "seat_move" in (r.values or {})
+              and (r.values or {}).get("shift_limit_px")]
+    if len(seated) < 4:
+        return                               # too few to tell the board's move
+    at = np.array([r.values["seat_at"] for r in seated], np.float64)
+    mv = np.array([r.values["seat_move"] for r in seated], np.float64)
+    k = min(SEAT_NEIGHBOURS, len(seated) - 1)
+    for i, r in enumerate(seated):
+        v = r.values
+        d = np.hypot(*(at - at[i]).T)
+        d[i] = np.inf
+        near = np.argsort(d)[:k]
+        board = np.median(mv[near], axis=0)
+        off = float(np.hypot(*(mv[i] - board)))
+        limit = float(v["shift_limit_px"])
+        v["shift_local_px"] = round(off, 2)
+        v["board_move"] = [round(float(board[0]), 2), round(float(board[1]), 2)]
+        shift_fail = r.status == "fail" and v.get("shift_over") and \
+            r.message.startswith("found ") and "from its place" in r.message
+        if shift_fail and off <= limit:
+            r.status, r.message = "pass", ""
+        elif r.status == "pass" and off > limit:
+            r.status = "fail"
+            r.message = ("found %.1f px from where the parts around it put it (allowed %.1f) - "
+                         "lifted, turned or not on its pads?" % (off, limit))
+        else:
+            continue
+        for g in r.graphics:
+            if g.status in ("pass", "fail"):
+                g.status = r.status
+        tool = (getattr(ctx, "tools", None) or {}).get(r.tool_id)
+        try:
+            r.caption = annotate.caption(r, tool.p if tool is not None else {})
+        except Exception:
+            pass
+
+
 def _resolve_link(ref, by_id):
     """'tool.key' -> that earlier tool's result value; 'tool.score' and
     'tool.status' work too. None when the tool has not run or has no such
@@ -153,8 +309,10 @@ class Project:
         kept inspecting with the old region after a drag."""
         out = []
         for t in (spec if spec is not None else self.spec).get("tools", []):
-            t = dict(t)
-            p = dict(t.get("params", {}))
+            # deep: a tool writing a linked value into a nested setting must
+            # not change the recipe, or the next tool built from it
+            t = copy.deepcopy(t)
+            p = t.get("params") or {}
             if p.get("model") and not os.path.isabs(p["model"]):
                 p["model"] = os.path.join(self.folder, p["model"])
             t["params"] = p
@@ -162,9 +320,8 @@ class Project:
         return out
 
     def save(self, spec: Dict[str, Any]):
+        atomic.write_json(self.path, spec)     # a power cut never leaves half a recipe
         self.spec = spec
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(spec, f, indent=2)
         self.load()
 
     def set_reference(self, image: np.ndarray):
@@ -207,7 +364,8 @@ class Project:
         that was not supplied falls back to it rather than failing.
         """
         t0 = time.perf_counter()
-        if isinstance(image, dict):
+        several = isinstance(image, dict)
+        if several:
             frames = dict(image)
         else:
             frames = {"default": image}
@@ -239,7 +397,10 @@ class Project:
         tool_list = tools if tools is not None else self.tools
         geo_types = {t.id for t in tool_list if getattr(t, "changes_geometry", False)}
         ctx.tools = {t.id: t for t in tool_list}
-        for tool in tool_list:
+        pool = _check_pool() if frames.get("default") is not None else None
+        ahead = {}                               # tool id -> future, computed ahead
+        text_ok = pool is not None and _text_on_cpu()
+        for i, tool in enumerate(tool_list):
             if not tool.enabled:
                 continue
             want = (tool.p.get("capture") or "default")
@@ -251,6 +412,18 @@ class Project:
                 # would be inspected in the wrong place without a word.
                 r = ToolResult(tool.id, tool.type_name, "error",
                                message="reads the image from %s, which was not produced" % want)
+                by_id[tool.id] = r
+                ctx.results[tool.id] = r
+                results.append(r)
+                continue
+            if frame is None and want != "default" and (several or want in ctx.tools):
+                # The station sent its captures and this one is not among them,
+                # or the processed image this tool reads was never made: the
+                # check would otherwise run on a different picture and could
+                # pass a part it never saw.
+                missing.add(want)
+                r = ToolResult(tool.id, tool.type_name, "error",
+                               message="needs the image %s, which was not produced" % want)
                 by_id[tool.id] = r
                 ctx.results[tool.id] = r
                 results.append(r)
@@ -290,28 +463,50 @@ class Project:
                     problem = "input %s <- %s has no value" % (param, ref)
                     break
                 tool.p[param] = val
+            if pool is not None and not problem and tool.id not in ahead \
+                    and _parallel_ok(tool, geo_types, text_ok):
+                # this check and the like ones straight after it: computed
+                # side by side now, taken below in their turn
+                batch = []
+                for t in tool_list[i:]:
+                    if not t.enabled:
+                        continue
+                    if not _parallel_ok(t, geo_types, text_ok):
+                        break
+                    batch.append(t)
+                if len(batch) > 1:
+                    for t in batch:
+                        ahead[t.id] = pool.submit(_compute, t, frame, _tool_ctx(t, ctx))
+            # the board's own map at this check's place (Align's board fit)
+            tctx = _tool_ctx(tool, ctx)
             try:
                 if problem:
                     r = ToolResult(tool.id, tool.type_name, "error", message=problem)
                 else:
-                    r = tool.run(frame, ctx)
-                    r = tool.correct_graphics(r, ctx)
+                    fut = ahead.pop(tool.id, None)
+                    if fut is not None:
+                        r, err = fut.result()
+                        if err is not None:
+                            raise err
+                    else:
+                        r = tool.run(frame, tctx)
+                        r = tool.correct_graphics(r, tctx)
                     if getattr(self, "advanced", None) is not None:
                         from vision_station.core import advanced
-                        r = advanced.apply(self, tool, r, frame, ctx)
+                        r = advanced.apply(self, tool, r, frame, tctx)
                 if ctx.images:
                     # a processed image becomes readable by every later tool
                     for k, v in ctx.images.items():
                         frames.setdefault(k, v)
             except Exception as e:
                 r = ToolResult(tool.id, tool.type_name, "error", message=f"{type(e).__name__}: {e}")
-            _outline_and_caption(tool, r, ctx, reads_transformed)
+            _outline_and_caption(tool, r, tctx, reads_transformed)
             gopt = tool.p.get("graphics")
             if gopt:
                 r.graphics = filter_graphics(r.graphics, gopt)
             if ctx.want_records and tool.roi is not None and tool.type_name != "align":
                 try:
-                    patch, _o = tool.crop(frame, ctx)
+                    patch, _o = tool.crop(frame, tctx)
                     if patch is not None and patch.size:
                         ctx.records.setdefault(tool.id, {}).setdefault(
                             "LastRun.RegionImage", patch.copy())
@@ -336,14 +531,29 @@ class Project:
                 barcode_ng = r.message or "Barcode not good"
                 aborted = "Barcode not good — remaining checks skipped"
                 break
+        # a run stopped early (alignment, barcode) leaves no check still
+        # running against this picture once it returns
+        for f in ahead.values():
+            f.cancel()
+        if ahead:
+            from concurrent.futures import wait
+            wait(list(ahead.values()))
 
         from vision_station.tools import count as _count
         _count.release_pictures()            # example pictures: decoded once per run
+        if not aborted:
+            _seated_by_neighbours(results, ctx)
         crit_fail = [r for r in results
                      if r.status in ("fail", "error")
                      and next((t.critical for t in self.tools if t.id == r.tool_id), True)]
         noncrit = [r for r in results if r.status in ("fail", "error") and r not in crit_fail]
         verdict = "FAIL" if crit_fail else ("WARN" if noncrit else "PASS")
+        if not any(t.enabled and t.type_name not in NOT_CHECKS for t in tool_list):
+            # A recipe with no checks, every check switched off, or only image
+            # preparation steps looked at nothing: it must not pass every part
+            # that comes along.
+            verdict = "FAIL"
+            aborted = aborted or "no active checks in this job"
         if barcode_ng:
             verdict = "FAIL"                     # even from a check marked not critical
 
@@ -425,9 +635,9 @@ class ProjectStore:
     def create(self, pid: str, name: str) -> Project:
         d = os.path.join(self.root, pid)
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "project.json"), "w", encoding="utf-8") as f:
-            json.dump({"name": name, "reference_image": "reference.png",
-                       "mm_per_px": 0.0, "tools": []}, f, indent=2)
+        atomic.write_json(os.path.join(d, "project.json"),
+                          {"name": name, "reference_image": "reference.png",
+                           "mm_per_px": 0.0, "tools": []})
         self.cache.pop(pid, None)
         return self.get(pid)
 

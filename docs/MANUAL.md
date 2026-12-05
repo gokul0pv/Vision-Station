@@ -346,6 +346,11 @@ focusing and choosing an exposure. It has:
 - *Exposure* and *Gain* (labelled raw or dB to match the camera), applied live.
   They are remembered per camera and used whenever a job opens that camera, so
   set them here once the lighting is fixed. *Auto* is for looking around only.
+- Use *Camera angle* to level the board against a grid line. Release the slider
+  to save the angle for this camera. You can also enter the value in
+  *Settings > Camera*. Angles between quarter turns expand the frame to keep
+  its corners. Capture a fresh reference and verify existing check positions
+  after changing the camera angle.
 - *Guide*: a centre cross, a thirds grid or a 10 x 10 grid over the image, to
   line the part up the same way every time.
 - The status line: resolution, frames per second, brightness, the share of
@@ -450,7 +455,7 @@ check.
 
 In a job editor, **Find parts (AI)** opens a panel beside the picture:
 
-1. *Area*: the whole picture, or *Draw area...* and drag round the board.
+1. Choose *Whole picture*, or use *Draw area...* and set *Area angle* to line the search up with the board.
 2. *Find parts*: a neural network on the graphics card proposes every
    component -- a few seconds for a whole 20-megapixel board (5.4 s for the
    20-megapixel server board, 259 parts of 48 types, RTX 5060).
@@ -459,9 +464,9 @@ In a job editor, **Find parts (AI)** opens a panel beside the picture:
    box to drop it or bring it back; untick a type to drop all of them; name a
    type ("inductor") and its checks are called inductor_01, inductor_02...;
    *Sensitivity* re-filters at once without running the network again.
-   *Find all like this...*: drag round one part and every copy of it is found,
-   turned or not -- the 16 SFP cages in 45 ms. The network is weakest where a
-   board is most regular, and matching one example is strongest there.
+   With *Find all like this...*, draw tightly around one example. The matcher
+   checks orientations around a full turn inside the search area. Adjust *alike*
+   and draw the example again to change how closely copies must match.
 4. *Add N checks*: one **Part present** check per kept part, in one step
    (Ctrl+Z takes them all back). Each is an ordinary check: move, resize,
    rename or delete its box like any other.
@@ -783,9 +788,10 @@ or `CPU` by hand still decides.
 
 | Part | Chosen from |
 |---|---|
-| Networks (text reading, Find parts, Trained surface, YOLO, Classify) | the GPU when a GPU runtime is installed and the card has 2 GB of its own or more; else the processor |
+| Networks (text reading, Find parts, Trained surface, YOLO, Classify) | the processor when it has 16 threads or more and 16 GB of memory -- checks then run side by side, faster than DirectML (line PC: 1.1 s against 2.2 s per picture); else the GPU when a GPU runtime is installed and the card has 2 GB of its own or more; else the processor |
 | Text-reading models | medium on a GPU with 6 GB or more (when present); on the processor the smallest first |
-| Training a part detector | an NVIDIA card with 4 GB or more and driver R570+ (CUDA 12.8): YOLO11 small at batch 4 with 8 GB, nano with less |
+| Model teaching run with Vision on Rust | any graphics card with 4 GB or more (Vulkan): network n at batch 16 with 8 GB, fewer at once with less |
+| Training a part detector | an NVIDIA card with 4 GB or more and driver R570+ (CUDA 12.8): YOLO11 small at batch 4 with 8 GB, nano with less | (Ultralytics) |
 
 **Minimum and recommended**
 
@@ -834,7 +840,119 @@ whenever it is there, and says which model it uses.
   whole reference for every check (2-3 ms each). Reading a PNG from disk is
   about 130 ms of what remains; a camera does not pay it.
 
+## Vision Result: the result-only program
+
+`VisionResult.exe` (beside `VisionStation.exe`; from source `run_result.bat`)
+runs an application on the line and shows its results. Nothing can be taught
+there. Teach in Vision Station, then use File > Export Package to write a
+`.vsp` file. Copy the file to the line PC, start Vision Result and open the
+package with the folder button. It reopens the last package at the next
+start; `VisionResult.exe D:\line\app.vsp` opens a given one.
+
+It runs everything Vision Station runs on the line: the camera, the light,
+the barcode gate and scanner, one job at a time with Undo and Cancel board,
+job folders, XML, result pictures and the line connection. The gear opens
+the same Settings (camera, light, barcode, XML, results). They are shared
+with Vision Station on the same PC.
+
+The screen shows:
+- A strip across the top with the board's path: barcode, each job, then the
+  result. Click a job to show its picture.
+- The picture with each check's region drawn as it is inspected, and the
+  checks below it, failures first.
+- The board card (scan field, Capture, Undo last job, Cancel board), or Run
+  once and Run continuously when barcodes are off.
+- The last board's PASS or FAIL, the recent boards, and the counts.
+
+**The exact job location is not set.** When a job's folder or files are not
+on this PC (the package came from another PC and the source was never
+changed), or the job has no image source, that job shows NOT SET in amber.
+It cannot be inspected until it is changed. Press *Change source...* to pick
+a folder of this PC; a job folder stays a job folder, so each picture is
+deleted once taken. *Use camera 0* switches the job to the camera instead.
+The change is kept with this package on this PC, in
+`%LOCALAPPDATA%\VisionResult\apps`. A newly exported package starts again
+from what was taught.
+
+F11 switches full screen. A USB scanner's keys reach the scan field wherever
+the focus is.
+
+## Model teaching run on a camera: positions
+
+A camera job is taught in rounds. Place the board, then press *Take 5
+pictures*: one picture is taken at each of the five light levels. Move or tilt
+the board and take another round. Three positions or more teach a tilted board
+best. The network's own synthetic copies turn a board only +-4 degrees, so a
+board that may lie tilted further must be photographed tilted. Press *Train now*
+when you have enough positions.
+
+The good pictures pile up: each teaching also learns from the earlier
+teachings' pictures (at most 60, oldest dropped first). They appear in each
+check's good examples. Untick *Also teach the N good pictures from earlier
+teachings* to start over.
+
+When the training finishes, *Test on live camera* inspects the camera picture
+again and again. It shows every check as passing or failing, its AI confidence
+now, and the lowest confidence since the test started, so you can tilt the
+board by hand and watch whether the checks hold. Nothing is saved or counted.
+The job's menu also has *Live test on camera...*.
+
+## The AI engine: Vision on Rust
+
+Settings > General > **AI engine** chooses what trains a job's model in a
+Model teaching run:
+
+- **Vision on Rust** (the default) is this application's own detector. Its
+  network, training and ONNX export are written in Rust on the burn library
+  (MIT or Apache-2.0), and it is trained from scratch on the job's own
+  pictures. No Ultralytics code or weights are involved, and there is no
+  Python training environment to install. It runs on any graphics card with
+  4 GB or more (Vulkan), not only NVIDIA.
+- **Ultralytics YOLO** is the earlier engine. It needs the training
+  environment (`vision-station-train`) and an NVIDIA card. The weights are
+  AGPL-3.0.
+
+When the chosen engine is not installed, the other one is used.
+
+*AI model size* picks Vision on Rust's network:
+
+| Setting | Network | Batch on an 8 GB card |
+|---|---|---|
+| Small | n | 16 |
+| Medium | s | 8 |
+| Large | m | 4 |
+| Extra large | l | 2 |
+
+The YOLO26 sizes take the network of the same size.
+
+The network looks at the teaching tiles at 640 px. Vision Station's tiles
+are 1280 px, so `model.json` stores zoom / 2 and imgsz 640, and the run reads
+the model at that scale.
+
+A first teaching run trains 40 passes. A teaching run after that starts from
+the job's last model (`advanced/model.vfm`) and trains half as many.
+
+Measured with the teaching run's own test, on two real jobs:
+
+| Job | Checks learned | Missing parts caught | Test time | Ultralytics yolo11 |
+|---|---|---|---|---|
+| A | 22/22 | 22/22 | 13 s | 22/22, 22/22, 162 s |
+| B | 31/31 | 30/30 | 11 s | 30/31, 30/30, 56 s |
+
+A whole teaching run on job B took 25 minutes on the RTX 5060.
+
+**Where the files are:** the trainer is `models/forge/vforge.exe`, with
+`WebView2Loader.dll` beside it. `VS_FORGE` can point elsewhere. The packaged
+application ships the folder. Vision on Rust is its own project, with its own
+window for training outside a job: see its README.
+
 ## The look
+
+Frosted glass (Settings > General) now reaches every window: Live Camera, tool
+windows, and dialogs that were built before glass was switched on and kept
+hidden. A main window whose native window existed before glass was prepared is
+also made again. Switching glass off turns every window solid again, hidden
+ones included.
 
 Icons are the **Phosphor** set (MIT licence) through **QtAwesome** (MIT
 licence) -- one current family of line icons for every action and tool; the
@@ -1657,6 +1775,17 @@ error, shown in amber on that job, not an inspection.** It used to fall back to
 the reference image -- so a dropped camera would inspect the stored golden image
 and pass, the worst failure a vision system can have. Continuous runs keep
 retrying while the camera recovers.
+
+**Job folders.** Choose *Folder* and tick *Job folder: oldest picture first,
+deleted once taken*. Give each job its own folder (for example `Job 1`,
+`Job 2`, ... `Job N`). Each run takes the oldest picture in the job's folder
+and deletes it from the folder, so the same picture is never inspected twice or
+for another board. Pictures that are still being written are waited for. A
+picture that will not load is renamed `<name>.unreadable` so it does not block
+the folder. Keep result pictures on (Settings > Results) if you need a copy.
+With barcodes and *One job at a time*, a board's next job is inspected as soon
+as its picture lands in that job's folder; Capture is not needed. In a
+continuous run, a job whose folder is empty waits without an error.
 
 ### Jobs and Posted Items
 

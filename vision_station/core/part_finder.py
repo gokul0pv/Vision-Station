@@ -89,6 +89,16 @@ def _net():
     return _NET[dev]
 
 
+def _size():
+    """The model's input side: 1280 for the YOLOE model, 640 for a Vision
+    on Rust one. Tiles are cut at this size (at native zoom)."""
+    try:
+        d = _net().input_shape()[2]
+        return int(d) if isinstance(d, int) and d >= 32 else SIZE
+    except Exception:
+        return SIZE
+
+
 def device_name():
     try:
         return "GPU" if any(p != "CPUExecutionProvider" for p in _net().providers) else "CPU"
@@ -97,7 +107,8 @@ def device_name():
 
 
 # ---------------------------------------------------------------- the network
-def _letterbox(img, size=SIZE):
+def _letterbox(img, size=None):
+    size = size or _size()
     h, w = img.shape[:2]
     s = min(size / float(w), size / float(h))
     nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
@@ -119,11 +130,12 @@ def _infer(img, max_side=MAX_SIDE):
     """Raw candidates in img's pixels: (boxes x1y1x2y2 N x 4, scores N)."""
     if img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    lb, s = _letterbox(img)
+    size = _size()
+    lb, s = _letterbox(img, size)
     x = lb[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-    out = _net()(x)[0][0]                      # 37 x N
+    out = _net()(x)[0][0]                      # box 4, score, (YOLOE: 32 mask) x N
     score = out[4]
-    keep = (score >= 0.02) & (np.maximum(out[2], out[3]) <= max_side * SIZE)
+    keep = (score >= 0.02) & (np.maximum(out[2], out[3]) <= max_side * size)
     cx, cy, w, h = out[0, keep], out[1, keep], out[2, keep], out[3, keep]
     boxes = np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], 1) / s
     return boxes.astype(np.float32), score[keep].astype(np.float32)
@@ -135,24 +147,6 @@ def _nms(boxes, scores, iou=0.5):
     xywh = [[float(b[0]), float(b[1]), float(b[2] - b[0]), float(b[3] - b[1])] for b in boxes]
     idx = cv2.dnn.NMSBoxes(xywh, [float(s) for s in scores], 0.0, iou)
     return np.array(idx, int).reshape(-1)
-
-
-def _no_overlap(boxes, scores, share=0.2):
-    """Greedy, best first: a box overlapping a kept one by more than `share`
-    of the smaller of the two is dropped. Parts on a board do not overlap,
-    so a match shifted half a part along a uniform cage is not a second
-    part -- plain IoU let those through."""
-    order = np.argsort(-scores)
-    kept = []
-    area = _area(boxes)
-    for i in order:
-        if kept:
-            k = np.array(kept)
-            inter = _inter(boxes[i:i + 1], boxes[k])[0]
-            if (inter / np.maximum(np.minimum(area[i], area[k]), 1e-6) > share).any():
-                continue
-        kept.append(i)
-    return np.array(kept, int)
 
 
 def _starts(n, tile, overlap):
@@ -174,17 +168,18 @@ def candidates(img, conf=0.10, progress=None, zooms=ZOOMS):
     h, w = img.shape[:2]
     all_b, all_s = [], []
     tiles = []
+    size = _size()
     for z in zooms:
-        src = int(round(SIZE / z))
-        ov = int(round(OVERLAP / z))
+        src = int(round(size / z))
+        ov = int(round(OVERLAP * size / SIZE / z))
         if z <= 1.0 or max(h, w) > src * 0.75:
             tiles += [(x, y, src) for y in _starts(h, src, ov) for x in _starts(w, src, ov)]
-    passes = len(tiles) + (1 if max(h, w) > SIZE else 0)
+    passes = len(tiles) + (1 if max(h, w) > size else 0)
     done = 0
     for x0, y0, src in tiles:
         tile = img[y0:y0 + src, x0:x0 + src]
         th, tw = tile.shape[:2]
-        z = SIZE / float(max(th, tw)) if max(th, tw) < SIZE else 1.0
+        z = size / float(max(th, tw)) if max(th, tw) < size else 1.0
         if z > 1.0:
             tile = cv2.resize(tile, (int(round(tw * z)), int(round(th * z))),
                               interpolation=cv2.INTER_CUBIC)
@@ -202,7 +197,7 @@ def candidates(img, conf=0.10, progress=None, zooms=ZOOMS):
         done += 1
         if progress:
             progress(done, passes)
-    if max(h, w) > SIZE:
+    if max(h, w) > size:
         b, s = _infer(img, max_side=0.6)     # the coarsest pass: big parts
         k = s >= conf
         all_b.append(b[k])
@@ -552,59 +547,154 @@ def find_parts(image, rect=None, sensitivity=0.5, progress=None, raw=None):
             "candidates": raw}
 
 
-def find_similar(image, example, rect=None, min_score=0.70, turns=True, max_found=500):
-    """Every copy of the part in box `example` ([x, y, w, h]) inside rect,
-    turned by 0/90/180/270 degrees when `turns`: normalised correlation,
-    peaks at least half a part apart. [{"box", "score"}], the example first.
+def rotated_box(part):
+    x, y, w, h = part["box"]
+    return ((x + w / 2, y + h / 2), (w, h), part.get("angle", 0.0))
 
-    The network is weakest exactly where a board is most regular -- sixteen
-    identical cages under the same glare -- and matching one good example is
-    strongest there, so the two together find what either alone misses."""
-    H, W = image.shape[:2]
-    ex, ey, ew, eh = [int(round(v)) for v in example]
-    if rect is None:
-        rx, ry, rw, rh = 0, 0, W, H
-    else:
-        rx, ry, rw, rh = [int(round(v)) for v in rect]
-        rx, ry = max(0, rx), max(0, ry)
-        rw, rh = min(W - rx, rw), min(H - ry, rh)
+
+def overlap_fraction(box, other):
+    """Fraction of the first rotated rectangle covered by the second."""
+    (cx, cy), (w, h), _ = box
+    (ox, oy), (ow, oh), _ = other
+    if abs(cx - ox) + abs(cy - oy) > w + h + ow + oh:
+        return 0.0
+    _, poly = cv2.rotatedRectangleIntersection(box, other)
+    return cv2.contourArea(poly) / (w * h) if poly is not None else 0.0
+
+
+def find_similar(image, example, rect=None, min_score=0.70, turns=True, max_found=500,
+                 area_angle=0.0, cancelled=None):
+    """Find repeated appearances at in-plane angles inside the selected rectangle."""
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    tpl = gray[max(0, ey):ey + eh, max(0, ex):ex + ew]
-    area = gray[ry:ry + rh, rx:rx + rw]
-    if tpl.size == 0 or area.size == 0 or tpl.shape[0] < 4 or tpl.shape[1] < 4:
+    h, w = gray.shape
+    ex, ey, ew, eh = map(round, example)
+    template = gray[max(0, ey):max(0, ey + eh), max(0, ex):max(0, ex + ew)]
+    if min(template.shape) < 4 or template.std() < 1:
         return []
-    # work at a scale where the example's short side is about 32 px: plenty
-    # to tell parts apart, and a 20-megapixel board matches in well under a second
-    s = min(1.0, 32.0 / max(1, min(tpl.shape[:2])))
-    small = cv2.resize(area, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else area
-    t0 = cv2.resize(tpl, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else tpl
+    if rect is not None and area_angle:
+        area, back = turned_area(gray, rect, area_angle)
+        rx = ry = 0
+    else:
+        rx, ry, rw, rh = map(round, rect if rect is not None else (0, 0, w, h))
+        area = gray[max(0, ry):max(0, ry + rh), max(0, rx):max(0, rx + rw)]
+        rx, ry = max(0, rx), max(0, ry)
+        back = lambda part: part
+    if not area.size:
+        return []
+    scale = min(1.0, 32.0 / min(template.shape))
+
+    def scaled(im):
+        return cv2.resize(im, (max(1, round(im.shape[1] * scale)),
+                               max(1, round(im.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+
+    small = scaled(area).astype(np.float32)
+    squared = small * small
+    base = scaled(template)
     found = []
-    rots = [None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_180, cv2.ROTATE_90_COUNTERCLOCKWISE] \
-        if turns else [None]
-    for rot in rots:
-        t = t0 if rot is None else cv2.rotate(t0, rot)
-        th, tw = t.shape[:2]
-        if th > small.shape[0] or tw > small.shape[1] or t.std() < 1.0:
-            continue
-        res = cv2.matchTemplate(small, t, cv2.TM_CCOEFF_NORMED)
-        # local maxima above the threshold, at least half a part apart
+    # Sample a full revolution. Keep quarter turns lossless and express the
+    # remaining tilt relative to that box for the editor and generated checks.
+    for degrees in range(0, 360 if turns else 1, 3):
+        if cancelled and cancelled():
+            return []
+        quarter = (degrees + 45) // 90
+        tilt = degrees - quarter * 90
+        t = np.ascontiguousarray(np.rot90(base, -quarter))
+        th, tw = t.shape
+        if tilt:
+            matrix = cv2.getRotationMatrix2D(((tw - 1) / 2, (th - 1) / 2), -tilt, 1)
+            bw, bh = np.ceil(np.abs(matrix[:, :2]) @ [tw, th]).astype(int)
+            if bh > small.shape[0] or bw > small.shape[1]:
+                continue
+            matrix[:, 2] += [(bw - tw) / 2, (bh - th) / 2]
+            mask = cv2.warpAffine(np.ones_like(t, dtype=np.float32), matrix, (bw, bh))
+            mask = (mask >= 0.999).astype(np.float32)
+            sample = cv2.warpAffine(t, matrix, (bw, bh)).astype(np.float32)
+            count = mask.sum()
+            if count < 8:
+                continue
+            kernel = (sample - (sample * mask).sum() / count) * mask
+            energy = (kernel * kernel).sum()
+            if energy < count:
+                continue
+            # Ignore the padded triangles. A variance floor also eliminates
+            # spurious peaks on flat board where normalized scores are undefined.
+            total = cv2.matchTemplate(small, mask, cv2.TM_CCORR)
+            var = cv2.matchTemplate(squared, mask, cv2.TM_CCORR) - total * total / count
+            corr = cv2.matchTemplate(small, kernel, cv2.TM_CCORR)
+            res = np.where(var >= count, corr / np.sqrt(np.maximum(var, 1) * energy), 0)
+        else:
+            bh, bw = t.shape
+            if bh > small.shape[0] or bw > small.shape[1] or t.std() < 1:
+                continue
+            res = cv2.matchTemplate(small, t.astype(np.float32), cv2.TM_CCOEFF_NORMED)
         k = max(3, (min(th, tw) // 2) | 1)
         peaks = (res >= min_score) & (res >= cv2.dilate(res, np.ones((k, k), np.uint8)))
-        for y, x in zip(*np.nonzero(peaks)):
-            fw, fh = tw / s, th / s
-            found.append([rx + x / s, ry + y / s, rx + x / s + fw, ry + y / s + fh,
-                          float(res[y, x])])
-    if not found:
-        return []
-    f = np.array(found, np.float32)
-    keep = _no_overlap(f[:, :4], f[:, 4])[:max_found]
-    out = [{"box": [int(round(b[0])), int(round(b[1])), int(round(b[2] - b[0])),
-                    int(round(b[3] - b[1]))], "score": round(float(b[4]), 3)} for b in f[keep]]
-    out.sort(key=lambda p: -p["score"])
-    return out
+        ys, xs = np.nonzero(peaks)
+        if len(xs):
+            fw, fh = template.shape if quarter % 2 else template.shape[::-1]
+            for y, x in zip(ys, xs):
+                cx, cy = rx + (x + bw / 2) / scale, ry + (y + bh / 2) / scale
+                found.append((float(res[y, x]), (float(cx), float(cy)),
+                              (int(fw), int(fh)), float(tilt)))
+    kept = []
+    parts = []
+    for score, center, size, tilt in sorted(found, reverse=True):
+        box = (center, size, tilt)
+        if any(overlap_fraction(box, prev) > 0.2 for prev in kept):
+            continue
+        kept.append(box)
+        cx, cy = center
+        fw, fh = size
+        parts.append(back({"box": [round(cx - fw / 2), round(cy - fh / 2), fw, fh],
+                           "angle": tilt, "score": round(min(1.0, score), 3)}))
+        if len(parts) >= max_found:
+            break
+    return parts
 
 
-def presence_tools(parts, names, existing_ids, pad=0.08, image_size=None, thresholds=None):
+def turned_area(image, rect, angle):
+    """(upright copy, back) of an area [x, y, w, h] turned by `angle` degrees
+    about its centre. Parts and text are found in the copy, upright to the
+    area; back(part) puts one into the picture -- the same size, turned with
+    the area (part["angle"]), so a row of parts at an angle gets boxes that
+    fit them instead of loose upright ones."""
+    import math
+    x, y, w, h = [float(v) for v in rect]
+    w, h = max(1, int(round(w))), max(1, int(round(h)))
+    a = math.radians(float(angle))
+    ca, sa = math.cos(a), math.sin(a)
+    cx, cy = x + w / 2.0, y + h / 2.0
+    M = np.float32([[ca, -sa, cx - ca * w / 2.0 + sa * h / 2.0],
+                    [sa, ca, cy - sa * w / 2.0 - ca * h / 2.0]])
+    crop = cv2.warpAffine(image, M, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                          borderMode=cv2.BORDER_REPLICATE)
+    signed = float(angle) % 360.0
+    signed = signed - 360.0 if signed > 180.0 else signed
+
+    def back(p):
+        bx, by, bw, bh = p["box"]
+        u, v = bx + bw / 2.0 - w / 2.0, by + bh / 2.0 - h / 2.0
+        px, py = cx + ca * u - sa * v, cy + sa * u + ca * v
+        q = dict(p)
+        q["box"] = [int(round(px - bw / 2.0)), int(round(py - bh / 2.0)), int(bw), int(bh)]
+        q["angle"] = round((signed + p.get("angle", 0.0) + 180) % 360 - 180, 2)
+        return q
+    return crop, back
+
+
+def _place(x, y, w, h, mx, my, angle, image_size):
+    """A check's region round a box, with margins: clipped to the picture
+    when upright (a turned one keeps its shape -- clipping it upright would
+    move its centre and so the turn)."""
+    x0, y0, x1, y1 = x - mx, y - my, x + w + mx, y + h + my
+    if image_size and not angle:
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(int(image_size[0]), x1), min(int(image_size[1]), y1)
+    return [x0, y0, x1 - x0, y1 - y0]
+
+
+def presence_tools(parts, names, existing_ids, pad=0.08, image_size=None, thresholds=None,
+                   seated=False):
     """'Part present' check specs for the kept parts. names: type -> base
     name ('inductor'); ids are numbered per type and never collide with
     existing ones. The box gets a small margin of board round the part --
@@ -630,15 +720,16 @@ def presence_tools(parts, names, existing_ids, pad=0.08, image_size=None, thresh
         used.add(tid)
         x, y, w, h = p["box"]
         mx, my = int(round(w * pad)) + 2, int(round(h * pad)) + 2
-        x0, y0, x1, y1 = x - mx, y - my, x + w + mx, y + h + my
-        if image_size:
-            x0, y0 = max(0, x0), max(0, y0)
-            x1, y1 = min(int(image_size[0]), x1), min(int(image_size[1]), y1)
-        out.append({"id": tid, "type": "presence",
-                    "params": {"roi": [x0, y0, x1 - x0, y1 - y0],
-                               "min_score": round(float(thresholds.get(p["type"], 0.65)), 3),
-                               "search_pad": int(min(60, max(8, 0.15 * max(w, h)))),
-                               "group": base}})
+        ang = float(p.get("angle", 0.0) or 0.0)
+        params = {"roi": _place(x, y, w, h, mx, my, ang, image_size),
+                  "min_score": round(float(thresholds.get(p["type"], 0.65)), 3),
+                  "search_pad": int(min(60, max(8, 0.15 * max(w, h)))),
+                  "group": base}
+        if ang:
+            params["angle"] = ang
+        if seated:
+            params["check_seated"] = True
+        out.append({"id": tid, "type": "presence", "params": params})
     return out
 
 
@@ -680,14 +771,18 @@ def find_text(image, rect=None, progress=None):
             "device": ocr_engine.status().get("device") or ""}
 
 
-def read_box(image, box, margin=0.15):
+def read_box(image, box, margin=0.15, angle=0.0):
     """The text inside one box (with a little margin), as (text, confidence):
-    for a text box the user has just moved or resized."""
+    for a text box the user has just moved, resized or turned (read upright
+    to the box)."""
     from vision_station.tools import ocr_engine
     x, y, w, h = box
     m = int(round(max(w, h) * margin)) + 2
-    cx, cy, cw, ch = _clip(image, [x - m, y - m, w + 2 * m, h + 2 * m])
-    crop = image[cy:cy + ch, cx:cx + cw]
+    if angle:
+        crop, _back = turned_area(image, [x - m, y - m, w + 2 * m, h + 2 * m], angle)
+    else:
+        cx, cy, cw, ch = _clip(image, [x - m, y - m, w + 2 * m, h + 2 * m])
+        crop = image[cy:cy + ch, cx:cx + cw]
     if crop.size == 0:
         return "", 0.0
     lines = [ln for ln in (ocr_engine.read(crop) or []) if str(ln.get("text") or "").strip()]
@@ -725,12 +820,10 @@ def text_tools(items, kind, existing_ids, image_size=None, base="text", min_conf
         # whatever the text is printed on -- a wider one took in an
         # inductor's body and "R15" was read as "IR15".
         mx, my = int(round(0.15 * h)) + 2, int(round(0.22 * h)) + 2
-        x0, y0, x1, y1 = x - mx, y - my, x + w + mx, y + h + my
-        if image_size:
-            x0, y0 = max(0, x0), max(0, y0)
-            x1, y1 = min(int(image_size[0]), x1), min(int(image_size[1]), y1)
+        ang = float(it.get("angle", 0.0) or 0.0)
         params = dict(defaults(kind))
-        params["roi"] = [x0, y0, x1 - x0, y1 - y0]
+        params["roi"] = _place(x, y, w, h, mx, my, ang, image_size)
+        params["angle"] = ang
         params["group"] = name
         if min_confidence is not None:
             params["min_confidence"] = round(float(min_confidence), 3)

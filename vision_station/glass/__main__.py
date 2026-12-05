@@ -21,6 +21,12 @@ os.environ.setdefault("VS_DEVICE", "GPU")
 
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
+    try:
+        # GPU or CPU chosen from this PC, as Vision Station does, unless set by hand
+        from vision_station.core import system_profile
+        system_profile.apply_device()
+    except Exception as e:
+        print("[startup] PC not profiled: %s" % e)
     port = 0
     if "--port" in argv:
         port = int(argv[argv.index("--port") + 1])
@@ -30,6 +36,13 @@ def main(argv=None):
         from PySide6.QtWebEngineWidgets import QWebEngineView
     except Exception:
         QWebEngineView = None
+    if sys.platform == "win32":
+        # its own taskbar button and icon, not Python's
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VisionStation.Glass")
+        except Exception:
+            pass
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
     app = QApplication.instance() or QApplication(argv[:1])
     app.setApplicationName("Vision Glass")
@@ -53,6 +66,7 @@ def main(argv=None):
     from PySide6.QtGui import QColor
     view = QWebEngineView()
     view.setWindowTitle("Vision Glass")
+    view.setWindowIcon(icons.app_icon())
     view.page().setBackgroundColor(QColor("#0b0d12"))
     view.resize(1520, 960)
     view.setUrl(QUrl(url))

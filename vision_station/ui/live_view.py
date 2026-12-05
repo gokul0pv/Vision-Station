@@ -13,10 +13,10 @@ tens of milliseconds to copy and draw on, a line item nothing.
 import time
 
 import cv2
-from PySide6.QtCore import QLineF, Qt, QTimer
+from PySide6.QtCore import QLineF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
-                               QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget)
+                               QLabel, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget)
 
 from vision_station.ui.display import VisionDisplay
 
@@ -47,6 +47,7 @@ class LiveCameraWindow(QWidget):
     """settings: a QSettings to remember exposure and gain in (may be None).
     open_camera: index -> started (shared) camera handle."""
 
+    angleChanged = Signal(int, float)
     POLL_MS = 60
 
     def __init__(self, open_camera, settings=None, index=0, parent=None):
@@ -54,6 +55,8 @@ class LiveCameraWindow(QWidget):
         self.setWindowTitle("Live Camera")
         self.setObjectName("liveCamera")
         self.resize(1100, 760)
+        from vision_station.ui import glass
+        glass.prepare(self)                  # glass from its first frame, not remade
         self._open_camera = open_camera
         self._qs = settings
         self.cam = None
@@ -128,6 +131,20 @@ class LiveCameraWindow(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addLayout(top)
+        angles = QHBoxLayout()
+        angles.setContentsMargins(10, 0, 10, 4)
+        angles.addWidget(QLabel("Camera angle"))
+        self.angle = QSlider(Qt.Horizontal)
+        self.angle.setRange(-1800, 1800)
+        self.angle.setTracking(False)
+        self.angle.setEnabled(False)
+        self.angle.setToolTip("Release to apply and save this camera angle. Positive turns clockwise.")
+        self.angleValue = QLabel()
+        self.angle.sliderMoved.connect(lambda v: self.angleValue.setText(f"{v / 10:.1f} deg"))
+        self.angle.valueChanged.connect(self._apply_angle)
+        angles.addWidget(self.angle, 1)
+        angles.addWidget(self.angleValue)
+        lay.addLayout(angles)
         lay.addWidget(self.display, 1)
         lay.addWidget(self.status)
 
@@ -158,6 +175,8 @@ class LiveCameraWindow(QWidget):
         self._release()
         self._last_seq, self._frame, self._fitted_size = -1, None, None
         self.display.canvas.set_image(None)
+        self.angle.setEnabled(False)
+        self.angleValue.clear()
         self.camName.setText("")
         self.status.setText("Opening camera %d..." % self.index.value())
         try:
@@ -212,7 +231,23 @@ class LiveCameraWindow(QWidget):
         self.camName.setText("%s  %s" % (info.get("model", ""),
                                          ("serial %s" % info["serial"]) if info.get("serial")
                                          else ""))
+        self.angle.setEnabled(True)
         self._settings_loaded = True
+
+    def _apply_angle(self, value):
+        if self.cam is None:
+            return
+        from vision_station.ui.settings_dialog import load_camera_settings, save_camera_settings
+        angle = round((value / 10) % 360, 1)
+        self.angleValue.setText(f"{value / 10:.1f} deg")
+        current = self.cam.settings.copy()
+        current.rotation = angle
+        self.cam.update_settings(current)
+        if self._qs is not None:
+            saved = load_camera_settings(self._qs, self.index.value()) or current
+            saved.rotation = angle
+            save_camera_settings(self._qs, self.index.value(), saved)
+        self.angleChanged.emit(self.index.value(), value / 10)
 
     def _apply(self):
         if self.cam is None or getattr(self.cam, "backend", None) != "pylon":
@@ -243,6 +278,13 @@ class LiveCameraWindow(QWidget):
             return
         if not self._settings_loaded:
             self._load_settings()
+        if not self.angle.isSliderDown():
+            angle = float(getattr(cam.settings, "rotation", 0)) % 360
+            value = round((angle if angle <= 180 else angle - 360) * 10)
+            self.angle.blockSignals(True)
+            self.angle.setValue(value)
+            self.angle.blockSignals(False)
+            self.angleValue.setText(f"{value / 10:.1f} deg")
         seq = getattr(cam.thread, "_seq", None) if hasattr(cam, "thread") else None
         if seq is not None and seq == self._last_seq:
             return

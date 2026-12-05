@@ -1,7 +1,7 @@
 """Applies the design to the application: light or dark, following Windows
 unless the user chose one.
 
-THE LOOK ITSELF IS IN ui_design.py -- colours, fonts, sizes and the whole
+THE LOOK ITSELF IS IN design.py (and how it moves, in motion.py) -- colours, fonts, sizes and the whole
 stylesheet. This module only applies it, and gives code the few things it
 needs at run time:
 
@@ -15,7 +15,7 @@ import sys
 
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication, QMenu, QStyleFactory, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QMenu, QStyleFactory, QWidget
 
 from vision_station.ui import design as ui_design
 
@@ -94,6 +94,13 @@ class _WindowPolish(QObject):
 
     def eventFilter(self, obj, ev):
         et = ev.type()
+        if et == QEvent.Polish and isinstance(obj, QAbstractSpinBox)                 and not obj.property("_vsMargins"):
+            # Fusion lays a spin box's number out against its left border
+            # whatever the stylesheet's padding says: the digits touched it
+            obj.setProperty("_vsMargins", True)
+            le = obj.lineEdit()
+            if le is not None:
+                le.setTextMargins(7, 0, 0, 0)
         if et == QEvent.Polish and isinstance(obj, QMenu):
             if not obj.testAttribute(Qt.WA_TranslucentBackground):
                 obj.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -109,17 +116,27 @@ def dark_title_bar(widget, dark=True):
     ui_design.native_window(widget, DARK if dark else LIGHT, dark)
 
 
-def apply(app=None, mode_name="system"):
-    """Apply a mode to the whole application. 'system' follows Windows."""
+def apply(app=None, mode_name="system", glass=None):
+    """Apply a mode to the whole application. 'system' follows Windows.
+    glass: the liquid-glass look on or off (ui/glass.py); None keeps it."""
     app = app or QApplication.instance()
     if mode_name not in ("light", "dark"):
         mode_name = "dark" if system_prefers_dark() else "light"
     t = DARK if mode_name == "dark" else LIGHT
     _state.update(mode=mode_name, tokens=t)
+    from vision_station.ui import glass as _glass
+    if glass is not None:
+        _glass.set_enabled(glass, app)
     app.setStyle(QStyleFactory.create("Fusion"))
     app.setFont(ui_design.app_font())
     app.setPalette(_palette(t))
-    app.setStyleSheet(stylesheet(t, ui_design.write_glyphs(t, mode_name)))
+    glyphs = ui_design.write_glyphs(t, mode_name)
+    if _glass.enabled():
+        # the stylesheet gets see-through surfaces; code that paints keeps t
+        dark = mode_name == "dark"
+        app.setStyleSheet(stylesheet(_glass.tokens(t, dark), glyphs) + _glass.qss(t, dark))
+    else:
+        app.setStyleSheet(stylesheet(t, glyphs))
     try:
         from vision_station.ui import icons
         icons.set_ink(t["ink"], t["accent"] if mode_name == "light" else t["accent_text"])
@@ -128,6 +145,12 @@ def apply(app=None, mode_name="system"):
     if _state["filter"] is None:
         _state["filter"] = _WindowPolish(app)
         app.installEventFilter(_state["filter"])
+        # the design's motion: fades on open and on switch (ui/motion.py)
+        try:
+            from vision_station.ui import motion
+            motion.install(app)
+        except Exception as e:
+            print("[theme] motion not installed: %s" % e)
     for w in app.topLevelWidgets():
         if w.isWindow() and w.isVisible() and not isinstance(w, QMenu):
             ui_design.native_window(w, t, mode_name == "dark")
