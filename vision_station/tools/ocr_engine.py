@@ -556,7 +556,14 @@ def _thickness(line):
 
 
 def core_text(line):
-    """The line without the characters that are probably stray marks, or
+    got = core_reading(line)
+    return got[0] if got else None
+
+
+def core_reading(line):
+    """(core_text, its confidence -- the mean of the characters kept) or None.
+
+    The line without the characters that are probably stray marks, or
     None when there are none: unsure punctuation anywhere (a glint read as
     an apostrophe in "Ri'5"), and up to TRIM_MAX unsure characters at either
     end, provided what is left was read at TRIM_CORE_ABOVE or better.
@@ -584,7 +591,7 @@ def core_text(line):
     out = "".join(ch for ch, _c in core).strip()
     if not sure or min(sure) < TRIM_CORE_ABOVE or out == text.strip():
         return None
-    return out
+    return out, round(float(np.mean(sure)), 4)
 
 
 def clean_lines(lines):
@@ -593,7 +600,10 @@ def clean_lines(lines):
     region's main print -- dropped, and each line given its `core` reading
     (core_text) for verification. The main print is the most confidently
     read line of three or more characters; with none, nothing is dropped."""
-    lines = [dict(l, core=core_text(l)) if core_text(l) else l for l in lines]
+    def with_core(l):
+        got = core_reading(l)
+        return dict(l, core=got[0], core_confidence=got[1]) if got else l
+    lines = [with_core(l) for l in lines]
     main = [l for l in lines if len(l["text"].replace(" ", "")) >= 3]
     if not main:
         return lines
@@ -712,12 +722,17 @@ def read_single_line(image):
     return got[0] if got else None
 
 
-def read_merged(image, lines):
+def read_merged(image, lines, pad=0.0):
     """The lines found, read again as ONE line: the box round all of them,
     every way up it could be. A short marking printed across ('R15' stacked
     on a part) can be cut in two by the detector -- 'R8' and '5' -- and each
     piece is then read wrong; together it reads 'R15' at 0.999. None when it
-    cannot be read."""
+    cannot be read.
+
+    pad: the box made longer at each end by this much of its height, and a
+    fifth of that taller. The detector sometimes stops a box just short of
+    the last character -- a sideways R15 read 'R19' and 'R1' in 2 of 40 live
+    frames of one unmoved part -- and the reader then guesses at half a '5'."""
     if not onnx_available() or image is None or image.size == 0 or not lines:
         return None
     pts = np.float32([pt for ln in lines for pt in (ln.get("poly") or [])])
@@ -725,7 +740,22 @@ def read_merged(image, lines):
         return None
     m = _models()
     img = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image
-    box = _order(cv2.boxPoints(cv2.minAreaRect(pts)))
+    (cx, cy), (w, h), ang = cv2.minAreaRect(pts)
+    if pad > 0:
+        # along the way the text runs -- from the way up it was read, not the
+        # box's longer side: a box cut short round a sideways R15 is square
+        turns = [int(ln.get("turn", 0)) % 180 for ln in lines]
+        sideways = turns.count(90) > len(turns) / 2
+        a = np.deg2rad(ang)
+        w_along = abs(np.cos(a)) < 0.7071 if sideways else abs(np.cos(a)) >= 0.7071
+        tall = h if w_along else w                       # the print's height
+        grow_along, grow_across = 2 * pad * tall, 0.4 * pad * tall
+        w, h = (w + grow_along, h + grow_across) if w_along else (w + grow_across, h + grow_along)
+    ih, iw = img.shape[:2]
+    box = cv2.boxPoints(((cx, cy), (w, h), ang))
+    box[:, 0] = np.clip(box[:, 0], 0, iw - 1)
+    box[:, 1] = np.clip(box[:, 1], 0, ih - 1)
+    box = _order(box)
     got = _read_lines(m, _STATE["dict"], img, [(box, 0.0)])
     return got[0] if got else None
 

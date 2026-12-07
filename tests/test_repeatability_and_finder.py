@@ -183,11 +183,11 @@ def _ocv_run(monkeypatch, lines, merged=None, single=None, expect="R15", min_con
     tool = T.Ocv("t", {"expect_text": expect, "min_confidence": min_conf,
                        "roi": [0, 0, 10, 10]})
 
-    def region(t, *_a):
+    def region(t, *_a, **_k):
         t._read_crop = np.zeros((10, 10, 3), np.uint8)
         return lines, [], (0, 0), "test"
     monkeypatch.setattr(mod, "read_region", region)
-    monkeypatch.setattr(E, "read_merged", lambda crop, pieces: merged)
+    monkeypatch.setattr(E, "read_merged", lambda crop, pieces, pad=0.0: merged)
     monkeypatch.setattr(E, "read_single_line", lambda crop: single)
     return tool.run(np.zeros((10, 10, 3), np.uint8), Context())
 
@@ -222,3 +222,65 @@ def test_pieces_joined_into_the_expected_text_must_read_so_together(monkeypatch)
     # pieces that really make the marking still pass
     r = _ocv_run(monkeypatch, [_piece("R1"), _piece("5")], merged=_piece("R15", 0.999))
     assert r.status == "pass"
+
+
+# ------------------------------------------------- a speck read as a full stop
+def test_a_speck_at_the_end_of_a_line_is_taken_off_and_the_confidence_redone():
+    # measured live: a sideways R15 read 'R15.' at 0.86-0.98 in 14 of 40 frames
+    ln = _line("R15.", [0.999, 0.998, 0.999, 0.45])
+    out = T.without_end_specks(ln, T.SPECKS)
+    assert out["text"] == "R15" and out["confidence"] >= 0.99
+    # inside a line punctuation is print: '1.5' is not '15'
+    assert T.without_end_specks(_line("1.5", [0.99] * 3), T.SPECKS)["text"] == "1.5"
+    assert T.without_end_specks(ln, "") is ln
+
+
+def _ocv_read(monkeypatch, read, expect="R15", regex="", min_conf=0.99):
+    from vision_station.core.engine import Context
+    tool = T.Ocv("t", {"expect_text": expect, "expect_regex": regex, "min_confidence": min_conf,
+                       "roi": [0, 0, 10, 10]})
+    monkeypatch.setattr(E, "read", lambda crop, detail="auto": [dict(r) for r in read])
+    monkeypatch.setattr(E, "read_merged", lambda crop, pieces, pad=0.0: None)
+    monkeypatch.setattr(E, "read_single_line", lambda crop: None)
+    monkeypatch.setattr(E, "engine_name", lambda: "test")
+    return tool.run(np.zeros((10, 10, 3), np.uint8), Context())
+
+
+def test_verify_text_passes_a_marking_with_a_speck_read_beside_it(monkeypatch):
+    r = _ocv_read(monkeypatch, [_piece("R15.", 0.999) | {"char_conf": [0.999, 0.999, 0.999, 0.5],
+                                                          "confidence": 0.874}])
+    assert r.status == "pass", r.message
+    # a wrong marking with a speck still fails
+    r = _ocv_read(monkeypatch, [_piece("R16.", 0.999)])
+    assert r.status == "fail"
+    # an expected text that holds the character keeps it
+    r = _ocv_read(monkeypatch, [_piece("R1.5", 0.999)], expect="R1.5")
+    assert r.status == "pass"
+    r = _ocv_read(monkeypatch, [_piece("R1.5", 0.999)], expect="R15")
+    assert r.status == "fail"
+
+
+def test_a_sure_marking_with_unsure_stray_marks_after_it_is_verified(monkeypatch):
+    # measured live: 'R15. 1', R15 at 0.999 and the speck and '1' at 0.35-0.66
+    read = [_piece("R15. 1") | {"char_conf": [0.999, 0.9985, 0.9984, 0.6651, 0.4949, 0.3451],
+                                "confidence": 0.7502}]
+    r = _ocv_read(monkeypatch, read)
+    assert r.status == "pass", r.message
+    # the core must itself be sure: R15 read unsurely is not accepted
+    read = [_piece("R15. 1") | {"char_conf": [0.96, 0.96, 0.96, 0.6651, 0.4949, 0.3451],
+                                "confidence": 0.70}]
+    assert _ocv_read(monkeypatch, read).status == "fail"
+    # a wrong marking with stray marks is still wrong
+    read = [_piece("R16. 1") | {"char_conf": [0.999, 0.9985, 0.9984, 0.6651, 0.4949, 0.3451],
+                                "confidence": 0.7502}]
+    assert _ocv_read(monkeypatch, read).status == "fail"
+
+
+def test_a_reading_again_passes_a_part_only_when_sure_of_every_character(monkeypatch):
+    # measured live: a grown box round a sideways R15 read '815', the 8 at 0.63
+    unsure8 = _piece("815") | {"char_conf": [0.628, 0.9995, 0.9998], "confidence": 0.8758}
+    r = _ocv_run(monkeypatch, [_piece("R15", 0.999)], merged=unsure8, single=None, expect="815")
+    assert r.status == "fail"
+    r = _ocv_run(monkeypatch, [_piece("R19") | {"char_conf": [0.99, 0.93, 0.73], "confidence": 0.88}],
+                 merged=_piece("R15", 0.996), expect="R15", min_conf=0.99)
+    assert r.status == "pass", r.message

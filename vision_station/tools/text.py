@@ -468,6 +468,38 @@ LEGACY_TEXT_SETTINGS = ("upscale", "denoise", "binarize", "adaptive_block", "clo
                         "model", "backend", "precision", "threshold")
 
 
+# What a speck beside a marking is read as. Measured live on a real board: a
+# sideways R15 with dark specks past its '5' read 'R15.' / 'R15,' in 14 of 40
+# frames of one unmoved part, the speck pulling the line's confidence from
+# 0.999 to 0.86-0.98 -- under a 0.99 minimum, and not 'R15' either.
+SPECKS = ".,:;'\"`´‘’“”_-~^°"
+
+
+def without_end_specks(line, specks):
+    """The line with speck characters taken off its ENDS, and its confidence
+    worked out again from the characters left (it is their mean). Inside the
+    line they stay: '1.5' is not '15'. The line itself when nothing goes."""
+    text = line.get("text", "")
+    cc = list(line.get("char_conf") or [])
+    if not specks or not text:
+        return line
+    lo, hi = 0, len(text)
+    while lo < hi and (text[lo] in specks or text[lo] == " "):
+        lo += 1
+    while hi > lo and (text[hi - 1] in specks or text[hi - 1] == " "):
+        hi -= 1
+    if (lo, hi) == (0, len(text)):
+        return line
+    out = dict(line, text=text[lo:hi])
+    if len(cc) == len(text):
+        left = [c for ch, c in zip(text[lo:hi], cc[lo:hi]) if ch != " "] or [0.0]
+        out["char_conf"] = cc[lo:hi]
+        out["confidence"] = round(float(np.mean(left)), 4)
+    if out.get("core"):
+        out["core"] = out["core"].strip(specks + " ") or None
+    return out
+
+
 def read_region(tool, image, ctx):
     """Every line of text in the tool's region:
     (lines, unsure, (ox, oy), engine).
@@ -483,6 +515,10 @@ def read_region(tool, image, ctx):
     if crop is None or crop.size == 0:
         raise ValueError("empty region")
     tool._read_crop = crop               # Ocv reads its pieces again as one line
+    # set by Ocv: speck characters to take off line ends, and whether a line
+    # whose reading without stray end marks is sure counts as sure
+    specks = getattr(tool, "_specks", "") or ""
+    sure_by_core = bool(getattr(tool, "_sure_by_core", False))
     p = tool.p
     detail = str(p.get("detail", "auto") or "auto")
     lines = ocr_engine.read(crop, detail)
@@ -505,13 +541,20 @@ def read_region(tool, image, ctx):
         return _fit_charset(_latin_only(text) if latin else text, charset)
 
     for ln in lines:
+        ln = without_end_specks(ln, specks)
         t = fit(ln["text"])
         if len(t) < min_chars:
             continue
         ln = dict(ln, text=t)
         if ln.get("core"):
             ln["core"] = fit(ln["core"]) or None
-        (kept if ln["confidence"] >= min_conf else unsure).append(ln)
+        sure = ln["confidence"] >= min_conf or (
+            # verifying: the reading without its stray end marks is what is
+            # compared, so its own sureness counts. 'R15. 1' read 0.999 for
+            # R15 and 0.35-0.66 for the speck and stray '1' after it -- 0.75
+            # in all, under a 0.99 minimum, on a perfectly printed part.
+            sure_by_core and ln.get("core") and ln.get("core_confidence", 0.0) >= min_conf)
+        (kept if sure else unsure).append(ln)
     return kept, unsure, (ox, oy), ocr_engine.engine_name()
 
 
@@ -670,6 +713,7 @@ class Ocv(Tool):
 
     def run(self, image, ctx):
         t0 = time.perf_counter()
+        self._specks, self._sure_by_core = self._speck_chars(), True
         try:
             lines, unsure, (ox, oy), engine = read_region(self, image, ctx)
         except Exception as e:
@@ -756,21 +800,46 @@ class Ocv(Tool):
         seen = None
         # the pieces together, then the whole region: the detector may have
         # boxed only part of the marking ('in' for the top of 'R15')
-        for how in (ocr_engine.read_merged, ocr_engine.read_single_line):
+        tries = (lambda: ocr_engine.read_merged(crop, pieces),
+                 lambda: ocr_engine.read_merged(crop, pieces, pad=0.35),
+                 lambda: ocr_engine.read_merged(crop, pieces, pad=0.6),
+                 lambda: ocr_engine.read_single_line(crop))
+        for how in tries:
             try:
-                one = how(crop, pieces) if how is ocr_engine.read_merged else how(crop)
+                one = how()
             except Exception:
                 one = None
             if one is None:
                 continue
             matched, t = self._judge_one(one, norm, exact, pattern)
-            if matched is not None:
+            if matched is not None and self._sure_throughout(one):
                 return matched, t
             seen = seen or t
         return None, seen
 
+    RESCUE_CONF = 0.9            # a reading again passes a part only when sure ...
+    RESCUE_CHAR = 0.8            # ... of every character it holds
+
+    def _sure_throughout(self, one):
+        """Whether a reading again is sure enough to pass a part the first
+        reading failed. Measured live: a box grown round a sideways R15
+        read '815', the 8 at 0.63, with a check expecting 815 -- while the
+        rescues it is for read 0.99 and more."""
+        one = without_end_specks(one, getattr(self, "_specks", ""))
+        cc = [c for ch, c in zip(one.get("text", ""), one.get("char_conf") or []) if ch != " "]
+        return one["confidence"] >= self.RESCUE_CONF and (not cc or min(cc) >= self.RESCUE_CHAR)
+
+    def _speck_chars(self):
+        """The speck characters (SPECKS) an expected text does not hold. A
+        pattern can mean anything, so with one nothing is taken as a speck."""
+        exact = (self.p.get("expect_text") or "").strip()
+        if not exact or (self.p.get("expect_regex") or "").strip():
+            return ""
+        return "".join(ch for ch in SPECKS if ch not in exact)
+
     def _judge_one(self, one, norm, exact, pattern):
         """(matched text or None, text) for one line read as a whole."""
+        one = without_end_specks(one, getattr(self, "_specks", ""))
         t = _fit_charset(_latin_only(one["text"]) if str(self.p.get("script", "latin")
                                                          or "latin") != "any" else one["text"],
                          self.p.get("charset", "") or "")
