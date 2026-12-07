@@ -89,9 +89,9 @@ def main(argv=None):
         if not os.path.isdir(os.path.join(ROOT, "models", need)):
             print("  note: models/%s is missing - the application will run without it" % need)
     if not os.path.isfile(os.path.join(ROOT, "models", "forge", "vforge.exe")):
-        print("  note: models/forge/vforge.exe is missing - Model teaching run will need the "
-              "Ultralytics training environment (copy vforge.exe and WebView2Loader.dll from "
-              "the Vision on Rust build)")
+        print("  note: models/forge/vforge.exe is missing - Model teaching run will not "
+              "be possible (copy vforge.exe and WebView2Loader.dll from the Vision on Rust "
+              "build)")
 
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
            "--distpath", DIST, "--workpath", os.path.join(ROOT, "build", "pyinstaller"),

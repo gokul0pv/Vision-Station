@@ -29,8 +29,8 @@ def test_the_line_pc_rtx_5060():
     # side (1.12 s against 2.16 s per uop picture); training still uses the card
     p = S.plan(pc([nvidia("NVIDIA GeForce RTX 5060", 8.0)], cores=28, mem=32))
     assert p["device"] == "CPU" and p["ocr_models"] == "small"
-    assert p["train"]["possible"] and p["train"]["model"] == "yolo11s.pt"
-    assert p["train"]["batch"] == 4 and not p["warnings"]
+    assert p["train"]["possible"] and p["train"]["model"] == "Vision on Rust small"
+    assert p["train"]["batch"] == 17 and not p["warnings"]
 
 
 def test_a_smaller_processor_keeps_the_graphics_card():
@@ -44,7 +44,7 @@ def test_integrated_graphics_stay_on_the_processor():
     p = S.plan(pc([{"name": "Intel(R) UHD Graphics 730", "vendor": "Intel", "vram_gb": 0.1,
                     "cuda128": False}], mem=8))
     assert p["device"] == "CPU" and p["ocr_models"] == "small"
-    assert not p["train"]["possible"] and "NVIDIA" in p["train"]["why"]
+    assert not p["train"]["possible"] and "4 GB" in p["train"]["why"]
     assert any("16 GB" in w for w in p["warnings"])
 
 
@@ -54,22 +54,23 @@ def test_no_gpu_runtime_means_the_processor():
     assert p["train"]["possible"], "training needs the card, not the inference runtime"
 
 
-def test_an_amd_card_runs_networks_but_does_not_train():
+def test_an_amd_card_runs_networks_and_trains():
+    # Vision on Rust trains on Vulkan: any make of card
     p = S.plan(pc([{"name": "AMD Radeon RX 6600", "vendor": "AMD", "vram_gb": 8.0,
                     "cuda128": False}]))
-    assert p["device"] == "GPU" and not p["train"]["possible"]
+    assert p["device"] == "GPU" and p["train"]["possible"] and "Radeon" in p["train"]["why"]
 
 
 def test_small_and_old_nvidia_cards():
     p = S.plan(pc([nvidia("NVIDIA GeForce GTX 1650", 4.0)]))
-    assert p["train"]["possible"] and p["train"]["model"] == "yolo11n.pt"
-    assert p["train"]["batch"] == 1
+    assert p["train"]["possible"] and p["train"]["batch"] == 8
     p = S.plan(pc([nvidia("NVIDIA GeForce RTX 2060", 6.0)]))
-    assert (p["train"]["model"], p["train"]["batch"]) == ("yolo11n.pt", 2)
+    assert p["train"]["batch"] == 12
     p = S.plan(pc([nvidia("NVIDIA GeForce GT 1030", 2.0)]))
     assert not p["train"]["possible"] and "4 GB" in p["train"]["why"]
+    # no CUDA: an old driver trains as well (Vulkan)
     p = S.plan(pc([nvidia("NVIDIA GeForce RTX 3070", 8.0, driver="537.13")]))
-    assert not p["train"]["possible"] and "R570" in p["train"]["why"], "an old driver trained"
+    assert p["train"]["possible"]
 
 
 def test_a_device_set_by_hand_wins(monkeypatch):
@@ -83,7 +84,7 @@ def test_a_device_set_by_hand_wins(monkeypatch):
 def test_the_description_says_what_was_chosen():
     prof = pc([nvidia("NVIDIA GeForce RTX 5060", 8.0)])
     text = S.describe(prof)
-    assert "RTX 5060" in text and "Networks run on: GPU" in text and "yolo11s" in text
+    assert "RTX 5060" in text and "Networks run on: GPU" in text and "Vision on Rust" in text
 
 
 def test_on_the_processor_the_smallest_text_models_come_first(monkeypatch, tmp_path):

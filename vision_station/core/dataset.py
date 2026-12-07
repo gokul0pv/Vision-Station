@@ -4,8 +4,9 @@ Labels live in `projects/<model>/dataset/labels.json` alongside the test images,
 so the labelling you do in the app is the same data you train from — nothing gets
 retyped or re-drawn.
 
-Export writes a standard Ultralytics folder, a data.yaml, and a train.py, so the
-GPU machine needs no knowledge of this application at all.
+Export writes a standard YOLO-format folder (images, labels, data.yaml) and a
+train.bat that trains it with Vision on Rust (models/forge/vforge.exe), this
+application's own detector: no Python and no Ultralytics on the training PC.
 """
 
 import json
@@ -162,7 +163,9 @@ class Dataset:
         with open(os.path.join(out_dir, "data.yaml"), "w", encoding="utf-8") as f:
             f.write("\n".join(yaml) + "\n")
 
-        with open(os.path.join(out_dir, "train.py"), "w", encoding="utf-8") as f:
+        # newline: cmd.exe wants Windows line ends
+        with open(os.path.join(out_dir, "train.bat"), "w", encoding="utf-8",
+                  newline="\r\n") as f:
             f.write(TRAIN_SCRIPT)
         with open(os.path.join(out_dir, "README.txt"), "w", encoding="utf-8") as f:
             f.write(TRAIN_README.format(train=len(split["train"]), val=len(split["val"]),
@@ -171,71 +174,42 @@ class Dataset:
                 "classes": len(self.classes), "path": os.path.abspath(out_dir)}
 
 
-TRAIN_SCRIPT = '''"""Train a YOLO detector, then export it to ONNX for the line PC.
-
-Run this on a machine with an NVIDIA GPU:
-    pip install ultralytics
-    python train.py
-
-Copy the printed .onnx file back to your project's models folder.
+TRAIN_SCRIPT = r"""@echo off
+rem Train this dataset with Vision on Rust, then export it to ONNX for the line.
+rem vforge.exe: beside this file, on PATH, or set VFORGE to its full path
+rem (an installed Vision Station has it in models\forge\).
+setlocal
+cd /d "%~dp0"
+if "%VFORGE%"=="" (
+  if exist "%~dp0vforge.exe" (set "VFORGE=%~dp0vforge.exe") else (set "VFORGE=vforge.exe")
+)
+rem size n (fastest) .. l; 640 px; mirror off: a mirrored board is a different part
+"%VFORGE%" train --data data.yaml --out runs --size n --imgsz 640 --epochs 150 ^
+  --batch 16 --patience 40 --degrees 8 --translate 0.08 --scale 0.25 --fliplr 0
+if errorlevel 1 (echo Training failed. & pause & exit /b 1)
+echo.
+echo Copy runs\best.onnx to projects\^<model^>\models\
+pause
 """
-from ultralytics import YOLO
 
-# yolov8n is the right default for inspection: fast on CPU at inference time.
-# Move up to yolov8s only if nano is not accurate enough after more data.
-MODEL   = "yolov8n.pt"
-EPOCHS  = 150
-IMGSZ   = 640
-BATCH   = 16
-PATIENCE = 40          # stop early if validation stops improving
-
-if __name__ == "__main__":
-    m = YOLO(MODEL)
-    m.train(
-        data="data.yaml",
-        epochs=EPOCHS,
-        imgsz=IMGSZ,
-        batch=BATCH,
-        patience=PATIENCE,
-        # Augmentation. Match these to the variation your line really has —
-        # augmenting for rotation you will never see just wastes model capacity.
-        degrees=8.0,        # part rotation on the fixture
-        translate=0.08,     # placement slop
-        scale=0.25,         # working distance / lens variation
-        shear=2.0,
-        fliplr=0.0,         # OFF: a mirrored PCB is a different part
-        flipud=0.0,
-        hsv_h=0.010,        # small: colour matters for LED work
-        hsv_s=0.45,
-        hsv_v=0.35,         # lighting drift is the big one
-        mosaic=0.7,
-        close_mosaic=15,
-    )
-    metrics = m.val()
-    print("mAP50    ", round(metrics.box.map50, 4))
-    print("mAP50-95 ", round(metrics.box.map, 4))
-    path = m.export(format="onnx", opset=12, simplify=True, dynamic=False)
-    print("\\nCopy this file to projects/<model>/models/ :\\n  ", path)
-'''
-
-TRAIN_README = """YOLO dataset exported from Vision Station
+TRAIN_README = """Detector dataset exported from Vision Station
 
   train images : {train}
   val images   : {val}
   classes      : {classes}
 
-On a machine with an NVIDIA GPU:
+On a PC with a graphics card (any make, 4 GB or more), with Vision on
+Rust's vforge.exe beside this file, on PATH, or named by VFORGE:
 
-    pip install ultralytics
-    python train.py
+    train.bat
 
-Training prints mAP50 when it finishes. Read it like this:
+Training prints mAP50 ("map50") after every pass. Read the best like this:
 
     above 0.95   ready for the line
     0.85 - 0.95  usable, expect occasional misses
     below 0.85   more labelled images, not more epochs
 
-The last line printed is the path to best.onnx. Copy that file into
+The model is runs\\best.onnx. Copy that file into
     projects\\<your model>\\models\\
 then in Vision Station add a "Detect with YOLO" tool and point its
 Model file setting at it. No GPU is needed to run it.

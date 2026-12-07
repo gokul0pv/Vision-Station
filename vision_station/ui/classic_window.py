@@ -73,12 +73,12 @@ TRAINING_HELP = """Building your own detector
 
 5  Check dataset          Tells you what is thin before you spend GPU hours.
 
-6  Export for training    Writes images, labels, data.yaml and train.py.
+6  Export for training    Writes images, labels, data.yaml and train.bat.
 
-7  On a GPU machine       pip install ultralytics
-                          python train.py
+7  On a PC with a GPU     train.bat - Vision on Rust: put vforge.exe
+                          (models\\forge) beside it; any graphics card
 
-                          Read the mAP50 it prints at the end:
+                          Read the best mAP50 it prints:
                             above 0.95   ready for the line
                             0.85 - 0.95  usable, expect occasional misses
                             below 0.85   label more images, not more epochs
@@ -2985,9 +2985,9 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "Exported",
             "%d training and %d validation images, %d classes.\n\nWritten to:\n%s\n\n"
-            "Copy that folder to a machine with an NVIDIA GPU and run:\n\n"
-            "    pip install ultralytics\n    python train.py\n\n"
-            "It prints the path to best.onnx when it finishes. Bring that file back "
+            "Copy that folder to a PC with a graphics card, put Vision on Rust's "
+            "vforge.exe (models\\forge) beside it and run:\n\n    train.bat\n\n"
+            "The model is runs\\best.onnx when it finishes. Bring that file back "
             "here, put it in the model's models folder, and point a 'Detect with "
             "YOLO' tool at it."
             % (info["train"], info["val"], info["classes"], info["path"]))

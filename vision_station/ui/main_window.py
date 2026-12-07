@@ -6325,22 +6325,13 @@ class QuickBuild(QMainWindow):
 
     def advanced_model_size(self):
         """Settings > General > AI model size: small (default), medium, large."""
-        from vision_station.core.advanced import SIZES
+        from vision_station.core.advanced import FORGE_SIZES
         v = str(self._settings().value("advanced_training/model", "small") or "small")
-        return v if v in SIZES else "small"
+        v = v.replace("26-", "")          # the YOLO26 sizes of before: the same size now
+        return v if v in FORGE_SIZES else "small"
 
     def set_advanced_model_size(self, size):
         self._settings().setValue("advanced_training/model", size)
-
-    def advanced_engine(self):
-        """Settings > General > AI engine: forge (Vision on Rust, default) or
-        ultralytics."""
-        from vision_station.core.advanced import ENGINES
-        v = str(self._settings().value("advanced_training/engine", "forge") or "forge")
-        return v if v in ENGINES else "forge"
-
-    def set_advanced_engine(self, engine):
-        self._settings().setValue("advanced_training/engine", engine)
 
     def set_advanced_training(self, on):
         self._settings().setValue(self.ADVANCED_KEY, bool(on))
@@ -6451,7 +6442,6 @@ class QuickBuild(QMainWindow):
         cam = src is not None and src.uses_camera()
         kw = dict(session_kw or {})
         kw.setdefault("model_size", self.advanced_model_size())
-        kw.setdefault("engine", self.advanced_engine())
         # a camera job is taught in rounds: the board placed and tilted by
         # hand between them, each round's pictures one per light level
         kw.setdefault("rounds", cam)

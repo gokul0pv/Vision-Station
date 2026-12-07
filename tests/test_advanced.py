@@ -355,7 +355,6 @@ def test_without_the_training_environment_it_says_so(tmp_path, faked, monkeypatc
     monkeypatch.setattr(A, "forge_cmd", lambda: None)
     p = job(tmp_path)
     sess = A.Session(p, grabber())
-    sess.python = None
     st = run(sess)
     assert "training environment is not installed" in st["error"]
 
@@ -393,18 +392,17 @@ say(t="done", metrics={"precision": .99, "recall": .98, "map50": .97, "map": .8}
 def worker(tmp_path, monkeypatch):
     w = tmp_path / "fake_worker.py"
     w.write_text(FAKE_WORKER)
-    monkeypatch.setattr(A, "WORKER", str(w))
+    monkeypatch.setattr(A, "forge_cmd", lambda: [sys.executable, str(w)])
+    monkeypatch.setattr(A, "forge_size", lambda size=None: ("n", 4))
     monkeypatch.setattr(A.Session, "_validate", fake_validate)
     monkeypatch.setattr(A, "N_PICTURES", 2)
-    monkeypatch.setattr(A, "base_weights", lambda size=None: ("yolo11n.pt", 4))
-    monkeypatch.setattr(A, "forge_cmd", lambda: None)
     return w
 
 
 def test_the_workers_progress_reaches_the_window(tmp_path, worker, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "ok")
     p = job(tmp_path)
-    sess = A.Session(p, grabber(), python=sys.executable)
+    sess = A.Session(p, grabber())
     seen = []
     sess.start()
     while not sess.snapshot()["done"]:
@@ -422,14 +420,14 @@ def test_the_workers_progress_reaches_the_window(tmp_path, worker, monkeypatch):
 def test_out_of_graphics_memory_tries_again_with_smaller_batches(tmp_path, worker, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "oom")
     p = job(tmp_path)
-    st = run(A.Session(p, grabber(), python=sys.executable))
+    st = run(A.Session(p, grabber()))
     assert st["ok"], st["error"]
 
 
 def test_a_worker_that_crashes_is_reported_with_its_last_words(tmp_path, worker, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "crash")
     p = job(tmp_path)
-    st = run(A.Session(p, grabber(), python=sys.executable))
+    st = run(A.Session(p, grabber()))
     assert not st["ok"] and "driver gone" in st["error"], st["error"]
     assert not os.path.exists(os.path.join(p.folder, "advanced"))
 
@@ -437,7 +435,7 @@ def test_a_worker_that_crashes_is_reported_with_its_last_words(tmp_path, worker,
 def test_cancel_kills_the_worker_at_once(tmp_path, worker, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "slow")
     p = job(tmp_path)
-    sess = A.Session(p, grabber(), python=sys.executable).start()
+    sess = A.Session(p, grabber()).start()
     t = time.time()
     while sess.snapshot()["epoch"] < 1 and time.time() - t < 60:
         time.sleep(0.05)
@@ -639,7 +637,7 @@ def test_the_settings_switch_is_saved_and_off_where_training_is_impossible(qb, q
     sw.setChecked(True)
     assert qb.advanced_training_on()
     dlg.close()
-    monkeypatch.setattr(A, "can_train", lambda: (False, "no NVIDIA graphics card"))
+    monkeypatch.setattr(A, "can_train", lambda: (False, "no graphics card with 4 GB or more"))
     qb.set_advanced_training(False)
     dlg = SettingsDialog(qb, qb._settings(), qb=qb)
     assert not dlg.generalPage.useAdvanced.isEnabled()
@@ -743,11 +741,11 @@ def test_where_teaching_is_impossible_it_says_why(qb, qapp, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
     qb.set_advanced_training(True)
     qb.set_run_mode("teach")
-    monkeypatch.setattr(A, "can_train", lambda: (False, "no NVIDIA graphics card"))
+    monkeypatch.setattr(A, "can_train", lambda: (False, "no graphics card with 4 GB or more"))
     said = []
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: said.append(a[2]))
     assert qb.key_run_once() == {}
-    assert len(said) == 1 and "no NVIDIA graphics card" in said[0]
+    assert len(said) == 1 and "no graphics card with 4 GB" in said[0]
     assert qb.run_mode == "normal"
 
 
@@ -857,12 +855,9 @@ def test_a_check_failing_on_the_new_pictures_is_not_taught_from_them(tmp_path, f
 
 
 def test_a_bigger_model_trains_fewer_tiles_at_once():
-    s = A.base_weights("small")[1]
-    m = A.base_weights("medium")[1]
-    l = A.base_weights("large")[1]
+    s, m, l = (A.forge_size(k)[1] for k in ("small", "medium", "large"))
     assert s >= m >= l >= 1
-    assert os.path.basename(A.base_weights("medium")[0]) == "yolo11m.pt"
-    assert os.path.basename(A.base_weights("large")[0]) == "yolo11l.pt"
+    assert [A.forge_size(k)[0] for k in ("small", "medium", "large", "26-large")] ==         ["n", "s", "m", "m"]
 
 
 def test_the_model_size_setting_reaches_the_training(qb, qapp, monkeypatch):
@@ -934,12 +929,9 @@ def test_restore_defaults_on_general_and_security(qb, qapp, monkeypatch):
     g.parallel.setChecked(True)
     g.useAdvanced.setChecked(True)
     g.modelSize.setCurrentIndex(g.modelSize.findData("large"))
-    g.engine.setCurrentIndex(g.engine.findData("ultralytics"))
-    assert qb.advanced_engine() == "ultralytics"
     g.restore_defaults()
     assert not qb.aParallel.isChecked() and not qb.advanced_training_on()
     assert qb.advanced_model_size() == "small" and not qb.advanced
-    assert qb.advanced_engine() == "forge"
     # security: the default is no password -- removing one needs it
     sec = dlg.securityPage
     qb.set_supervisor_password("1234")
@@ -993,7 +985,7 @@ def forge(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "ok")
     monkeypatch.setattr(A, "forge_cmd", lambda: [sys.executable, str(w)])
     monkeypatch.setattr(A, "forge_size", lambda size=None: (
-        A.FORGE_SIZES.get(str(size or "small").replace("26-", ""), "n"), 16))
+        A.FORGE_SIZES.get(str(size or "small"), "n"), 16))
     seen = {}
 
     def val(self, onnx, pics, fixtures, zoom, items):
@@ -1066,17 +1058,14 @@ def test_vision_forge_out_of_memory_halves_the_batch(tmp_path, forge, monkeypatc
     assert [_arg(c, "--batch") for c in forge["calls"]()] == ["16", "8", "4"]
 
 
-def test_the_engine_falls_back_to_whichever_is_installed(tmp_path, monkeypatch):
+def test_a_yolo_teachings_weights_are_replaced_by_vision_on_rusts(tmp_path, forge):
     p = job(tmp_path)
-    monkeypatch.setattr(A, "forge_cmd", lambda: None)
-    monkeypatch.setattr(A, "train_python", lambda: sys.executable)
-    assert A.Session(p, grabber(), engine="forge").engine == "ultralytics"
-    monkeypatch.setattr(A, "forge_cmd", lambda: ["vforge.exe"])
-    monkeypatch.setattr(A, "train_python", lambda: None)
-    assert A.Session(p, grabber(), engine="ultralytics").engine == "forge"
-    monkeypatch.setattr(A, "train_python", lambda: sys.executable)
-    assert A.Session(p, grabber(), engine="ultralytics").engine == "ultralytics"
-    assert A.Session(p, grabber()).engine == "forge"
+    os.makedirs(os.path.join(p.folder, "advanced"))
+    old = os.path.join(p.folder, "advanced", "model.pt")
+    open(old, "wb").write(b"yolo")
+    assert run(A.Session(p, grabber()))["ok"]
+    assert not os.path.exists(old)
+    assert "--start" not in forge["calls"]()[0]
 
 
 def test_with_vision_forge_any_big_enough_graphics_card_can_train(monkeypatch):
@@ -1087,24 +1076,13 @@ def test_with_vision_forge_any_big_enough_graphics_card_can_train(monkeypatch):
     ok, why = A.can_train()
     assert ok and "Vision on Rust" in why and "Radeon" in why
     monkeypatch.setattr(A, "forge_cmd", lambda: None)
-    assert not A.can_train()[0]                 # Ultralytics needs NVIDIA
+    ok, why = A.can_train()
+    assert not ok and "vforge.exe" in why
 
 
-def test_the_engine_setting_reaches_the_training(qb, qapp, monkeypatch):
-    from vision_station.ui.settings_dialog import SettingsDialog
-    monkeypatch.setattr(A, "can_train", lambda: (True, "fake"))
-    assert qb.advanced_engine() == "forge"
-    dlg = SettingsDialog(qb, qb._settings(), qb=qb)
-    combo = dlg.generalPage.engine
-    combo.setCurrentIndex(combo.findData("ultralytics"))
-    assert qb.advanced_engine() == "ultralytics"
-    dlg.close()
-    sessions = _fake_training(monkeypatch)
-    monkeypatch.setattr(A, "forge_cmd", lambda: ["vforge.exe"])
-    monkeypatch.setattr(A, "train_python", lambda: sys.executable)
-    qb.set_advanced_training(True)
-    qb.teaching_run()
-    assert sessions and sessions[0].engine == "ultralytics"
+def test_an_old_yolo26_size_setting_reads_as_the_same_size(qb):
+    qb._settings().setValue("advanced_training/model", "26-large")
+    assert qb.advanced_model_size() == "large"
 
 
 def test_rounds_wait_for_the_board_and_take_one_picture_per_light_level(tmp_path, faked):

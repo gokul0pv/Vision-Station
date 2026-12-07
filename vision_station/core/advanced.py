@@ -13,8 +13,8 @@ verify or read. On the job's first Run:
                   is a labelled box ("part" or "text"); synthetic copies --
                   shifted, turned, lighter, darker -- teach the network what a
                   line's variation looks like; tiles at the network's size
-    4. train      the training environment's Python (PyTorch, Ultralytics;
-                  core/advanced_worker.py) on the graphics card
+    4. train      Vision on Rust (models/forge/vforge.exe), this application's
+                  own detector, on the graphics card
     5. validate   on the new pictures: is every check's region found, and is a
                   region painted out -- a missing part -- NOT found? A check
                   the network did not learn is left to its classic test.
@@ -105,32 +105,16 @@ def is_pending(spec, project_folder):
     return bool(state_of(spec).get("requested")) and not is_trained(spec, project_folder)
 
 
-def train_python():
-    """The training environment's Python: VS_TRAIN_PYTHON, or the
-    vision-station-train folder in the user's home or local app data."""
-    cands = [os.environ.get("VS_TRAIN_PYTHON", "")]
-    for base in (os.path.expanduser("~"), os.environ.get("LOCALAPPDATA", "")):
-        if base:
-            cands.append(os.path.join(base, "vision-station-train", "Scripts", "python.exe"))
-            cands.append(os.path.join(base, "vision-station-train", "bin", "python"))
-    for c in cands:
-        if c and os.path.isfile(c):
-            return c
-    return None
-
-
-WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "advanced_worker.py")
-
-# ---------------------------------------------------------------- the trainers
-# "forge": Vision on Rust (vforge.exe, formerly Vision Forge), this application's own detector --
-# network, training and ONNX export written in Rust on burn (MIT/Apache),
-# trained from scratch on the job's own pictures: no Ultralytics code or
-# weights (AGPL), no Python environment, any graphics card (Vulkan).
-# "ultralytics": YOLO in the training environment (advanced_worker.py).
-# Measured on two real jobs with the validation below: job A 22/22 learned,
-# 22/22 missing caught (yolo11m the same), test 15 s vs 174 s; job B 31/31
-# learned (yolo11 30/31), 30/30 missing caught.
-ENGINES = ("forge", "ultralytics")
+# ---------------------------------------------------------------- the trainer
+# Vision on Rust (vforge.exe, formerly Vision Forge), this application's own
+# detector -- network, training and ONNX export written in Rust on burn
+# (MIT/Apache), trained from scratch on the job's own pictures: no Ultralytics
+# code or weights (AGPL), no Python environment, any graphics card (Vulkan).
+# Measured on two real jobs with the validation below against the YOLO11 it
+# replaced: job A 22/22 learned, 22/22 missing caught (yolo11m the same), test
+# 15 s vs 174 s; job B 31/31 learned (yolo11 30/31), 30/30 missing caught.
+# Models taught by YOLO before still run (Detector reads both output layouts).
+ENGINE = "forge"
 FORGE_IMGSZ = 640           # the 1280 px tiles at half size: the network sees zoom / 2
 FORGE_SIZES = {"small": "n", "medium": "s", "large": "m", "xlarge": "l"}
 FORGE_BATCH = {"n": 16, "s": 8, "m": 4, "l": 2}     # tiles per step on an 8 GB card
@@ -163,72 +147,25 @@ def _training_gpu():
 
 def can_train():
     """(True, how) or (False, why not) -- for this PC."""
+    if forge_cmd() is None:
+        return False, "Vision on Rust (models/forge/vforge.exe) is not installed"
     try:
-        from vision_station.core import system_profile
-        _prof, p = system_profile.current()
-        t = p["train"]
+        g = _training_gpu()
     except Exception as e:
         return False, "this PC could not be looked at: %s" % e
-    if forge_cmd() is not None:
-        try:
-            g = _training_gpu()
-        except Exception:
-            g = None
-        if g is not None:
-            return True, "Vision on Rust on %s (%.0f GB)" % g
-        if t["possible"]:
-            return True, "Vision on Rust " + t["why"]
-    if not t["possible"]:
-        return False, t["why"]
-    py = train_python()
-    if py is None:
-        return False, ("the training environment (vision-station-train, with PyTorch and "
-                       "Ultralytics) is not installed")
-    if not os.path.isfile(WORKER):
-        return False, "the training worker is missing (%s)" % WORKER
-    return True, t["why"]
+    if g is None:
+        return False, "no graphics card with %.0f GB or more" % _min_vram()
+    return True, "Vision on Rust on %s (%.0f GB)" % g
 
 
-# YOLO11 and YOLO26 (the newest, end-to-end: no overlap removal afterwards),
-# each in four sizes. Bigger learns more, trains longer and runs slower.
-SIZES = {"small": "yolo11s.pt", "medium": "yolo11m.pt", "large": "yolo11l.pt",
-         "xlarge": "yolo11x.pt",
-         "26-small": "yolo26s.pt", "26-medium": "yolo26m.pt", "26-large": "yolo26l.pt",
-         "26-xlarge": "yolo26x.pt"}
-# tiles of 1280 px trained together per step, by graphics memory: the bigger
-# the network, the fewer fit (8 GB: small 4, medium 2, large and extra 1)
-BATCH = {k: ((4, 7.5) if k.endswith("small") else (2, 7.5) if k.endswith("medium")
-             else (1, 7.5)) for k in SIZES}
-
-
-def base_weights(size=None):
-    """(starting weights, batch) for a model size -- 'small' (default, this
-    PC's plan), 'medium' or 'large'. models/base/<model>.pt when it is there
-    (no download), else the name: Ultralytics then downloads it."""
-    try:
-        from vision_station.core import system_profile
-        t = system_profile.current()[1]["train"]
-        name, batch, vram = t["model"] or "yolo11n.pt", t["batch"] or 2, 8.0
-        gpus = [g for g in system_profile.current()[0].get("gpus") or []
-                if g.get("vendor") == "NVIDIA"]
-        if gpus:
-            vram = max(g.get("vram_gb", 0) for g in gpus)
-    except Exception:
-        name, batch, vram = "yolo11n.pt", 2, 8.0
-    if size in SIZES:
-        name = SIZES[size]
-        per, at = BATCH[size]
-        batch = max(1, int(per * min(2.0, vram / at)))    # more memory, more at once
-    for n in (name,) + (() if size in SIZES else ("yolo11s.pt", "yolo11n.pt")):
-        p = paths.model("base", n)
-        if os.path.isfile(p):
-            return p, batch
-    return name, batch
+def _min_vram():
+    from vision_station.core import system_profile
+    return system_profile.MIN_VRAM_TRAIN
 
 
 def forge_size(size=None):
-    """(Vision on Rust size letter, batch) for a model size setting; YOLO26
-    sizes take the same-sized forge network."""
+    """(Vision on Rust size letter, batch) for a model size setting (the
+    YOLO26 sizes of earlier settings take the same-sized network)."""
     key = str(size or "small").replace("26-", "")
     letter = FORGE_SIZES.get(key, "n")
     vram = 8.0
@@ -783,7 +720,7 @@ class Session:
     """
 
     def __init__(self, project, grab, light=None, light_level=None, pid=None,
-                 n_pictures=None, epochs=None, python=None, model_size=None, engine=None,
+                 n_pictures=None, epochs=None, model_size=None,
                  rounds=False, keep_earlier=True):
         self.project = project
         # rounds: pictures taken ROUND at a time, each round when the window
@@ -795,16 +732,9 @@ class Session:
         self._take = threading.Event()
         self._finish = threading.Event()
         self.model_size = model_size
-        # the trainer asked for, or the other one when it is not installed
-        self.python = python or train_python()
         self.forge = forge_cmd()
-        want = engine if engine in ENGINES else ("ultralytics" if python else "forge")
-        if want == "forge" and self.forge is None and self.python:
-            want = "ultralytics"
-        elif want == "ultralytics" and self.python is None and self.forge:
-            want = "forge"
-        self.engine = want
-        self.net_imgsz = IMGSZ        # the network's input; Vision on Rust's is smaller
+        self.engine = ENGINE
+        self.net_imgsz = FORGE_IMGSZ  # the network's input: the 1280 tiles at half size
         self.grab = grab
         self.light = light
         self.light_level = light_level
@@ -956,8 +886,7 @@ class Session:
             pass
 
     def _preflight(self):
-        if self.engine == "forge" and self.forge is None or \
-                self.engine == "ultralytics" and self.python is None:
+        if self.forge is None:
             raise RuntimeError("The training environment is not installed on this PC "
                                "(Vision on Rust: models/forge/vforge.exe).")
         items, skip = learnable(self.project.spec)
@@ -1177,19 +1106,16 @@ class Session:
     def _epochs_for(self, batches):
         if self.epochs:
             return int(self.epochs)
-        if self.engine == "forge":
-            # from scratch, no COCO start: 40 passes (tested on 1132 and 1780 tiles)
-            return FORGE_EPOCHS
-        # about 2400 steps in all: enough for one board, a few minutes on a GPU
-        return int(max(15, min(60, round(2400.0 / max(1, batches)))))
+        # from scratch, no COCO start: 40 passes (tested on 1132 and 1780 tiles)
+        return FORGE_EPOCHS
 
     def _warm_start(self, base):
         """The job's own last model, when it was taught with the same
         starting network: a re-teach after a few checks changed starts from
         what the network already knows of this board instead of from COCO,
-        and needs about half the epochs. Validation afterwards is the same,
+        and needs about half the passes. Validation afterwards is the same,
         so a model that did not learn the changes is still refused."""
-        pt = os.path.join(self.adv, "model.vfm" if self.engine == "forge" else "model.pt")
+        pt = os.path.join(self.adv, "model.vfm")
         if self.epochs or not os.path.isfile(pt):
             return None
         try:
@@ -1203,13 +1129,9 @@ class Session:
         return pt
 
     def _train(self, data):
-        if self.engine == "forge":
-            letter, batch = forge_size(self.model_size)
-            base = "forge-" + letter
-            self.net_imgsz = FORGE_IMGSZ
-        else:
-            base, batch = base_weights(self.model_size)
-            self.net_imgsz = IMGSZ
+        letter, batch = forge_size(self.model_size)
+        base = "forge-" + letter
+        self.net_imgsz = FORGE_IMGSZ
         self.base_name = os.path.basename(base)
         batches = max(1, int(np.ceil(self.tiles["train"] / float(batch))))
         epochs = self._epochs_for(batches)
@@ -1234,17 +1156,11 @@ class Session:
     def _train_once(self, data, out, base, epochs, batch, warm=None):
         os.makedirs(out, exist_ok=True)
         err_path = os.path.join(self.new, "worker_stderr.txt")
-        forge = self.engine == "forge"
-        if forge:
-            cmd = list(self.forge) + [
-                "train", "--data", data, "--out", out, "--size", base.split("-")[-1],
-                "--imgsz", str(self.net_imgsz), "--epochs", str(epochs), "--batch", str(batch)]
-            if warm:
-                cmd += ["--start", warm]
-        else:
-            cmd = [self.python, "-u", WORKER, "--data", data, "--out", out,
-                   "--model", warm or base, "--epochs", str(epochs), "--imgsz", str(IMGSZ),
-                   "--batch", str(batch)]
+        cmd = list(self.forge) + [
+            "train", "--data", data, "--out", out, "--size", base.split("-")[-1],
+            "--imgsz", str(self.net_imgsz), "--epochs", str(epochs), "--batch", str(batch)]
+        if warm:
+            cmd += ["--start", warm]
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         for k in ("PYTHONPATH", "PYTHONHOME", "VS_DEVICE"):
             env.pop(k, None)
@@ -1266,8 +1182,7 @@ class Session:
                 t = m.get("t")
                 if t == "start":
                     self._set(epochs=int(m.get("epochs") or epochs))
-                    self._stage("train", 0.0, "Vision on Rust, on the graphics card" if forge
-                                else "on %s" % m.get("device", "the GPU"))
+                    self._stage("train", 0.0, "Vision on Rust, on the graphics card")
                 elif t == "batch":
                     e, b, nb = int(m["epoch"]), int(m["batch"]), max(1, int(m["batches"]))
                     E = max(1, self.state["epochs"])
@@ -1395,12 +1310,13 @@ class Session:
         shutil.copyfile(onnx, tmp)
         os.replace(tmp, model_path(self.folder))
         # its weights, for the next teaching run to start from (_warm_start)
-        for ext in (".pt", ".vfm"):                 # Ultralytics' or Vision on Rust's
-            w = os.path.splitext(onnx)[0] + ext
-            if os.path.isfile(w):
-                shutil.copyfile(w, os.path.join(adv, "model%s.tmp" % ext))
-                os.replace(os.path.join(adv, "model%s.tmp" % ext),
-                           os.path.join(adv, "model" + ext))
+        w = os.path.splitext(onnx)[0] + ".vfm"
+        if os.path.isfile(w):
+            shutil.copyfile(w, os.path.join(adv, "model.vfm.tmp"))
+            os.replace(os.path.join(adv, "model.vfm.tmp"), os.path.join(adv, "model.vfm"))
+        old = os.path.join(adv, "model.pt")          # a YOLO teaching's: of no use now
+        if os.path.isfile(old):
+            os.remove(old)
         learned = {it["id"]: it["cls"] for it in items if it["id"] in val["learned"]}
         meta = {"classes": CLASSES, "zoom": zoom, "imgsz": self.net_imgsz, "min_conf": AI_MIN,
                 "base": getattr(self, "base_name", ""), "engine": self.engine,

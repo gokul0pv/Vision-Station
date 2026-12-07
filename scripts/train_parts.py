@@ -2,14 +2,15 @@ r"""Train a part detector for one board, on this PC's GPU, and measure it.
 
 The general part finder (YOLOE, models/parts/parts_yoloe26s.onnx) was never
 taught what a component is; on one unmoved board it reported 142 to 203
-parts from one picture to the next. This trains a YOLO11 detector on the
-board itself, so the same part is found the same way every time.
+parts from one picture to the next. This trains a detector on the board
+itself with Vision on Rust (models/forge/vforge.exe, this application's own
+trainer), so the same part is found the same way every time.
 
     python scripts/train_parts.py capture  D:\parts_ds          pictures of the board
     python scripts/train_parts.py label    D:\parts_ds          labels, by consensus
-    C:\Users\ADMIN\vision-station-train\Scripts\python scripts/train_parts.py train D:\parts_ds
-    ...\vision-station-train\Scripts\python scripts/train_parts.py export D:\parts_ds   (again)
-    ... train D:\parts_ds2 --also D:\parts_ds --start D:\parts_ds\runs\parts\weights\best.pt
+    python scripts/train_parts.py train    D:\parts_ds          the detector, on the GPU
+    python scripts/train_parts.py export   D:\parts_ds          (again) into models/parts
+    ... train D:\parts_ds2 --also D:\parts_ds --start D:\parts_ds\runs\parts\best.vfm
               the board moved: a second dataset, both trained, from the earlier model
     python scripts/train_parts.py compare  D:\parts_ds          repeatability, both models
     python scripts/train_parts.py sweep    D:\parts_ds          the light choice, both models
@@ -21,12 +22,10 @@ label     The general part finder on every picture; a part counts when it is
           flickers in and out is left out -- that flicker is what is being
           trained away. Then tiles at the part finder's three zooms, in YOLO
           format, train/val by picture.
-train     Ultralytics YOLO11 (training environment vision-station-train, kept
-          OUTSIDE the project -- inside it, VS Code took it for the project's
-          Python and the application would not start: PyTorch with
-          CUDA), one class "part", input 1280 -- the part finder's own input,
-          so the exported model drops into it (core/part_finder.py reads box +
-          score). Writes models/parts/parts_trained.onnx.
+train     Vision on Rust (vforge.exe; any graphics card, Vulkan), one class
+          "part", input 1280 -- the part finder's own tiles, so the exported
+          model drops into it (core/part_finder.py reads box + score and the
+          model's input size). Writes models/parts/parts_trained.onnx.
 compare   Fresh pictures; each model's parts per picture, and how often each
           part is found (repeatability), side by side.
 """
@@ -331,53 +330,66 @@ def label(ds):
 
 
 # ---------------------------------------------------------------- training
+def _merged(ds, sets):
+    """Several datasets as one folder of hard links (Vision on Rust reads one
+    train and one val folder); names prefixed by their dataset."""
+    out = os.path.join(ds, "yolo_all")
+    import shutil
+    shutil.rmtree(out, ignore_errors=True)
+    for k, d in enumerate(sets):
+        for kind in ("images", "labels"):
+            for sp in ("train", "val"):
+                src = os.path.join(d, "yolo", kind, sp)
+                dst = os.path.join(out, kind, sp)
+                os.makedirs(dst, exist_ok=True)
+                for n in os.listdir(src) if os.path.isdir(src) else ():
+                    t = os.path.join(dst, "d%d_%s" % (k, n))
+                    try:
+                        os.link(os.path.join(src, n), t)
+                    except OSError:
+                        shutil.copyfile(os.path.join(src, n), t)
+    with open(os.path.join(out, "data.yaml"), "w") as f:
+        f.write("train: images/train\nval: images/val\nnames:\n  0: part\n")
+    return out
+
+
 def train(ds, epochs=60, model=None, also=()):
-    """Run with the training environment's Python (vision-station-train). The model
-    size and batch follow this PC's graphics card (core/system_profile.py):
-    small at batch 4 with 8 GB, nano with less; no NVIDIA card, no training."""
-    from ultralytics import YOLO
-    from vision_station.core import system_profile
+    """Vision on Rust on this PC's graphics card; batch by its memory
+    (core/system_profile.py). model: a .vfm to start from."""
+    import subprocess
+    from vision_station.core import advanced, system_profile
     ds = os.path.abspath(ds)
+    exe = advanced.forge_cmd()
+    if exe is None:
+        raise SystemExit("Vision on Rust (models/forge/vforge.exe) is not installed")
     _prof, p = system_profile.current()
     t = p["train"]
     if not t["possible"]:
         raise SystemExit("Training is not possible on this PC: %s" % t["why"])
-    print("training %s, batch %d, %s" % (model or t["model"], t["batch"], t["why"]))
-    model = os.path.abspath(model) if model and os.path.isfile(model) else model
-    # Several datasets -- the board pictured where it lay on different days,
-    # each with its own labels -- trained together: one data file listing all.
+    # 1280 px tiles: a quarter of the 640 px batch
+    batch = max(1, t["batch"] // 4)
     sets = [ds] + [os.path.abspath(a) for a in also]
-    data = os.path.join(ds, "yolo", "data.yaml")
-    if len(sets) > 1:
-        data = os.path.join(ds, "yolo", "data_all.yaml")
-        with open(data, "w") as f:
-            f.write("train:\n%sval:\n%snames:\n  0: part\n" % tuple(
-                "".join("  - %s\n" % os.path.join(d, "yolo", "images", sp).replace("\\", "/")
-                        for d in sets) for sp in ("train", "val")))
-    print("datasets: %s" % ", ".join(sets))
-    os.chdir(ds)                       # starting weights download here, not into the project
-    y = YOLO(model or t["model"])
-    # An absolute project folder: a relative one is put under runs/detect/ by Ultralytics.
-    y.train(data=data, imgsz=SIZE, epochs=epochs,
-            batch=t["batch"], device=0, workers=2, project=os.path.join(ds, "runs"), name="parts",
-            exist_ok=True, patience=20, fliplr=0.0, mosaic=0.5, degrees=2.0,
-            translate=0.05, scale=0.25, hsv_v=0.3, hsv_s=0.4, close_mosaic=10,
-            seed=0, deterministic=True, verbose=False, plots=False)
-    save_dir = getattr(getattr(y, "trainer", None), "save_dir", None)
-    export(ds, os.path.join(str(save_dir), "weights", "best.pt") if save_dir else None)
+    data = os.path.join(ds, "yolo") if len(sets) == 1 else _merged(ds, sets)
+    out = os.path.join(ds, "runs", "parts")
+    print("datasets: %s; batch %d, %s" % (", ".join(sets), batch, t["why"]))
+    cmd = exe + ["train", "--data", data, "--out", out, "--size", "n", "--imgsz", str(SIZE),
+                 "--epochs", str(epochs), "--batch", str(batch), "--patience", "20",
+                 "--scale", "0.25", "--fliplr", "0"]
+    if model:
+        cmd += ["--start", os.path.abspath(model)]
+    if subprocess.call(cmd) != 0:
+        raise SystemExit("training failed")
+    export(ds)
 
 
 def export(ds, best=None):
-    """The trained weights -> models/parts/parts_trained.onnx (the part finder's input)."""
+    """The trained model -> models/parts/parts_trained.onnx (the part finder's input)."""
     import shutil
-    from ultralytics import YOLO
-    best = best or os.path.join(os.path.abspath(ds), "runs", "parts", "weights", "best.pt")
+    best = best or os.path.join(os.path.abspath(ds), "runs", "parts", "best.onnx")
     if not os.path.isfile(best):
-        raise SystemExit("no trained weights at %s: run train first" % best)
-    onnx = YOLO(best).export(format="onnx", imgsz=SIZE, opset=17, dynamic=False,
-                             simplify=True, nms=False)
+        raise SystemExit("no trained model at %s: run train first" % best)
     os.makedirs(os.path.dirname(TRAINED), exist_ok=True)
-    shutil.copyfile(onnx, TRAINED)
+    shutil.copyfile(best, TRAINED)
     print("model: %s" % TRAINED)
 
 
@@ -483,7 +495,7 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=("capture", "label", "train", "export", "compare", "sweep"))
     ap.add_argument("ds")
     ap.add_argument("--also", nargs="*", default=[], help="train: more dataset folders")
-    ap.add_argument("--start", help="train: weights to start from (e.g. an earlier best.pt)")
+    ap.add_argument("--start", help="train: a model to start from (an earlier best.vfm)")
     ap.add_argument("--epochs", type=int, default=60)
     a = ap.parse_args()
     if a.cmd == "train":

@@ -135,25 +135,26 @@ arrow keys to nudge, Del to remove, wheel to zoom, space-drag to pan.
 **4 · Check dataset.** Flags thin classes and imbalance *before* you spend GPU
 hours discovering them.
 
-**5 · Export for training.** Writes a standard Ultralytics folder:
+**5 · Export for training.** Writes a standard YOLO-format folder:
 
 ```
 <model>_dataset\
   images\train\  images\val\
   labels\train\  labels\val\
   data.yaml
-  train.py          <- tuned for inspection, read the comments
+  train.bat         <- Vision on Rust, tuned for inspection
   README.txt
 ```
 
-**6 · Train on a GPU machine.**
+**6 · Train on a PC with a graphics card** (any make, 4 GB or more). Put
+Vision on Rust's `vforge.exe` (from `models\forge\`) beside `train.bat`, or
+set `VFORGE` to its path, and run:
 
 ```
-pip install ultralytics
-python train.py
+train.bat
 ```
 
-Read the mAP50 it prints at the end:
+No Python and no Ultralytics. Read the best mAP50 it prints:
 
 | mAP50 | Meaning |
 |---|---|
@@ -161,12 +162,12 @@ Read the mAP50 it prints at the end:
 | 0.85 – 0.95 | usable, expect occasional misses |
 | below 0.85 | label more images, not more epochs |
 
-The last line is the path to `best.onnx`.
+The model is `runs\best.onnx`.
 
 **7 · Deploy.** Copy `best.onnx` into `projects\<model>\models\`. Switch to
 Inspect, add **Tools → Trained models → Detect with YOLO**, draw its region, set
 *Model file* to `models/best.onnx`. No GPU needed — inference is one forward pass
-and runs 15–40 ms on CPU with yolov8n.
+and runs 15–40 ms on CPU with the small (n) network.
 
 Class names travel inside the ONNX file, so the tool discovers them itself.
 
@@ -791,7 +792,6 @@ or `CPU` by hand still decides.
 | Networks (text reading, Find parts, Trained surface, YOLO, Classify) | the processor when it has 16 threads or more and 16 GB of memory -- checks then run side by side, faster than DirectML (line PC: 1.1 s against 2.2 s per picture); else the GPU when a GPU runtime is installed and the card has 2 GB of its own or more; else the processor |
 | Text-reading models | medium on a GPU with 6 GB or more (when present); on the processor the smallest first |
 | Model teaching run with Vision on Rust | any graphics card with 4 GB or more (Vulkan): network n at batch 16 with 8 GB, fewer at once with less |
-| Training a part detector | an NVIDIA card with 4 GB or more and driver R570+ (CUDA 12.8): YOLO11 small at batch 4 with 8 GB, nano with less | (Ultralytics) |
 
 **Minimum and recommended**
 
@@ -799,32 +799,28 @@ or `CPU` by hand still decides.
 |---|---|---|
 | Everything, on the processor | Windows 10/11 64-bit, 4 cores, 8 GB | 8 cores, 16 GB (a 20 MP picture is 60 MB) |
 | Networks on the GPU | any DirectX 12 card, 2 GB of its own | 4 GB or more |
-| Training the part detector | NVIDIA, 4 GB, driver R570+ | NVIDIA, 8 GB (the line's RTX 5060) |
+| Training (Vision on Rust) | any graphics card, 4 GB (Vulkan) | 8 GB (the line's RTX 5060) |
 
-Without an NVIDIA card a part detector is trained on a PC that has one, and
-`models/parts/parts_trained.onnx` copied across.
+Without such a card a model is trained on a PC that has one and copied across.
 
 ## A part detector trained on the board (scripts/train_parts.py)
 
 The general Find parts network was never taught what a component is: on twelve
-pictures of one unmoved board it reported 243 to 257 parts. A YOLO11 detector
-is trained on the board itself, on this PC's GPU:
+pictures of one unmoved board it reported 243 to 257 parts. A detector is
+trained on the board itself with Vision on Rust, on this PC's graphics card:
 
     python scripts/train_parts.py capture local\parts_ds
     python scripts/train_parts.py label   local\parts_ds
-    C:\Users\ADMIN\vision-station-train\Scripts\python scripts/train_parts.py train local\parts_ds
+    python scripts/train_parts.py train   local\parts_ds
     python scripts/train_parts.py compare local\parts_ds
 
 *capture* takes pictures at three light levels (the camera's automatic
 exposure and gain off); *label* runs the general finder on every picture and
 keeps the parts found in at least 60 % of them, at their median box -- what
 flickers is what is trained away (242 parts on the line's board) -- and cuts
-tiles at the finder's three zooms; *train* runs Ultralytics in its own
-environment `C:\Users\ADMIN\vision-station-train` -- outside the project:
-made inside it, VS Code took it for the project's Python and the program
-would not start -- (PyTorch with CUDA 12.8; kept apart so it cannot
-disturb the application's onnxruntime-directml and OpenCV), one class, input
-1280, and exports `models/parts/parts_trained.onnx`; *compare* measures both
+tiles at the finder's three zooms; *train* runs Vision on Rust
+(`models/forge/vforge.exe`), one class, input 1280, and exports
+`models/parts/parts_trained.onnx`; *compare* measures both
 models' repeatability on fresh pictures. Find parts uses the trained model
 whenever it is there, and says which model it uses.
 
@@ -899,20 +895,16 @@ The job's menu also has *Live test on camera...*.
 
 ## The AI engine: Vision on Rust
 
-Settings > General > **AI engine** chooses what trains a job's model in a
-Model teaching run:
+A Model teaching run trains the job's model with **Vision on Rust**, this
+application's own detector. Its network, training and ONNX export are written
+in Rust on the burn library (MIT or Apache-2.0), and it is trained from scratch
+on the job's own pictures. No Ultralytics code or weights are involved, and
+there is no Python training environment to install. It runs on any graphics
+card with 4 GB or more (Vulkan), not only NVIDIA.
 
-- **Vision on Rust** (the default) is this application's own detector. Its
-  network, training and ONNX export are written in Rust on the burn library
-  (MIT or Apache-2.0), and it is trained from scratch on the job's own
-  pictures. No Ultralytics code or weights are involved, and there is no
-  Python training environment to install. It runs on any graphics card with
-  4 GB or more (Vulkan), not only NVIDIA.
-- **Ultralytics YOLO** is the earlier engine. It needs the training
-  environment (`vision-station-train`) and an NVIDIA card. The weights are
-  AGPL-3.0.
-
-When the chosen engine is not installed, the other one is used.
+Ultralytics YOLO, the earlier trainer, is gone (its code and weights are
+AGPL-3.0). A job taught by it before keeps working: its `advanced/model.onnx`
+runs as before, and its next teaching run starts Vision on Rust from scratch.
 
 *AI model size* picks Vision on Rust's network:
 
@@ -923,7 +915,7 @@ When the chosen engine is not installed, the other one is used.
 | Large | m | 4 |
 | Extra large | l | 2 |
 
-The YOLO26 sizes take the network of the same size.
+A YOLO26 size saved by an earlier version takes the network of the same size.
 
 The network looks at the teaching tiles at 640 px. Vision Station's tiles
 are 1280 px, so `model.json` stores zoom / 2 and imgsz 640, and the run reads
@@ -2257,29 +2249,14 @@ pixel-by-pixel trained tool rejected a good part rotated 3.7 degrees and exposed
 it. Regions are now always cut in the part's own coordinate space, which is the
 point of a fixture.
 
-## The stack: OpenCV, OpenVINO, Qt - trained on Colab
+## The stack: OpenCV, OpenVINO, Qt - trained with Vision on Rust
 
 **OpenCV** does every classical tool: alignment, counting, colour, defects,
 measurement, text preprocessing. **Qt** (through PySide6) is the interface.
-**OpenVINO** runs the trained models - YOLO, AI surface check, AI text
-detection - on the CPU, with onnxruntime as the fallback. Models are trained on
-**Colab**, so the line PC needs no GPU at all.
-
-### Training on Colab
-
-Open `train_on_colab.ipynb` in Colab and set the runtime to T4 GPU. It covers:
-
-1. **YOLO** from images labelled in the Label workspace: upload the exported
-   dataset zip, train, download `best.onnx`, drop it into
-   `projects/<model>/models/`. Augmentation is set for inspection -- no
-   mirroring, since a mirrored board is a different part; modest rotation;
-   strong brightness variation, because lighting drift is the usual enemy.
-2. **The text detector**, retrained for longer on a GPU than the fifteen CPU
-   minutes it shipped with.
-
-The notebook was checked here by running its GPU patch against the real
-training script end to end: every patch target matches exactly once, and the
-patched script trains and exports. It has not been run on Colab itself.
+**OpenVINO** runs the trained models - detectors, AI surface check, AI text
+detection - on the CPU, with onnxruntime as the fallback. Detectors are
+trained with **Vision on Rust** (`models/forge/vforge.exe`) on any PC with a
+graphics card, so the line PC itself needs no GPU.
 
 ### OpenVINO, and why precision defaults to accuracy
 
@@ -2851,7 +2828,6 @@ tests_package.py  tests for packages and the runtime
 run_classic.bat  the classic single window
 build_chassis_job.py  builds the seven-side chassis job from its photographs
 bench_inference.py  run on the line PC to choose runtime and precision
-train_on_colab.ipynb  trains YOLO and the text detector on a free Colab GPU
 exposure.py  clipping measurement and the automatic exposure search
 preflight.py  environment check: what is installed and what it costs you
 testdata/    a real faceplate crop used as a regression fixture

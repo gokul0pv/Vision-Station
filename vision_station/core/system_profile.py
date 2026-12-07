@@ -178,21 +178,20 @@ def plan(profile):
     cpu_first = profile.get("cores", 1) >= CPU_FIRST_THREADS and mem >= CPU_FIRST_MEMORY_GB
     device = "GPU" if gpu_ok and not cpu_first else "CPU"
 
-    nv = next((g for g in gpus if g["vendor"] == "NVIDIA"), None)
-    train = {"possible": False, "why": "", "model": None, "batch": 0, "imgsz": 1280}
-    if nv is None:
-        train["why"] = "no NVIDIA graphics card: train on a PC with one and copy the model"
-    elif nv.get("vram_gb", 0) < MIN_VRAM_TRAIN:
+    # training is Vision on Rust (models/forge/vforge.exe) on Vulkan: any
+    # make of graphics card with the memory, no CUDA driver needed
+    train = {"possible": False, "why": "", "model": None, "batch": 0, "imgsz": 640}
+    if best is None:
+        train["why"] = "no graphics card: train on a PC with one and copy the model"
+    elif best.get("vram_gb", 0) < MIN_VRAM_TRAIN:
         train["why"] = "%s has %.0f GB; training needs %.0f GB or more" % (
-            nv["name"], nv["vram_gb"], MIN_VRAM_TRAIN)
-    elif not nv.get("cuda128"):
-        train["why"] = "the NVIDIA driver (%s) is older than R570 (CUDA 12.8): update it" % (
-            nv.get("driver") or "?")
+            best["name"], best.get("vram_gb", 0), MIN_VRAM_TRAIN)
     else:
-        v = nv["vram_gb"]
-        train.update(possible=True, why="on %s (%.0f GB)" % (nv["name"], v),
-                     model="yolo11s.pt" if v >= 7.5 else "yolo11n.pt",
-                     batch=4 if v >= 7.5 else 2 if v >= 5.5 else 1)
+        v = best["vram_gb"]
+        # tiles of 640 per step for the small network ("8 GB" cards report a little under)
+        train.update(possible=True, why="on %s (%.0f GB)" % (best["name"], v),
+                     model="Vision on Rust small",
+                     batch=max(1, int(16 * min(2.0, v / 7.5))))
 
     return {
         "device": device,
@@ -224,7 +223,7 @@ def describe(profile, p=None):
     lines.append("Text-reading models: %s" % p["ocr_models"])
     t = p["train"]
     lines.append("Part detector training: %s" % (
-        "yes - %s, batch %d, %s" % (t["model"].replace(".pt", ""), t["batch"], t["why"])
+        "yes - %s, batch %d, %s" % (t["model"], t["batch"], t["why"])
         if t["possible"] else "no - " + t["why"]))
     lines += ["Note: " + w for w in p["warnings"]]
     return "\n".join(lines)
