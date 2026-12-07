@@ -172,3 +172,53 @@ def test_the_firewall_rule_is_offered_only_for_the_packaged_program(monkeypatch)
     assert firewall.should_offer() is (sys.platform == "win32")
     monkeypatch.setattr(firewall, "has_rule", lambda prog=None: True)
     assert firewall.should_offer() is False
+
+
+# ------------------------------------------------- a marking cut in pieces
+def _ocv_run(monkeypatch, lines, merged=None, single=None, expect="R15", min_conf=0.5):
+    """An Ocv check over lines the reader 'found', with what reading them
+    again as one line, and the whole region, would say."""
+    from vision_station.core.engine import Context
+    import vision_station.tools.text as mod
+    tool = T.Ocv("t", {"expect_text": expect, "min_confidence": min_conf,
+                       "roi": [0, 0, 10, 10]})
+
+    def region(t, *_a):
+        t._read_crop = np.zeros((10, 10, 3), np.uint8)
+        return lines, [], (0, 0), "test"
+    monkeypatch.setattr(mod, "read_region", region)
+    monkeypatch.setattr(E, "read_merged", lambda crop, pieces: merged)
+    monkeypatch.setattr(E, "read_single_line", lambda crop: single)
+    return tool.run(np.zeros((10, 10, 3), np.uint8), Context())
+
+
+def _piece(text, conf=0.9):
+    return dict(_line(text, [conf] * len(text)), poly=[[0, 0], [9, 0], [9, 9], [0, 9]])
+
+
+def test_a_marking_cut_in_two_is_read_again_as_one(monkeypatch):
+    # measured on a real board, one frame in six: 'R15' stacked on a part
+    r = _ocv_run(monkeypatch, [_piece("R8"), _piece("5")], merged=_piece("R15", 0.999))
+    assert r.status == "pass" and r.values["read_as_one"] == "R15"
+    # a part really printed R85 reads R85 as one line too: it fails
+    r = _ocv_run(monkeypatch, [_piece("R8"), _piece("5")], merged=_piece("R85", 0.99))
+    assert r.status == "fail"
+
+
+def test_a_marking_boxed_only_in_part_is_read_whole(monkeypatch):
+    r = _ocv_run(monkeypatch, [_piece("in")], merged=_piece("in"),
+                 single=_piece("R15", 0.999))
+    assert r.status == "pass"
+    # an unsure whole read does not pass a part
+    r = _ocv_run(monkeypatch, [_piece("in")], merged=None, single=_piece("R15", 0.4))
+    assert r.status == "fail"
+
+
+def test_pieces_joined_into_the_expected_text_must_read_so_together(monkeypatch):
+    # 'R8' + '5' joined is 'R85': a check expecting R85 passed a part printed R15
+    r = _ocv_run(monkeypatch, [_piece("R8"), _piece("5")], merged=_piece("R15", 0.999),
+                 expect="R85")
+    assert r.status == "fail" and "read together" in r.message
+    # pieces that really make the marking still pass
+    r = _ocv_run(monkeypatch, [_piece("R1"), _piece("5")], merged=_piece("R15", 0.999))
+    assert r.status == "pass"

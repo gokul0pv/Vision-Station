@@ -712,6 +712,24 @@ def read_single_line(image):
     return got[0] if got else None
 
 
+def read_merged(image, lines):
+    """The lines found, read again as ONE line: the box round all of them,
+    every way up it could be. A short marking printed across ('R15' stacked
+    on a part) can be cut in two by the detector -- 'R8' and '5' -- and each
+    piece is then read wrong; together it reads 'R15' at 0.999. None when it
+    cannot be read."""
+    if not onnx_available() or image is None or image.size == 0 or not lines:
+        return None
+    pts = np.float32([pt for ln in lines for pt in (ln.get("poly") or [])])
+    if len(pts) < 4:
+        return None
+    m = _models()
+    img = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image
+    box = _order(cv2.boxPoints(cv2.minAreaRect(pts)))
+    got = _read_lines(m, _STATE["dict"], img, [(box, 0.0)])
+    return got[0] if got else None
+
+
 # ----------------------------------------------------- PaddleOCR, directly
 def _paddle_read(img, detail):
     """The same reading through the PaddleOCR package, for an installation

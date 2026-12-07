@@ -482,6 +482,7 @@ def read_region(tool, image, ctx):
     crop, (ox, oy) = tool.crop(image, ctx)
     if crop is None or crop.size == 0:
         raise ValueError("empty region")
+    tool._read_crop = crop               # Ocv reads its pieces again as one line
     p = tool.p
     detail = str(p.get("detail", "auto") or "auto")
     lines = ocr_engine.read(crop, detail)
@@ -712,6 +713,30 @@ class Ocv(Tool):
             ok, why = matched is not None, "read '%s' does not match /%s/" % (text[:80], pattern)
         else:
             ok, why = True, ""
+        merged_read = None
+        if ok and matched is not None and len(lines) > 1 and matched == text \
+                and matched not in each and matched not in cores:
+            # Matched only by joining pieces: 'R8' + '5' made 'R85' for a part
+            # printed R15. The pieces read as one line must say the same.
+            from . import ocr_engine
+            try:
+                one = ocr_engine.read_merged(getattr(self, "_read_crop", None), lines)
+            except Exception:
+                one = None
+            if one is not None and one["confidence"] >= 0.9:
+                m2, t2 = self._judge_one(one, norm, exact, pattern)
+                if m2 is None:
+                    ok, matched, merged_read = False, None, t2
+                    why = "pieces '%s' read together as '%s', expected '%s'" % (
+                        text[:40], t2, exact or pattern)
+        if not ok and merged_read is None and (exact or pattern) and (lines or unsure):
+            # The marking may have been cut in pieces ('R8' and '5' for a
+            # stacked 'R15', about one frame in six on a real board): read
+            # once more as one line. It is still a reading -- a part printed
+            # R85 reads R85 and fails -- and must be as sure as any line.
+            matched, merged_read = self._read_as_one(lines + unsure, norm, exact, pattern)
+            if matched is not None:
+                ok, why = True, ""
         st = "pass" if ok else "fail"
         shown = matched if matched is not None else text
         g = self.roi_graphic(ctx, st, shown[:28] or "no read") + _line_graphics(lines, ox, oy, st)
@@ -719,8 +744,48 @@ class Ocv(Tool):
                           {"text": shown, "lines": [ln["text"] for ln in lines],
                            "confidence": round(conf, 3), "engine": engine,
                            "skew_deg": 0.0, "quarter_turn": _common_turn(lines or unsure),
-                           "expected": exact or pattern},
+                           "expected": exact or pattern,
+                           **({"read_as_one": merged_read} if merged_read else {})},
                           g, "" if ok else why, (time.perf_counter() - t0) * 1000)
+
+    def _read_as_one(self, pieces, norm, exact, pattern):
+        """(matched text or None, what was read) for the pieces read again as
+        one line (ocr_engine.read_merged)."""
+        from . import ocr_engine
+        crop = getattr(self, "_read_crop", None)
+        seen = None
+        # the pieces together, then the whole region: the detector may have
+        # boxed only part of the marking ('in' for the top of 'R15')
+        for how in (ocr_engine.read_merged, ocr_engine.read_single_line):
+            try:
+                one = how(crop, pieces) if how is ocr_engine.read_merged else how(crop)
+            except Exception:
+                one = None
+            if one is None:
+                continue
+            matched, t = self._judge_one(one, norm, exact, pattern)
+            if matched is not None:
+                return matched, t
+            seen = seen or t
+        return None, seen
+
+    def _judge_one(self, one, norm, exact, pattern):
+        """(matched text or None, text) for one line read as a whole."""
+        t = _fit_charset(_latin_only(one["text"]) if str(self.p.get("script", "latin")
+                                                         or "latin") != "any" else one["text"],
+                         self.p.get("charset", "") or "")
+        t = norm(t)
+        if not t or one["confidence"] < max(float(self.p.get("min_confidence", 0.5) or 0.0),
+                                            0.6):
+            return None, t or None
+        if exact:
+            same = look_alike(t) == look_alike(exact) if self.p.get("look_alike", True) \
+                else t == exact
+            return (t if same else None), t
+        try:
+            return (t if re.fullmatch(pattern, t) else None), t
+        except re.error:
+            return None, t
 
 
 def _code_variants(crop):
