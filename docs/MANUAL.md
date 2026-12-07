@@ -475,17 +475,40 @@ In a job editor, **Find parts (AI)** opens a panel beside the picture:
 On that board, with two parts painted out, exactly those two checks failed and
 the 212 others passed; 214 checks run in about 1 s (4.5 ms each).
 
-The network is Ultralytics **YOLOE-26s**, prompt-free (September 2026) -- trained
-to find "anything", so it needs no training on your boards. Its own names for
-things are meaningless on a PCB, so `make_part_model.py` cuts them out of the
-model (125x less data back from the GPU; 40 ms per 1280-pixel tile). It runs
+The network is our own one-class "part" detector, trained with **Vision on
+Rust** (no Ultralytics code or weights): FICS-PCB's 30 photographed boards plus
+the line's own boards' checked parts, 640-pixel tiles, box + score. It runs
 through onnxruntime-directml on the GPU, or the CPU with `VS_DEVICE=CPU`.
 `part_finder.py` does the rest: full-resolution tiles at three zooms so small
 and large parts are both seen, duplicates merged, a box round a group of parts
 told from one big part by which side the network is surer of, bare board and
-the fixture beside the board left out. Model file: `models/parts/parts_yoloe26s.onnx`
-(47 MB). The weights are AGPL-3.0 (Ultralytics): fine for use in-house; selling
-a product with the model inside needs Ultralytics' licence.
+the fixture beside the board left out. Model file:
+`models/parts/parts_general.onnx` (12 MB), made by `scripts/make_part_model.py`
+(the recipe and dataset tools are in `scripts/part_model/`).
+
+It replaced Ultralytics YOLOE-26s (AGPL-3.0). Measured with the area round the
+checks selected, at the default sensitivity:
+
+| Job | Checked parts | Ours | YOLOE |
+|---|---|---|---|
+| A (never trained on) | 129 | 38 in 1.8 s | 27 in 27.5 s |
+| B | 40 | 38 | 26 |
+| C | 23 | 23 | 1 |
+| D | 13 | 10 | 13 |
+| E | 16 | 1 | 2 |
+
+Ours is surer of what it finds and 15x faster, but proposes fewer kinds of
+part: on board A it left out the black inductors and the round parts.
+Those are drawn by hand, or found with *Find all like this*. A developer PC
+that still has `parts_yoloe26s.onnx` uses it only when `parts_general.onnx`
+is missing; the installer ships neither YOLOE nor the earlier YOLO11 board
+model. FICS-PCB's licence is not stated (its paper is CC BY): fine in-house;
+ask its authors before selling a product with this model.
+
+Picking the board's colour (for the bare-board test) now samples a thin ring
+round every proposed box, by hue first. Before, a whole picture with more
+black tray than board took the tray for the board, and every part on the board
+was dropped.
 
 ## Teaching: the teach picture, and what a drawn box becomes
 

@@ -59,7 +59,7 @@ dist/
 # the GPU training environment (PyTorch + Ultralytics), made by scripts/train_parts.py's instructions
 .venv-train/
 
-# YOLO base weights for training (scripts/train_parts.py downloads them)
+# YOLO base weights of the earlier Ultralytics trainer (no longer used)
 models/base/
 
 # Vision Forge trainer (built in the vision-forge repo, ~130 MB)

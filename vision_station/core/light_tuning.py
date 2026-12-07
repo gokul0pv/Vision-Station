@@ -16,7 +16,7 @@ Burnt-out white is any colour channel at white, and detail is measured on
 the strongest colour channel: one saturated colour reads only part-way to
 white in grey.
 
-AI here means the application's own networks: the YOLOE part finder
+AI here means the application's own networks: the part finder
 (core/part_finder.py) and the PP-OCR text reader (tools/ocr_engine.py). Each
 picture is shrunk to AI_SIZE for them: about four seconds a level on the GPU.
 """

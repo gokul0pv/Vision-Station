@@ -14,13 +14,18 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 WORK = os.path.join(ROOT, "build", "app")          # icon and version file from build.py
 
 
+# Ultralytics-made models (AGPL-3.0) a developer PC may still hold: the
+# application ships only its own (Find parts: parts_general.onnx)
+NOT_SHIPPED = {"parts_yoloe26s.onnx", "parts_trained.onnx"}
+
+
 def tree(src, dest, skip=("__pycache__", "results", "dataset")):
     """(file, folder-in-the-application) for every file under src."""
     out = []
     for root, dirs, files in os.walk(src):
         dirs[:] = [d for d in dirs if d not in skip]
         for f in files:
-            if f.endswith((".pyc", ".partial")):
+            if f.endswith((".pyc", ".partial")) or f in NOT_SHIPPED:
                 continue
             rel = os.path.relpath(root, src)
             out.append((os.path.join(root, f), os.path.normpath(os.path.join(dest, rel))))

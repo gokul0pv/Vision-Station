@@ -371,7 +371,7 @@ def test_found_parts_become_presence_checks_named_by_type():
 
 
 needs_model = pytest.mark.skipif(
-    not os.path.exists(os.path.join(HERE, "models", "parts", "parts_yoloe26s.onnx")),
+    not os.path.exists(os.path.join(HERE, "models", "parts", "parts_general.onnx")),
     reason="part model not installed")
 
 
@@ -653,11 +653,20 @@ def test_text_found_in_an_area_becomes_verify_text_checks(qapp, tmp_path):
         V.QuickBuild._settings = orig
 
 
-@pytest.mark.skipif(not os.path.exists(os.path.join(HERE, "models", "parts", "parts_yoloe26s.onnx")),
-                    reason="part model not installed")
-def test_a_found_part_box_can_be_moved_before_it_becomes_a_check(qapp, tmp_path):
+def test_a_found_part_box_can_be_moved_before_it_becomes_a_check(qapp, tmp_path, monkeypatch):
+    # the demo is a drawn panel, not a board: the network rightly finds no
+    # part on it, so the finder hands the window two LEDs (this tests the window)
     from PySide6.QtWidgets import QApplication
+    from vision_station.core import part_finder as pf
     from vision_station.ui import main_window as V
+    real = pf.find_parts
+
+    def fake(img, rect=None, sensitivity=0.5, progress=None, raw=None):
+        boxes = np.float32([[150, 136, 190, 176], [250, 136, 290, 176]])
+        cand = (boxes, np.float32([0.9, 0.8]))
+        return real(img, rect, sensitivity, raw=cand)
+    monkeypatch.setattr(pf, "find_parts", fake)
+    monkeypatch.setattr(pf, "available", lambda: True)
     orig = V.QuickBuild._settings
     try:
         qb, ed = _editor(tmp_path)

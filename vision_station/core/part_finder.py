@@ -1,14 +1,15 @@
 """Find parts: every component in an area, found by a neural network on the
 graphics card, so they do not have to be boxed one at a time.
 
-The network is Ultralytics YOLOE-26s in its prompt-free form (released
-September 2026): an instance-segmentation model trained to find "anything" --
-it was never told what a PCB component is, and does not need to be. Its own
-names for what it finds (from a vocabulary of 4585 everyday things) are
-meaningless on a circuit board, so the model shipped in models/parts was cut
-down to box + objectness + mask coefficients (make_part_model.py), which also
-makes it 4x faster: about 40 ms per 1280 x 1280 tile on an RTX 5060 through
-DirectML.
+The network is our own one-class "part" detector, trained with Vision on
+Rust (models/parts/parts_general.onnx, scripts/make_part_model.py) on public
+PCB pictures (FICS-PCB) and the line's own boards: 640 px tiles, box + score.
+It replaced Ultralytics YOLOE-26s (AGPL-3.0, parts_yoloe26s.onnx), which is
+still used when it is the only model there. On a line board neither was
+taught (129 checked parts, the area round them selected, default
+sensitivity): ours found 38 in 1.8 s, YOLOE 27 in 27.5 s. It is surer of
+what it finds but proposes fewer kinds of part: on that board it missed the
+black inductors and round parts YOLOE also boxed.
 
 What turns its raw boxes into a parts list:
 
@@ -38,8 +39,10 @@ import numpy as np
 
 from vision_station import paths
 
-GENERAL = paths.model("parts", "parts_yoloe26s.onnx")
-# A YOLO11 detector trained on the line's own board, on this PC's GPU
+OWN = paths.model("parts", "parts_general.onnx")
+YOLOE = paths.model("parts", "parts_yoloe26s.onnx")
+GENERAL = OWN if os.path.exists(OWN) or not os.path.exists(YOLOE) else YOLOE
+# A detector trained on the line's own board, on this PC's GPU
 # (scripts/train_parts.py): one class, input 1280, box + score -- the same
 # output this file reads from the general model. NOT the default: its labels
 # were the parts the general model found in most pictures, and the small
@@ -301,8 +304,41 @@ def board_colour(img, boxes):
     """The board's colour in Lab: the most common colour among the pixels no
     box covers. The most common, not the median: a selection that takes in
     some of the black fixture round the board must not drag the 'board'
-    colour towards black."""
+    colour towards black.
+
+    With many boxes (a whole picture) it is taken from a thin ring round each
+    box instead, every box counting alike, and by hue first (a, b), lightness
+    after: there the fixture can outnumber the board, and a board's green
+    spreads over many lightness steps (lighter in the middle) while the black
+    tray and white cages each fill one -- the tray won, every part's ring was
+    'not board', and a line board's 31 proposed checked parts all went.
+    Parts sit on the board, so the board is what is round them."""
     lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    H, W = img.shape[:2]
+    if len(boxes) >= 8:
+        rng = np.random.default_rng(0)
+        cover = np.zeros(img.shape[:2], bool)
+        for b in boxes.astype(int):
+            cover[max(0, b[1]):max(0, b[3]), max(0, b[0]):max(0, b[2])] = True
+        ring = []
+        for b in boxes.astype(int):
+            x1, y1, x2, y2 = (int(v) for v in b)
+            m = max(4, int(0.25 * min(x2 - x1, y2 - y1)))
+            X1, Y1, X2, Y2 = max(0, x1 - m), max(0, y1 - m), min(W, x2 + m), min(H, y2 + m)
+            if X2 <= X1 or Y2 <= Y1:
+                continue
+            free = ~cover[Y1:Y2, X1:X2]
+            px = lab[Y1:Y2, X1:X2][free]
+            if len(px) > 64:
+                px = px[rng.choice(len(px), 64, replace=False)]
+            ring.append(px)
+        pts = np.concatenate(ring).reshape(-1, 3) if ring else np.zeros((0, 3), np.uint8)
+        if len(pts) >= 100:
+            q = (pts[:, 1:] // 6).astype(np.int32)
+            key = q[:, 0] * 100 + q[:, 1]
+            vals, counts = np.unique(key, return_counts=True)
+            top = pts[key == vals[np.argmax(counts)]]
+            return np.median(top, axis=0).astype(np.float32), lab
     step = max(1, int(np.sqrt(img.shape[0] * img.shape[1] / 250000.0)))
     mask = np.ones(img.shape[:2], bool)
     for b in boxes.astype(int):

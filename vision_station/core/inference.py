@@ -141,7 +141,12 @@ class Model:
                     # DirectML requires both of these off.
                     opts.enable_mem_pattern = False
                     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            self._sess = ort.InferenceSession(path, opts, providers=providers)
+            # made under the same lock: a DirectML session made while another
+            # thread ran one (Find parts opened during the text reader's
+            # warm-up) crashed the process as well
+            dml = self.device == "GPU" and gpu_ort and gpu_ort[0] == "DmlExecutionProvider"
+            with _DML_LOCK if dml else contextlib.nullcontext():
+                self._sess = ort.InferenceSession(path, opts, providers=providers)
             self.providers = self._sess.get_providers()
             self._in = self._sess.get_inputs()[0].name
             if "DmlExecutionProvider" in self.providers:
