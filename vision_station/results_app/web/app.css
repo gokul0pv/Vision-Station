@@ -34,7 +34,7 @@ button { font: inherit; border: 0; cursor: pointer; }
 /* ---------------------------------------------------------------- layout */
 .app { position: fixed; inset: var(--gap); display: grid; gap: var(--gap);
   grid-template-columns: 1fr clamp(320px, 23vw, 460px);
-  grid-template-rows: auto auto 1fr clamp(88px, 13vh, 150px); }
+  grid-template-rows: auto auto 1fr clamp(64px, 8.5vh, 104px); }
 .bar { grid-column: 1 / 3; display: flex; align-items: center; gap: 16px;
   padding: clamp(10px, 1vh, 16px) clamp(14px, 1.3vw, 24px); }
 .logo { width: 34px; height: 34px; border-radius: 11px; flex: none; position: relative;
@@ -67,7 +67,7 @@ button { font: inherit; border: 0; cursor: pointer; }
 
 /* ---------------------------------------------------------------- flow strip */
 .flow { grid-column: 1 / 3; position: relative; display: flex; align-items: flex-start;
-  padding: 14px clamp(20px, 3vw, 60px) 12px; gap: 0; }
+  padding: 10px clamp(20px, 3vw, 60px) 8px; gap: 0; }
 .node { position: relative; flex: 1; display: flex; flex-direction: column; align-items: center;
   gap: 6px; cursor: default; min-width: 0; }
 .node.job { cursor: pointer; }
@@ -100,7 +100,7 @@ button { font: inherit; border: 0; cursor: pointer; }
 
 /* ---------------------------------------------------------------- picture */
 .view { display: flex; flex-direction: column; padding: clamp(12px, 1vw, 18px); min-height: 0; }
-.vh { display: flex; justify-content: space-between; align-items: baseline; padding: 0 6px 12px; }
+.vh { display: flex; justify-content: space-between; align-items: baseline; padding: 0 6px 8px; }
 .vt { font-size: clamp(16px, 1.05vw, 20px); font-weight: 650; }
 .vt b { color: var(--busy); }
 .vt .v-pass { color: var(--pass); } .vt .v-fail { color: var(--fail); }
@@ -134,8 +134,11 @@ button { font: inherit; border: 0; cursor: pointer; }
   background: linear-gradient(180deg, transparent, rgba(71,178,255,.22), transparent); opacity: 0; }
 .scan.on { opacity: 1; animation: sweep 1.6s ease-in-out infinite; }
 @keyframes sweep { from { top: -30%; } to { top: 100%; } }
-.checks { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 12px; max-height: 26%;
-  overflow: auto; }
+.checks { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 10px; max-height: 18%;
+  overflow: auto; flex: none; }
+.checks:empty { display: none; }
+.chk.allok { background: rgba(220,252,231,.85); box-shadow: inset 0 0 0 1px rgba(22,163,74,.3); }
+.chk.allok b { color: #166534; }
 .chk { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 999px;
   background: rgba(255,255,255,.75); font-size: 13px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.05);
   animation: fadeUp .45s var(--ease) both; max-width: 100%; }
@@ -209,9 +212,9 @@ button { font: inherit; border: 0; cursor: pointer; }
 
 /* ---------------------------------------------------------------- numbers */
 .kpis { grid-column: 1 / 3; display: grid; grid-template-columns: repeat(5, 1fr); gap: var(--gap); }
-.kpi { padding: clamp(12px, 1.2vw, 22px) clamp(14px, 1.4vw, 26px); display: flex; flex-direction: column;
-  justify-content: center; }
-.kpi .v { font-size: clamp(24px, 2.2vw, 42px); font-weight: 700; margin-top: 4px;
+.kpi { padding: clamp(8px, .8vw, 16px) clamp(14px, 1.4vw, 26px); display: flex; flex-direction: row;
+  align-items: baseline; justify-content: space-between; gap: 12px; }
+.kpi .v { font-size: clamp(22px, 1.9vw, 36px); font-weight: 700;
   font-variant-numeric: tabular-nums; }
 .kpi .v.ok { color: var(--pass); } .kpi .v.ng { color: var(--fail); }
 .kpi .v.bump { animation: bump .5s var(--spring); }
@@ -225,7 +228,7 @@ button { font: inherit; border: 0; cursor: pointer; }
 .welcome p { color: var(--mute); line-height: 1.55; }
 .welcome .err { color: var(--fail); margin: 12px 0 0; }
 .welcome button { margin-top: 24px; padding: 13px 26px; border-radius: 999px; font-size: 15px; font-weight: 650; }
-.toasts { position: fixed; left: calc(var(--gap) * 2.2); bottom: calc(var(--gap) * 3 + clamp(88px, 13vh, 150px));
+.toasts { position: fixed; left: calc(var(--gap) * 2.2); bottom: calc(var(--gap) * 3 + clamp(64px, 8.5vh, 104px));
   display: flex; flex-direction: column; gap: 8px; align-items: flex-start; pointer-events: none;
   max-width: 50vw; }
 .toast { max-width: 520px; padding: 11px 16px; border-radius: 14px; font-size: 13.5px;

@@ -252,8 +252,14 @@ function drawOverlay(show, im) {
 }
 
 function drawChecks(tools) {
-  // failures first: those are what the operator looks for
-  const list = [...tools].sort((a, b) => (a.status === "pass") - (b.status === "pass"));
+  // only the NG checks: the operator looks for those, and the picture gets
+  // the room the good ones took
+  const list = tools.filter((t) => t.status !== "pass");
+  if (!list.length) {
+    $("checks").innerHTML = tools.length
+      ? `<div class="chk allok"><i></i><b>All ${tools.length} checks passed</b></div>` : "";
+    return;
+  }
   $("checks").innerHTML = list.map((t, i) =>
     `<div class="chk ${t.status}" style="animation-delay:${Math.min(i, 20) * 30}ms" title="${esc(t.message)}"><i></i><b>${esc(t.id)}</b><span>${esc(t.text)}${t.ai != null ? " · AI " + t.ai.toFixed(2) : ""}</span></div>`).join("");
 }
