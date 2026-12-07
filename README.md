@@ -58,7 +58,7 @@ Every screen comes in light and dark themes that follow Windows; the [`docs/scre
 - The built-in labelling workspace exports YOLO-format datasets, trained by Vision on Rust (`vforge.exe`, our own Rust detector trainer) on any graphics card - no Python, no Ultralytics.
 - Inference runs on the CPU through OpenVINO, falling back to ONNX Runtime.
 - Text is found and read by PP-OCRv6 through ONNX Runtime - on the GPU with `onnxruntime-directml` - at any angle and in large images (`python scripts/get_ocr_models.py` fetches the models). Barcodes and DataMatrix use pyzbar and pylibdmtx, with OpenCV's readers as backup.
-- **Find parts (AI)**: a prompt-free YOLOE-26 network on the GPU proposes every component in an area of a board; you review the proposals and each kept part becomes a *Part present* check. *Find all like this* finds every copy of one part by template matching.
+- **Find parts (AI)**: our own one-class part detector (trained with Vision on Rust) on the GPU proposes every component in an area of a board; you review the proposals and each kept part becomes a *Part present* check. *Find all like this* finds every copy of one part by template matching.
 
 ## Engineering notes
 

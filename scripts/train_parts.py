@@ -1,7 +1,7 @@
 r"""Train a part detector for one board, on this PC's GPU, and measure it.
 
-The general part finder (YOLOE, models/parts/parts_yoloe26s.onnx) was never
-taught what a component is; on one unmoved board it reported 142 to 203
+The first general part finder (Ultralytics YOLOE, since replaced by
+models/parts/parts_general.onnx) was never taught what a component is; on one unmoved board it reported 142 to 203
 parts from one picture to the next. This trains a detector on the board
 itself with Vision on Rust (models/forge/vforge.exe, this application's own
 trainer), so the same part is found the same way every time.
@@ -403,7 +403,7 @@ def compare(ds, rounds=8):
     if not pics:
         pics = _shots(folder, (224,), rounds, "check")
     general, before = pf.GENERAL, pf.MODEL
-    for name, model in (("general (YOLOE)", general), ("trained here", TRAINED)):
+    for name, model in (("general", general), ("trained here", TRAINED)):
         per = [find(imio.imread(p), model) for p in pics]
         boxes, counts = consensus(per, agree=0.01)
         steady = [c for c in counts if c == len(pics)]
@@ -470,7 +470,7 @@ def sweep(ds):
         a = lt.ai_stats(im)                       # text reader once; parts redone below
         text.append(a["text"])
     before = pf.MODEL
-    for name, model in (("general (YOLOE)", pf.GENERAL), ("trained here", TRAINED)):
+    for name, model in (("general", pf.GENERAL), ("trained here", TRAINED)):
         rows = copy.deepcopy(base)
         line = []
         for r, (lv, im), tx, lab_here in zip(rows, imgs, text, labs):

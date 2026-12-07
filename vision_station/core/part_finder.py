@@ -4,8 +4,8 @@ graphics card, so they do not have to be boxed one at a time.
 The network is our own one-class "part" detector, trained with Vision on
 Rust (models/parts/parts_general.onnx, scripts/make_part_model.py) on public
 PCB pictures (FICS-PCB) and the line's own boards: 640 px tiles, box + score.
-It replaced Ultralytics YOLOE-26s (AGPL-3.0, parts_yoloe26s.onnx), which is
-still used when it is the only model there. On a line board neither had
+It replaced Ultralytics YOLOE-26s (AGPL-3.0), which is no longer used even
+when a developer PC still has it. On a line board neither had
 been taught (129 checked parts, the area round them selected, default
 sensitivity): ours found 38 in 1.8 s, YOLOE 27 in 27.5 s; once that board's
 checked parts were taught too, 88. It is surer of what it finds but proposes
@@ -41,8 +41,7 @@ import numpy as np
 from vision_station import paths
 
 OWN = paths.model("parts", "parts_general.onnx")
-YOLOE = paths.model("parts", "parts_yoloe26s.onnx")
-GENERAL = OWN if os.path.exists(OWN) or not os.path.exists(YOLOE) else YOLOE
+GENERAL = OWN
 # A detector trained on the line's own board, on this PC's GPU
 # (scripts/train_parts.py): one class, input 1280, box + score -- the same
 # output this file reads from the general model. NOT the default: its labels
@@ -94,8 +93,8 @@ def _net():
 
 
 def _size():
-    """The model's input side: 1280 for the YOLOE model, 640 for a Vision
-    on Rust one. Tiles are cut at this size (at native zoom)."""
+    """The model's input side: 640 for the general model, 1280 for a board
+    model trained at 1280. Tiles are cut at this size (at native zoom)."""
     try:
         d = _net().input_shape()[2]
         return int(d) if isinstance(d, int) and d >= 32 else SIZE
@@ -137,7 +136,7 @@ def _infer(img, max_side=MAX_SIDE):
     size = _size()
     lb, s = _letterbox(img, size)
     x = lb[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-    out = _net()(x)[0][0]                      # box 4, score, (YOLOE: 32 mask) x N
+    out = _net()(x)[0][0]                      # box 4, score x N
     score = out[4]
     keep = (score >= 0.02) & (np.maximum(out[2], out[3]) <= max_side * size)
     cx, cy, w, h = out[0, keep], out[1, keep], out[2, keep], out[3, keep]

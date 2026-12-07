@@ -501,10 +501,9 @@ Every job here had its checked parts taught. Before board A
 was taught, ours already found 38 of its 129 (YOLOE 27). Ours is surer of
 what it finds and 15x faster, but proposes only kinds of part it was taught:
 on board A it still leaves out the black inductors and round capacitors,
-which no job taught it. Those are drawn by hand, or found with *Find all like this*. A developer PC
-that still has `parts_yoloe26s.onnx` uses it only when `parts_general.onnx`
-is missing; the installer ships neither YOLOE nor the earlier YOLO11 board
-model. FICS-PCB's licence is not stated (its paper is CC BY): fine in-house;
+which no job taught it. Those are drawn by hand, or found with *Find all like this*. YOLOE is never
+used now, even on a developer PC that still has `parts_yoloe26s.onnx`; the
+installer ships neither YOLOE nor the earlier YOLO11 board model. FICS-PCB's licence is not stated (its paper is CC BY): fine in-house;
 ask its authors before selling a product with this model.
 
 Picking the board's colour (for the bare-board test) now samples a thin ring
