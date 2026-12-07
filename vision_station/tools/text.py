@@ -475,6 +475,9 @@ LEGACY_TEXT_SETTINGS = ("upscale", "denoise", "binarize", "adaptive_block", "clo
 SPECKS = ".,:;'\"`´‘’“”_-~^°"
 
 
+STRAY_CUT = 0.7          # a letter or digit read less surely than this is a stray mark
+
+
 def without_end_specks(line, specks):
     """The line with speck characters taken off its ENDS, and its confidence
     worked out again from the characters left (it is their mean). Inside the
@@ -553,7 +556,11 @@ def read_region(tool, image, ctx):
             # compared, so its own sureness counts. 'R15. 1' read 0.999 for
             # R15 and 0.35-0.66 for the speck and stray '1' after it -- 0.75
             # in all, under a 0.99 minimum, on a perfectly printed part.
-            sure_by_core and ln.get("core") and ln.get("core_confidence", 0.0) >= min_conf)
+            # Only when what it leaves off is plainly stray (STRAY_CUT): R15
+            # read with its '5' at 0.74 trims to 'R1', and that is a faint
+            # 5, not a speck -- a check expecting R1 must not pass it.
+            sure_by_core and ln.get("core") and ln.get("core_confidence", 0.0) >= min_conf
+            and ln.get("core_cut", 1.0) < STRAY_CUT)
         (kept if sure else unsure).append(ln)
     return kept, unsure, (ox, oy), ocr_engine.engine_name()
 
@@ -794,16 +801,20 @@ class Ocv(Tool):
 
     def _read_as_one(self, pieces, norm, exact, pattern):
         """(matched text or None, what was read) for the pieces read again as
-        one line (ocr_engine.read_merged)."""
+        one line (ocr_engine.read_merged): as found, grown a little along the
+        text, and the whole region. A match passes only when no reading --
+        the first or one of these -- surely says something else."""
         from . import ocr_engine
         crop = getattr(self, "_read_crop", None)
-        seen = None
+        if any(self._sure_otherwise(ln, norm, exact) for ln in pieces):
+            return None, None
         # the pieces together, then the whole region: the detector may have
         # boxed only part of the marking ('in' for the top of 'R15')
         tries = (lambda: ocr_engine.read_merged(crop, pieces),
                  lambda: ocr_engine.read_merged(crop, pieces, pad=0.35),
                  lambda: ocr_engine.read_merged(crop, pieces, pad=0.6),
                  lambda: ocr_engine.read_single_line(crop))
+        found, seen = [], None
         for how in tries:
             try:
                 one = how()
@@ -812,22 +823,31 @@ class Ocv(Tool):
             if one is None:
                 continue
             matched, t = self._judge_one(one, norm, exact, pattern)
-            if matched is not None and self._sure_throughout(one):
-                return matched, t
+            if matched is None and self._sure_otherwise(one, norm, exact):
+                return None, t
+            if matched is not None:
+                found.append((one["confidence"], matched, t))
             seen = seen or t
+        if found:
+            _c, matched, t = max(found)
+            return matched, t
         return None, seen
 
-    RESCUE_CONF = 0.9            # a reading again passes a part only when sure ...
-    RESCUE_CHAR = 0.8            # ... of every character it holds
+    SURE_LINE = 0.95             # a reading this sure, of every character, stands
 
-    def _sure_throughout(self, one):
-        """Whether a reading again is sure enough to pass a part the first
-        reading failed. Measured live: a box grown round a sideways R15
-        read '815', the 8 at 0.63, with a check expecting 815 -- while the
-        rescues it is for read 0.99 and more."""
-        one = without_end_specks(one, getattr(self, "_specks", ""))
-        cc = [c for ch, c in zip(one.get("text", ""), one.get("char_conf") or []) if ch != " "]
-        return one["confidence"] >= self.RESCUE_CONF and (not cc or min(cc) >= self.RESCUE_CHAR)
+    def _sure_otherwise(self, line, norm, exact):
+        """Whether a reading is sure and whole (SURE_LINE for each character,
+        as long as the expected text) -- one that no other reading may
+        overrule. Measured live on sideways R15s: a box grown round one read
+        '815' (the 8 at 0.63) and another 'RI' (the I at 0.35), passing
+        checks that expected 815 and R1, while the first reading or the whole
+        region said 'R15' at 0.997-0.999. The rescues are for parts whose
+        readings are all weak fragments ('un', '5', '0') but one."""
+        want = len(exact) if exact else 1
+        ln = without_end_specks(line, getattr(self, "_specks", ""))
+        cc = [c for ch, c in zip(ln["text"], ln.get("char_conf") or []) if ch != " "]
+        return (len(norm(ln["text"])) >= want and ln["confidence"] >= self.SURE_LINE
+                and (not cc or min(cc) >= self.SURE_LINE))
 
     def _speck_chars(self):
         """The speck characters (SPECKS) an expected text does not hold. A

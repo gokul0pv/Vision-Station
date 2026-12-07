@@ -276,7 +276,7 @@ def test_a_sure_marking_with_unsure_stray_marks_after_it_is_verified(monkeypatch
     assert _ocv_read(monkeypatch, read).status == "fail"
 
 
-def test_a_reading_again_passes_a_part_only_when_sure_of_every_character(monkeypatch):
+def test_a_reading_again_does_not_overrule_a_sure_first_reading(monkeypatch):
     # measured live: a grown box round a sideways R15 read '815', the 8 at 0.63
     unsure8 = _piece("815") | {"char_conf": [0.628, 0.9995, 0.9998], "confidence": 0.8758}
     r = _ocv_run(monkeypatch, [_piece("R15", 0.999)], merged=unsure8, single=None, expect="815")
@@ -284,3 +284,22 @@ def test_a_reading_again_passes_a_part_only_when_sure_of_every_character(monkeyp
     r = _ocv_run(monkeypatch, [_piece("R19") | {"char_conf": [0.99, 0.93, 0.73], "confidence": 0.88}],
                  merged=_piece("R15", 0.996), expect="R15", min_conf=0.99)
     assert r.status == "pass", r.message
+
+
+def test_a_faint_last_character_is_not_trimmed_into_a_sure_reading(monkeypatch):
+    # measured live: R15 with its 5 at 0.74 trims to a sure 'R1' -- that must
+    # not pass a check expecting R1 (the R15 part reads R15 again instead)
+    line = _piece("R15") | {"char_conf": [0.9955, 0.9975, 0.7384], "confidence": 0.9105}
+    lines = E.clean_lines([line])
+    assert lines[0].get("core") == "R1" and lines[0]["core_cut"] > T.STRAY_CUT
+    assert _ocv_read(monkeypatch, [line], expect="R1").status == "fail"
+
+
+def test_a_weak_reading_again_is_not_taken_over_a_sure_one(monkeypatch):
+    # measured live: grown box 'RI' (I at 0.35) vs whole region 'R15' at 0.997
+    weak = _piece("RI") | {"char_conf": [0.9358, 0.3501], "confidence": 0.643}
+    r = _ocv_run(monkeypatch, [_piece("R", 0.9)], merged=weak, single=_piece("R15", 0.997),
+                 expect="R1")
+    assert r.status == "fail"
+    r = _ocv_run(monkeypatch, [_piece("R", 0.9)], merged=weak, single=_piece("R15", 0.997))
+    assert r.status == "pass"

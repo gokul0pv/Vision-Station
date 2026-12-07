@@ -561,7 +561,8 @@ def core_text(line):
 
 
 def core_reading(line):
-    """(core_text, its confidence -- the mean of the characters kept) or None.
+    """(core_text, its confidence -- the mean of the characters kept, the
+    highest confidence of a letter or digit taken off) or None.
 
     The line without the characters that are probably stray marks, or
     None when there are none: unsure punctuation anywhere (a glint read as
@@ -591,7 +592,10 @@ def core_reading(line):
     out = "".join(ch for ch, _c in core).strip()
     if not sure or min(sure) < TRIM_CORE_ABOVE or out == text.strip():
         return None
-    return out, round(float(np.mean(sure)), 4)
+    # the surest letter or digit taken off: a stray mark is read unsurely,
+    # a faint real character (the '5' of R15 at 0.74) less so
+    cut = max([c for ch, c in keep[:lo] + keep[hi:] if ch.isalnum()] or [0.0])
+    return out, round(float(np.mean(sure)), 4), round(float(cut), 4)
 
 
 def clean_lines(lines):
@@ -602,7 +606,7 @@ def clean_lines(lines):
     read line of three or more characters; with none, nothing is dropped."""
     def with_core(l):
         got = core_reading(l)
-        return dict(l, core=got[0], core_confidence=got[1]) if got else l
+        return dict(l, core=got[0], core_confidence=got[1], core_cut=got[2]) if got else l
     lines = [with_core(l) for l in lines]
     main = [l for l in lines if len(l["text"].replace(" ", "")) >= 3]
     if not main:
