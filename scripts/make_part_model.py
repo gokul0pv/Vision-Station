@@ -18,9 +18,11 @@ The recipe (scripts/part_model/):
   4. Train and export (this script):
          python scripts/make_part_model.py D:\findparts\parts_mix [--start earlier.vfm]
 
-Trained 2026-12-07: FICS (30 boards) + four line jobs, n at 640, 16 passes
-from scratch then 15 with the line jobs and stronger colour changes. A fifth
-line job held out (129 checked parts, pale board) is the test.
+Trained 2026-12-07 in three rounds, each started from the one before: FICS
+(30 boards) + two line jobs, n at 640, 16 passes from scratch; + two more line
+jobs and stronger colour changes, 15 passes; + a fifth line job (129 checked
+parts, pale board), 12 passes. Round two was measured on that fifth job
+before it was taught: 38 of 129 found (YOLOE 27); after round three, 88.
 
 The FICS dataset's licence is not stated (its paper is CC BY): fine for use
 in-house; ask its authors before shipping a product with this model.

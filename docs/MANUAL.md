@@ -491,15 +491,17 @@ checks selected, at the default sensitivity:
 
 | Job | Checked parts | Ours | YOLOE |
 |---|---|---|---|
-| A (never trained on) | 129 | 38 in 1.8 s | 27 in 27.5 s |
+| A | 129 | 88 in 1.9 s | 27 in 27.5 s |
 | B | 40 | 38 | 26 |
 | C | 23 | 23 | 1 |
 | D | 13 | 10 | 13 |
-| E | 16 | 1 | 2 |
+| E | 16 | 3 | 2 |
 
-Ours is surer of what it finds and 15x faster, but proposes fewer kinds of
-part: on board A it left out the black inductors and the round parts.
-Those are drawn by hand, or found with *Find all like this*. A developer PC
+Every job here had its checked parts taught. Before board A
+was taught, ours already found 38 of its 129 (YOLOE 27). Ours is surer of
+what it finds and 15x faster, but proposes only kinds of part it was taught:
+on board A it still leaves out the black inductors and round capacitors,
+which no job taught it. Those are drawn by hand, or found with *Find all like this*. A developer PC
 that still has `parts_yoloe26s.onnx` uses it only when `parts_general.onnx`
 is missing; the installer ships neither YOLOE nor the earlier YOLO11 board
 model. FICS-PCB's licence is not stated (its paper is CC BY): fine in-house;

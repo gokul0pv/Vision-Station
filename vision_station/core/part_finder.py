@@ -5,11 +5,12 @@ The network is our own one-class "part" detector, trained with Vision on
 Rust (models/parts/parts_general.onnx, scripts/make_part_model.py) on public
 PCB pictures (FICS-PCB) and the line's own boards: 640 px tiles, box + score.
 It replaced Ultralytics YOLOE-26s (AGPL-3.0, parts_yoloe26s.onnx), which is
-still used when it is the only model there. On a line board neither was
-taught (129 checked parts, the area round them selected, default
-sensitivity): ours found 38 in 1.8 s, YOLOE 27 in 27.5 s. It is surer of
-what it finds but proposes fewer kinds of part: on that board it missed the
-black inductors and round parts YOLOE also boxed.
+still used when it is the only model there. On a line board neither had
+been taught (129 checked parts, the area round them selected, default
+sensitivity): ours found 38 in 1.8 s, YOLOE 27 in 27.5 s; once that board's
+checked parts were taught too, 88. It is surer of what it finds but proposes
+only kinds of part it was taught: it misses the black inductors and round
+capacitors YOLOE also boxed.
 
 What turns its raw boxes into a parts list:
 
