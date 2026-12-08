@@ -49,7 +49,7 @@ LEVELS = (32, 64, 96, 128, 160, 176, 192, 224, 255)
 PER_LEVEL = 4
 TOO_DARK = 0.03                 # mean grey below which a picture teaches nothing
 AGREE = 0.6                     # share of pictures a part must be found in
-ZOOMS = (2.0, 1.0, 0.6)         # as core/part_finder.ZOOMS
+ZOOMS = (2.0, 1.0, 0.6)         # as core/part_finder.TRAINED_ZOOMS
 SIZE = 1280
 TRAINED = os.path.join(HERE, "models", "parts", "parts_trained.onnx")
 

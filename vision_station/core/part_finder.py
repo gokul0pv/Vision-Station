@@ -161,31 +161,45 @@ def _starts(n, tile, overlap):
     return sorted(set(out))
 
 
-ZOOMS = (2.0, 1.0, 0.6)   # tile passes: magnified for small parts, native, reduced for big ones
+# Tile passes: magnified for small parts, native, reduced for big ones. The
+# own model learned parts at about half size (teaching tiles are zoomed 0.5),
+# so mid-sized parts score best reduced: a row of dark moulded parts 47x74 px
+# scored 0.00 at native size and 0.95 at about 0.6. The 0.4 pass added 8
+# checked parts over three line jobs (areas round their checks), lost none.
+ZOOMS = (2.0, 1.0, 0.6, 0.4)
+TRAINED_ZOOMS = (2.0, 1.0, 0.6)   # a board model is cut at these (scripts/train_parts.py)
 
 
-def candidates(img, conf=0.10, progress=None, zooms=ZOOMS):
+def _zooms():
+    return TRAINED_ZOOMS if _is_trained() else ZOOMS
+
+
+def candidates(img, conf=0.10, progress=None, zooms=None):
     """Every box the network proposes in img, from tiles at each zoom (2 =
     magnified twice, for parts of a few dozen pixels) and a whole-image
-    pass, before any of the clean-up. (boxes, scores)."""
+    pass, before any of the clean-up. (boxes, scores).
+
+    Each tile is shown at exactly its pass's zoom, also when img is smaller
+    than a tile: fitting a small area to the input instead showed the 0.6
+    pass at 0.75 (or magnified it), and the parts that pass is for went."""
     h, w = img.shape[:2]
     all_b, all_s = [], []
     tiles = []
     size = _size()
+    zooms = zooms or _zooms()
     for z in zooms:
         src = int(round(size / z))
         ov = int(round(OVERLAP * size / SIZE / z))
         if z <= 1.0 or max(h, w) > src * 0.75:
-            tiles += [(x, y, src) for y in _starts(h, src, ov) for x in _starts(w, src, ov)]
+            tiles += [(x, y, src, z) for y in _starts(h, src, ov) for x in _starts(w, src, ov)]
     passes = len(tiles) + (1 if max(h, w) > size else 0)
     done = 0
-    for x0, y0, src in tiles:
+    for x0, y0, src, z in tiles:
         tile = img[y0:y0 + src, x0:x0 + src]
         th, tw = tile.shape[:2]
-        z = size / float(max(th, tw)) if max(th, tw) < size else 1.0
-        if z > 1.0:
-            tile = cv2.resize(tile, (int(round(tw * z)), int(round(th * z))),
-                              interpolation=cv2.INTER_CUBIC)
+        if z != 1.0:
+            tile = cv2.resize(tile, (max(1, int(round(tw * z))), max(1, int(round(th * z)))),
+                              interpolation=cv2.INTER_CUBIC if z > 1.0 else cv2.INTER_AREA)
         b, s = _infer(tile)
         b = b / z
         k = s >= conf
@@ -501,10 +515,15 @@ def _area_from_whole(image, rect, progress=None):
         _WHOLE.clear()
         _WHOLE["raw"] = candidates(img, conf=0.05, progress=progress)
         _WHOLE["key"] = key
-    b, s = _WHOLE["raw"]
+    return _inside(*_WHOLE["raw"], rect)
+
+
+def _inside(b, s, rect):
+    """Boxes (image coordinates) with at least 80 % inside rect, moved into
+    the area's coordinates and clipped to it."""
+    rx, ry, rw, rh = rect
     if not len(b):
         return b, s
-    # inside the area: at least 80 % of the box, in the crop's coordinates
     ix = np.clip(np.minimum(b[:, 2], rx + rw) - np.maximum(b[:, 0], rx), 0, None)
     iy = np.clip(np.minimum(b[:, 3], ry + rh) - np.maximum(b[:, 1], ry), 0, None)
     k = ix * iy >= 0.8 * _area(b)
@@ -512,6 +531,25 @@ def _area_from_whole(image, rect, progress=None):
     out[:, [0, 2]] = np.clip(out[:, [0, 2]], 0, rw)
     out[:, [1, 3]] = np.clip(out[:, [1, 3]], 0, rh)
     return out, s[k]
+
+
+def _area_with_context(image, rect, progress=None):
+    """Candidates for an area seen with the board round it: the area is
+    grown (centred, kept inside the picture) to the coarsest tile's source
+    size, so every zoom sees it as it would in a whole picture. A thin strip
+    selected over a row of 16 dark moulded parts found 3 of them on its own and
+    all 16 grown."""
+    rx, ry, rw, rh = rect
+    H, W = image.shape[:2]
+    m = int(round(_size() / min(_zooms())))
+    ew, eh = min(W, max(rw, m)), min(H, max(rh, m))
+    ex = int(min(max(0, rx - (ew - rw) // 2), W - ew))
+    ey = int(min(max(0, ry - (eh - rh) // 2), H - eh))
+    crop = image[ey:ey + eh, ex:ex + ew]
+    if crop.ndim == 2:
+        crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+    b, s = candidates(crop, conf=0.05, progress=progress)
+    return _inside(b + np.float32([ex, ey, ex, ey]), s, rect)
 
 
 def find_parts(image, rect=None, sensitivity=0.5, progress=None, raw=None):
@@ -538,6 +576,8 @@ def find_parts(image, rect=None, sensitivity=0.5, progress=None, raw=None):
     if raw is None:
         if rect is not None and _is_trained():
             raw = _area_from_whole(image, (rx, ry, rw, rh), progress)
+        elif rect is not None:
+            raw = _area_with_context(image, (rx, ry, rw, rh), progress)
         else:
             raw = candidates(crop, conf=0.05, progress=progress)
     boxes, scores = raw

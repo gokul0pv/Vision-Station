@@ -412,6 +412,31 @@ def test_the_network_finds_parts_on_a_synthetic_board(monkeypatch):
     assert len(r2["parts"]) <= len(r["parts"])
 
 
+def test_every_tile_is_shown_at_its_pass_zoom_and_an_area_gets_context(monkeypatch):
+    # a small area used to be fitted to the input: its 0.6 pass ran at 0.75
+    # (or magnified), and parts the model sees only reduced were lost
+    from vision_station.core import part_finder as pf
+    seen = []
+
+    def fake_infer(tile, max_side=pf.MAX_SIDE):
+        seen.append(tile.shape[:2])
+        return np.zeros((0, 4), np.float32), np.zeros(0, np.float32)
+
+    monkeypatch.setattr(pf, "_infer", fake_infer)
+    monkeypatch.setattr(pf, "_size", lambda: 640)
+    pf.candidates(np.zeros((222, 856, 3), np.uint8), zooms=(0.6,))
+    assert seen[0] == (133, 514)                      # 222 x 856 at 0.6 (then the whole pass)
+    # an area is looked at with the board round it, its finds kept
+    grown = []
+    monkeypatch.setattr(pf, "candidates",
+                        lambda img, conf=0.1, progress=None: (grown.append(img.shape[:2]) or (
+                            np.float32([[900, 700, 950, 770], [10, 10, 60, 80]]), np.float32([0.9, 0.9]))))
+    b, s = pf._area_with_context(np.zeros((3000, 4000, 3), np.uint8), (1500, 1300, 856, 222))
+    side = int(round(640 / min(pf.ZOOMS)))
+    assert grown == [(side, side)]
+    assert len(b) == 1 and 0 <= b[0][0] < 856 and 0 <= b[0][1] < 222
+
+
 @pytest.fixture(scope="module")
 def qapp():
     from PySide6.QtWidgets import QApplication
