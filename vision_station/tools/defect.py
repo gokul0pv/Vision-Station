@@ -44,6 +44,19 @@ class DefectDiff(Tool):
         cw, ch = min(cw, w - x), min(ch, h - y)
         a = cv2.cvtColor(ref[y:y + ch, x:x + cw], cv2.COLOR_BGR2GRAY)
         b = cv2.cvtColor(image[y:y + ch, x:x + cw], cv2.COLOR_BGR2GRAY)
+        # Follow the part: a part placed a few pixels off is not a defect,
+        # but compared in place every edge of it lit up as one. The good
+        # part is looked for within search_pad pixels and compared there.
+        pad = int(self.p.get("search_pad", 0) or 0)
+        if pad > 0 and min(cw, ch) >= 8:
+            sx0, sy0 = max(0, x - pad), max(0, y - pad)
+            sx1, sy1 = min(w, x + cw + pad), min(h, y + ch + pad)
+            near = cv2.cvtColor(image[sy0:sy1, sx0:sx1], cv2.COLOR_BGR2GRAY)
+            if near.shape[0] > ch and near.shape[1] > cw and float(a.std()) > 1.0:
+                r = cv2.matchTemplate(near, a, cv2.TM_CCOEFF_NORMED)
+                _mn, _mx, _ml, (mx, my) = cv2.minMaxLoc(r)
+                x, y = sx0 + mx, sy0 + my
+                b = near[my:my + ch, mx:mx + cw]
 
         # Illumination normalisation — without this, a brighter bulb reads as a
         # defect across the whole part.

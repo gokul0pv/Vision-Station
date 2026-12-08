@@ -1533,7 +1533,7 @@ def test_live_camera_shows_the_picture_sets_exposure_and_lets_go(qb):
         from vision_station.ui.live_view import saved_settings
         assert saved_settings(qb._settings(), 0).exposure_ms == 20.0
         assert saved_settings(vp_app.camera_settings_store(), 0).exposure_ms == 20.0
-        w.angle.setValue(-35)
+        w._apply_angle(-35)                         # (no slider: Settings > Camera)
         assert saved_settings(qb._settings(), 0).rotation == 356.5
         before = scene.shape
         t0 = _t.time()

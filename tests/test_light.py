@@ -306,6 +306,8 @@ def test_a_run_lights_the_camera_picture_only(qb, qapp, monkeypatch):
         return ref.copy()
     monkeypatch.setattr(src, "grab", grab)
     src.mode = "camera"
+    # a job with its own level (one without is matched first: its own test)
+    qb.station.projects[pid].spec["light_level"] = 9
     assert qb.station.run_once(gate=False)
     qb.station.wait(60)
     assert seen == [True], "the light was not on while the camera's picture was taken"
@@ -337,25 +339,24 @@ def test_the_light_page_round_trips_and_switches(qb, qapp):
     page = dlg.lightPage
     page.enabled.setChecked(True)
     page.port.setEditText("COM7")
-    page.alwaysOn.setChecked(False)
-    page.setBright.setChecked(True)
-    page.sliders[0].setValue(77)
-    assert page.levels[0].value() == 77, "slider and box out of step"
-    page.levels[0].setValue(88)
-    assert page.sliders[0].value() == 88
+    page.whenPicture.setChecked(True)
+    assert not page.alwaysOn.isChecked()
+    page.level.setValue(88)
     assert page.test(True) and dev.on[1]
-    _pump(qapp, 0.3)                                      # the light follows the slider
+    _pump(qapp, 0.3)                                      # the light follows the number
     assert dev.level[1] == 88
     assert page.test(False) and not dev.on[1]
-    assert page.read() == {1: 88}
     page.auto.setChecked(True)
     dlg._ok()
     from vision_station.hardware import light
     saved = light.load(qb._settings())
     assert saved["port"] == "COM7" and saved["auto"] and not saved["always_on"]
     assert saved["brightness"][0] == 88 and saved["set_brightness"]
+    assert saved["target"] == "reference"
     assert not dev.on[1], "Done did not put the rule back in charge"
-    assert not page._level_rows[1].isVisible() or page.channels.value() > 1
+    # the simple page: no sliders, no per-channel rows
+    from PySide6.QtWidgets import QSlider
+    assert not page.findChildren(QSlider)
 
 
 def test_the_light_waits_before_and_stays_on_after_the_picture(qb, qapp, monkeypatch):
@@ -715,3 +716,51 @@ def test_settings_applied_keep_what_is_owed(qb, qapp):
     dlg._ok()
     saved = light.load(qb._settings())
     assert saved["in_use"] and saved["home_levels"] == {"1": 0}, saved
+
+
+def test_a_camera_picture_carries_its_light_level(tmp_path):
+    from vision_station.core import imio
+    dev = FakeController(level=0)
+    lt = _light(dev, always_on=True)
+    lt.send_level(37)
+    assert L.level_now() == 37
+    img = (np.random.rand(40, 50, 3) * 255).astype(np.uint8)
+    for ext in ("png", "jpg"):
+        p = str(tmp_path / ("cam." + ext))
+        assert imio.imwrite(p, img, info=imio.light_info())
+        assert imio.read_info(p) == {"light_level": 37}
+        assert imio.imread(p).shape == img.shape
+    plain = str(tmp_path / "plain.png")
+    imio.imwrite(plain, img)
+    assert imio.read_info(plain) == {}
+
+
+def test_a_reference_with_no_level_is_matched_by_the_camera():
+    dev = FakeController(level=0)
+    lt = _light(dev, always_on=False)
+    lv = lt.match_reference(_picture(0.30), Scene(dev).grab)
+    assert lv and lv > 0
+    assert dev.level[1] == lv, "not left at the level found"
+    grey = 0.01 + 0.0012 * lv                             # what Scene shows at that level
+    assert abs(grey - 0.30) < 0.03, "the camera picture is not as bright as the reference"
+    assert not dev.on[1], "the light was left on after matching"
+
+
+def test_a_job_without_a_level_gets_one_before_its_picture(qb, qapp, monkeypatch):
+    dev = FakeController(level=0)
+    lt = qb.station.light
+    lt._opener = opener_for(dev)
+    qb.apply_light({"enabled": True, "port": "COM7", "always_on": False,
+                    "on_before_ms": 0, "off_after_ms": 0}, save=False)
+    pid = qb.station.jobs[0]["pid"]
+    p = qb.station.projects[pid]
+    src = qb.station.sources[pid]
+    p.spec.pop("light_level", None)
+    monkeypatch.setattr(src, "uses_camera", lambda: True)
+    scene = Scene(dev)
+    monkeypatch.setattr(src, "grab", scene.grab)
+    lv = qb.station.ensure_light_level(pid)
+    assert lv and p.spec["light_level"] == lv
+    import json
+    assert json.load(open(p.path, encoding="utf-8"))["light_level"] == lv, "not kept"
+    assert qb.station.ensure_light_level(pid) == lv, "matched again"

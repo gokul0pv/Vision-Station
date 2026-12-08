@@ -64,3 +64,4 @@ models/base/
 
 # Vision Forge trainer (built in the vision-forge repo, ~130 MB)
 models/forge/
+part_library/

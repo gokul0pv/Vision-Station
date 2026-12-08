@@ -35,9 +35,38 @@ being exposed at the moment of switching is half lit. A Run waits for three
 fresh frames after it starts, so switching on just before the grab is enough.
 """
 import atexit
+import os
 import threading
 import time
 from functools import reduce
+
+# The application's light (the last Light made): pictures saved from the
+# camera are tagged with the level it gave them (level_now).
+_APP = None
+
+
+def level_now():
+    """The brightness the light is giving the camera now (channel 1), or
+    None when it is not under control or not on."""
+    a = _APP
+    if a is None or not a.enabled or a.is_on is not True or a.sent_level is None:
+        return None
+    return int(a.sent_level)
+
+
+def log(msg):
+    """One line to logs/light.log (kept under 1 MB): the exe has no console,
+    and the light's failures and levels were seen nowhere."""
+    try:
+        from vision_station import paths
+        os.makedirs(paths.LOGS, exist_ok=True)
+        f = os.path.join(paths.LOGS, "light.log")
+        if os.path.exists(f) and os.path.getsize(f) > 1_000_000:
+            os.replace(f, f + ".1")
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
 
 BAUD = 9600
 CHANNELS_MAX = 4
@@ -350,6 +379,8 @@ class Light:
         self.on_change = []           # told (is_on, error) after every change
         self.on_level = []            # told the new brightness when it is changed
         atexit.register(self.shutdown)
+        global _APP
+        _APP = self
 
     # -- settings ------------------------------------------------------------
     @property
@@ -430,6 +461,9 @@ class Light:
             self._take_home(now)
         self.ctl = c
         self.error = ""
+        if self.sent_level is None and now:
+            self.sent_level = int(now.get(1, next(iter(now.values()))))
+        log("connected on %s, brightness %s" % (self.cfg.get("port"), now))
         return True
 
     def _take_home(self, now):
@@ -458,6 +492,7 @@ class Light:
         self.is_on = None
         self.sent_level = None
         print("[light] %s" % self.error)
+        log("ERROR %s" % self.error)
 
     def _apply_brightness(self):
         if not self.cfg.get("set_brightness"):
@@ -491,6 +526,11 @@ class Light:
                 (self.ctl.on if want else self.ctl.off)(ch)
             if want and self.is_on is not True:
                 self.on_since = time.perf_counter()
+            if want != self.is_on:
+                log("%s (for %s), brightness %s" % ("on" if want else "off",
+                                                    ", ".join(sorted(self.holders)) or
+                                                    ("always on" if want else "-"),
+                                                    self.sent_level))
             self.is_on = want
             self.error = ""
         except LightError as e:
@@ -572,7 +612,30 @@ class Light:
             return None
         if lv != self.sent_level:
             self.send_level(lv)
+            log("job %s at level %d" % (pid, lv))
         return lv
+
+    def match_reference(self, reference, grab, progress=None, stop=None):
+        """The level at which the camera's picture is as bright as the
+        reference picture -- for a job whose reference was a file with no
+        light level on it: a teach run and the runs were otherwise taken at
+        whatever the controller had (0 here, so the light looked off). The
+        light is held on meanwhile and left at the level found; None when
+        the light is not under control."""
+        if not self.enabled or reference is None:
+            return None
+        self.hold("match")
+        try:
+            self.settle()
+            cfg = dict(self.cfg, target="reference")
+            lv, mean, clipped, tries = auto_level(
+                self.send_level, grab, target_of(cfg, reference), clip_limit(cfg, reference),
+                progress=progress, stop=stop)
+            log("matched the reference: level %d (grey %.2f, burnt out %.3f, %d tries)" % (
+                lv, mean, clipped, len(tries)))
+            return int(lv)
+        finally:
+            self.release("match")
 
     def forget_job(self, pid):
         """A new teach picture: Keep adjusted starts again from its level."""

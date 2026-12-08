@@ -41,7 +41,8 @@ PALETTE = ["#00B3FF", "#FF9F1C", "#2EC4B6", "#E71D73", "#9B5DE5", "#F15BB5", "#0
 TEXT_COLOUR = "#1F6FFF"
 DROPPED = QColor(150, 150, 150)
 
-MODES = [("parts", "Parts  →  Part present checks"),
+MODES = [("inspect", "Parts + their text + damage  →  all three checks per part"),
+         ("parts", "Parts  →  Part present checks"),
          ("ocv", "Text  →  Verify text checks (OCV)"),
          ("ocr", "Text  →  Read text checks (OCR)")]
 
@@ -285,6 +286,7 @@ class PartFinderPanel(QDialog):
         self.area = None                    # [x, y, w, h] or None = whole picture
         self.area_angle = 0.0               # the area's turn, degrees about its centre
         self.raw = None                     # network candidates for the area (parts)
+        self.text_lines = []                # "inspect": text read in the area
         self.parts = []                     # [{"box", "score", "type", "text"?}]
         self.dropped = set()                # indices the user dropped
         self.off_types = set()
@@ -369,13 +371,20 @@ class PartFinderPanel(QDialog):
                                 "found, turned or not - for rows of identical parts")
         self.match = QSlider(Qt.Horizontal)
         self.match.setRange(40, 95)
-        self.match.setValue(60)
+        self.match.setValue(75)           # a row of 5 MOSFETs: 0.70-0.80 all 5; 0.60 two extra; 0.95 two
         self.match.setToolTip("How alike a copy must be (correlation)")
-        self.matchValue = QLabel("0.60")
+        self.matchValue = QLabel("0.75")
 
         from PySide6.QtWidgets import QCheckBox
         self.seated = QCheckBox("Also check each part sits right (lifted, tilted parts fail)")
         self.seated.setChecked(True)
+        self.anyAngle = QCheckBox("Parts at any angle")
+        self.anyAngle.setChecked(True)
+        self.anyAngle.setToolTip(
+            "Also look for parts turned on the board (or a board placed at an angle): the "
+            "picture is searched turned every 22.5 degrees as well. About 2-3 times slower. "
+            "Turning the area to match the parts always works, ticked or not.")
+        self.anyAngle.toggled.connect(lambda _v: self._invalidate_search())
         self.seated.setToolTip(
             "Part present alone only asks whether a part is there - a lifted or tilted part "
             "is. Ticked, each check also fails a part found away from its place or looking "
@@ -414,6 +423,7 @@ class PartFinderPanel(QDialog):
         r.addWidget(QLabel("Sensitivity"))
         r.addWidget(self.sens, 1)
         r.addWidget(self.sensValue)
+        r.addWidget(self.anyAngle)
         lay.addWidget(self.sensRow)
         lay.addWidget(self.table, 1)
         self.confRow = QWidget()
@@ -487,11 +497,12 @@ class PartFinderPanel(QDialog):
             self.modeBox.blockSignals(True)
             self.modeBox.setCurrentIndex(i)
             self.modeBox.blockSignals(False)
-        self.findBtn.setText("Find text" if self.text_mode else "Find parts")
+        self.findBtn.setText("Find text" if self.text_mode else
+                             "Find parts and their text" if mode == "inspect" else "Find parts")
         self.sensRow.setVisible(not self.text_mode)
         self.likeRow.setVisible(not self.text_mode)
         self.seated.setVisible(not self.text_mode)
-        self.confRow.setVisible(self.text_mode)
+        self.confRow.setVisible(self.text_mode or mode == "inspect")
         if self.text_mode:
             self.table.setHorizontalHeaderLabels(
                 ["Keep", "Text it must read" if mode == "ocv" else "Must contain (clear: any)",
@@ -594,6 +605,9 @@ class PartFinderPanel(QDialog):
         self.status.setText("Reading text..." if text else "Finding parts...")
         img, area, back = self._search_view() if example is None else (self.image, self.area, None)
         angle = self.area_angle
+        full, full_area = self.image, self.area
+        any_angle = self.anyAngle.isChecked()
+        inspect = self.mode == "inspect"
         threshold = self.match.value() / 100.0
         self.likeBtn.setEnabled(False)
         if example is not None:
@@ -612,10 +626,21 @@ class PartFinderPanel(QDialog):
                     job["result"] = pf.find_similar(img, example, area, threshold,
                                                     area_angle=angle,
                                                     cancelled=lambda: job.get("cancelled", False))
-                else:
-                    r = (pf.find_text(img, area, progress=progress) if text else
-                         pf.find_parts(img, area, sens, progress=progress))
+                elif text:
+                    r = pf.find_text(img, area, progress=progress)
                     r["parts"] = [back(p) for p in r["parts"]]
+                    job["result"] = r
+                else:
+                    # parts are searched in the picture as it is (and turned
+                    # copies): a turned copy of the area alone showed the
+                    # network turned parts, and it found none
+                    r = pf.find_parts_turned(full, full_area, angle, sens, any_angle,
+                                             progress=progress,
+                                             cancelled=lambda: job.get("cancelled", False))
+                    if inspect:
+                        t = pf.find_text(img, area)
+                        r["text_lines"] = [back(p) for p in t["parts"]]
+                        r["ms"] += t["ms"]
                     job["result"] = r
             except Exception as e:
                 job["error"] = e
@@ -660,6 +685,7 @@ class PartFinderPanel(QDialog):
             self._show_similar(r)
             return
         self.raw = r.get("candidates")
+        self.text_lines = r.get("text_lines") or []
         self.thresholds = {}                    # new types: thresholds start afresh
         self._show(r)
 
@@ -671,13 +697,18 @@ class PartFinderPanel(QDialog):
     def _apply_filter(self):
         if self.raw is None or self.image is None or self.text_mode:
             return
-        img, area, back = self._search_view()
-        r = pf.find_parts(img, area, self.sens.value() / 100.0, raw=self.raw)
-        r["parts"] = [back(p) for p in r["parts"]]
+        r = pf.find_parts_turned(self.image, self.area, self.area_angle,
+                                 self.sens.value() / 100.0, self.anyAngle.isChecked(),
+                                 raw=self.raw)
         self._show(r)
 
     def _show(self, r):
         self.parts = list(r["parts"])
+        if not self.text_mode:
+            # kinds remembered in the parts library come named as they were kept
+            self.names = {t: n for t, n in (r.get("names") or {}).items() if n}
+        if self.mode == "inspect":
+            pf.attach_text(self.parts, getattr(self, "text_lines", []))
         self.dropped = set()
         self.off_types = set()
         if self.text_mode:
@@ -694,9 +725,14 @@ class PartFinderPanel(QDialog):
                     len(self.parts), "" if len(self.parts) == 1 else "s", r["ms"] / 1000.0,
                     r["device"]) if self.parts else "No text found in the area.")
         else:
-            self.status.setText("%d parts of %d types in %.1f s (%s). Click a box to drop it; "
+            marks = sum(1 for p in self.parts if p.get("text_lines"))
+            self.status.setText("%d parts of %d types in %.1f s (%s)%s. Click a box to drop it; "
                                 "drag it to move or resize; click a type's row to drop all of them."
-                                % (len(self.parts), r["types"], r["ms"] / 1000.0, r["device"]))
+                                % (len(self.parts), r["types"], r["ms"] / 1000.0, r["device"],
+                                   (("; %d found by their look" % r["extra"])
+                                    if r.get("extra") else "") +
+                                   (("; %d carry a marking to verify" % marks)
+                                    if self.mode == "inspect" else "")))
 
     def find_like(self, roi):
         if self.image is None or not roi or self.text_mode:
@@ -809,7 +845,10 @@ class PartFinderPanel(QDialog):
                              angle=p.get("angle", 0.0))
             what = ("%s  -  %s" % (p.get("text", ""), "confidence %.2f" % p.get("score", 0))
                     if self.text_mode else
-                    "%s  -  confidence %.2f" % (self.type_label(p["type"]), p["score"]))
+                    "%s  -  confidence %.2f%s" % (
+                        self.type_label(p["type"]), p["score"],
+                        "".join("\nreads: %s" % ln.get("text", "")
+                                for ln in p.get("text_lines") or [])))
             it.setToolTip(what + "\nclick to keep or drop it; drag to move; drag an edge "
                                  "to resize; drag just outside a corner to turn it")
             self.canvas.sc.addItem(it)
@@ -1007,6 +1046,18 @@ class PartFinderPanel(QDialog):
             new = pf.text_tools(items, self.mode, ids, image_size=(w, h),
                                 min_confidence=self.textConf.value())
             what = "Verify text" if self.mode == "ocv" else "Read text"
+        elif self.mode == "inspect":
+            names = {t: n for t, n in self.names.items() if n}
+            new = pf.inspect_tools([self.parts[i] for i in kept_idx], names, ids,
+                                   image_size=(w, h), thresholds=self.thresholds,
+                                   seated=self.seated.isChecked(),
+                                   text_confidence=self.textConf.value(),
+                                   image=self.image)
+            kinds = {"presence": 0, "defect_diff": 0, "ocv": 0}
+            for t in new:
+                kinds[t["type"]] = kinds.get(t["type"], 0) + 1
+            what = "(%d Part present, %d Dents and scratches, %d Verify text)" % (
+                kinds["presence"], kinds["defect_diff"], kinds["ocv"])
         else:
             names = {t: n for t, n in self.names.items() if n}
             new = pf.presence_tools([self.parts[i] for i in kept_idx], names, ids,
@@ -1015,6 +1066,15 @@ class PartFinderPanel(QDialog):
             what = "Part present"
         tools.extend(new)
         self.ed._edited()                    # one step: Ctrl+Z takes them all back
+        if not self.text_mode:
+            # the kinds kept are remembered by their look: found by themselves
+            # in every later search (core/part_library.py)
+            try:
+                from vision_station.core import part_library
+                part_library.learn(self.image, [self.parts[i] for i in kept_idx],
+                                   {t: n for t, n in self.names.items() if n})
+            except Exception as e:
+                print("[part library] %s" % e)
         msg = ("Added %d %s check%s - each box can be moved, resized or deleted; Ctrl+Z "
                "takes them all back" % (len(new), what, "" if len(new) == 1 else "s"))
         self.ed.statusBar().showMessage(msg, 10000)

@@ -131,20 +131,7 @@ class LiveCameraWindow(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addLayout(top)
-        angles = QHBoxLayout()
-        angles.setContentsMargins(10, 0, 10, 4)
-        angles.addWidget(QLabel("Camera angle"))
-        self.angle = QSlider(Qt.Horizontal)
-        self.angle.setRange(-1800, 1800)
-        self.angle.setTracking(False)
-        self.angle.setEnabled(False)
-        self.angle.setToolTip("Release to apply and save this camera angle. Positive turns clockwise.")
-        self.angleValue = QLabel()
-        self.angle.sliderMoved.connect(lambda v: self.angleValue.setText(f"{v / 10:.1f} deg"))
-        self.angle.valueChanged.connect(self._apply_angle)
-        angles.addWidget(self.angle, 1)
-        angles.addWidget(self.angleValue)
-        lay.addLayout(angles)
+        # the camera's angle is set in Settings > Camera (no slider here)
         lay.addWidget(self.display, 1)
         lay.addWidget(self.status)
 
@@ -175,8 +162,6 @@ class LiveCameraWindow(QWidget):
         self._release()
         self._last_seq, self._frame, self._fitted_size = -1, None, None
         self.display.canvas.set_image(None)
-        self.angle.setEnabled(False)
-        self.angleValue.clear()
         self.camName.setText("")
         self.status.setText("Opening camera %d..." % self.index.value())
         try:
@@ -231,7 +216,6 @@ class LiveCameraWindow(QWidget):
         self.camName.setText("%s  %s" % (info.get("model", ""),
                                          ("serial %s" % info["serial"]) if info.get("serial")
                                          else ""))
-        self.angle.setEnabled(True)
         self._settings_loaded = True
 
     def _apply_angle(self, value):
@@ -239,7 +223,6 @@ class LiveCameraWindow(QWidget):
             return
         from vision_station.ui.settings_dialog import load_camera_settings, save_camera_settings
         angle = round((value / 10) % 360, 1)
-        self.angleValue.setText(f"{value / 10:.1f} deg")
         current = self.cam.settings.copy()
         current.rotation = angle
         self.cam.update_settings(current)
@@ -278,13 +261,6 @@ class LiveCameraWindow(QWidget):
             return
         if not self._settings_loaded:
             self._load_settings()
-        if not self.angle.isSliderDown():
-            angle = float(getattr(cam.settings, "rotation", 0)) % 360
-            value = round((angle if angle <= 180 else angle - 360) * 10)
-            self.angle.blockSignals(True)
-            self.angle.setValue(value)
-            self.angle.blockSignals(False)
-            self.angleValue.setText(f"{value / 10:.1f} deg")
         seq = getattr(cam.thread, "_seq", None) if hasattr(cam, "thread") else None
         if seq is not None and seq == self._last_seq:
             return
@@ -363,9 +339,13 @@ class LiveCameraWindow(QWidget):
             if not path:
                 return None
         from vision_station.core import imio
-        ok = imio.imwrite(path, self._frame) if hasattr(imio, "imwrite") else \
-            cv2.imencode(os.path.splitext(path)[1] or ".png", self._frame)[1].tofile(path)
-        self.status.setText("Saved %s" % path)
+        # the light level it was taken at goes into the file: used as a
+        # job's reference, the job takes its pictures at that level
+        info = imio.light_info()
+        ok = imio.imwrite(path, self._frame, info=info)
+        self.status.setText(("Saved %s (light level %d)" % (path, info["light_level"]))
+                            if ok and info else ("Saved %s" % path) if ok else
+                            "Could not save %s" % path)
         return path
 
     def closeEvent(self, e):

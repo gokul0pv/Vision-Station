@@ -23,7 +23,7 @@ import os
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QApplication, QSlider, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QSlider, QComboBox, QDialog, QRadioButton, QDoubleSpinBox, QFileDialog, QGridLayout,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
@@ -402,12 +402,7 @@ class CameraPage(Page):
         g.add_row("White balance", _row(self.wbOnce, QLabel("Auto"), self.autoWB),
                   help="Turn Auto off once the lighting is fixed")
         self.rotation = _dspin(-180, 180, 1, 0.1, "\u00b0")
-        self.rotationSlider = QSlider(Qt.Horizontal)
-        self.rotationSlider.setRange(-1800, 1800)
-        self.rotationSlider.setMinimumWidth(130)
-        self.rotationSlider.valueChanged.connect(lambda v: self.rotation.setValue(v / 10))
-        self.rotation.valueChanged.connect(lambda v: self.rotationSlider.setValue(round(v * 10)))
-        g.add_row("Camera angle", _row(self.rotationSlider, self.rotation),
+        g.add_row("Camera angle", self.rotation,
                   help="Positive turns clockwise. After changing the angle, capture a new "
                        "reference and check existing region positions.")
         self.revX = make_switch()
@@ -1329,125 +1324,64 @@ class XmlPage(Page):
 
 # ---------------------------------------------------------------- Light
 class LightPage(Page):
-    """The external light's controller on a serial port: when it is on, how
-    bright -- by hand or adjusted from the camera's pictures -- and buttons
-    to try it."""
+    """The external light, kept simple: whether Vision Station controls it,
+    where, when it is on, one brightness, and whether pictures are kept as
+    bright as each job's reference. Each job's own level comes from its
+    reference picture (a camera picture carries the level it was taken at;
+    any other picture is matched by the camera), so there is nothing per job
+    here. Channels and the on-before / off-after times are kept as they are
+    (all channels get the one brightness)."""
 
     def __init__(self, dialog):
         super().__init__("Light", "The external light, switched and dimmed through its "
-                                  "controller's RS232 port.")
+                                  "controller's serial port.")
         from vision_station.hardware import light as L
         self.dlg = dialog
         self._loading = False
-        g = self.add(FormGroup("Light controller", footer=(
-            "HIFLY DCS and other controllers speaking the same protocol (OPT's), at 9600 "
-            "baud. When Vision Station closes, the controller is handed back as it was "
-            "found - its own brightness, light on - and works on its own again.")))
+        self._kept = {k: L.DEFAULTS[k] for k in ("channels", "on_before_ms", "off_after_ms",
+                                                 "target_percent")}
+        self._adjust = None                   # (the dialog stops one on close)
+        g = self.add(FormGroup("Light", footer=(
+            "When Vision Station closes, the controller is handed back as it was found "
+            "and works on its own again.")))
         self.enabled = make_switch(False)
-        g.add_row("Control the light from Vision Station", self.enabled)
+        g.add_row("Use the light controller", self.enabled)
         self.port = QComboBox()
         self.port.setEditable(True)
         self.port.setFixedWidth(320)
         for dev, desc in L.list_ports():
             self.port.addItem("%s   %s" % (dev, desc.replace("(%s)" % dev, "").strip()), dev)
         self.findBtn = QPushButton("Find")
-        self.findBtn.setToolTip("Ask every serial port for a light controller (a brightness "
-                                "read - nothing is switched)")
+        self.findBtn.setToolTip("Look for the light controller on every serial port")
         self.findBtn.clicked.connect(self.find)
-        g.add_row("Serial port", _row(self.port, self.findBtn))
-        self.channels = _ispin(1, L.CHANNELS_MAX, 1, width=90)
-        self.channels.valueChanged.connect(self._show_channels)
-        g.add_row("Channels", self.channels, help="How many lights the controller drives "
-                                                  "(1C in its model name: one)")
+        g.add_row("Port", _row(self.port, self.findBtn))
         self.state = QLabel("")
         self.state.setObjectName("statusLine")
         self.state.setWordWrap(True)
+        g.add_widget(self.state)
+
+        self.alwaysOn = QRadioButton("Always")
+        self.whenPicture = QRadioButton("Only while taking pictures")
+        self.alwaysOn.setChecked(True)
+        g.add_row("Light is on", _row(self.alwaysOn, self.whenPicture))
+
+        self.level = _ispin(0, 255, 1, width=90)
         self.onBtn = QPushButton("Light on")
         self.offBtn = QPushButton("Light off")
         self.onBtn.clicked.connect(lambda: self.test(True))
         self.offBtn.clicked.connect(lambda: self.test(False))
-        st = QHBoxLayout()
-        st.addWidget(self.state, 1)
-        st.addWidget(self.onBtn)
-        st.addWidget(self.offBtn)
-        g.add_widget(st)
-
-        g = self.add(FormGroup("When it is on", footer=(
-            "Always on off: the light comes on for each Run that takes its picture from the "
-            "camera, stays on through a continuous run and while Live Camera is open, and "
-            "is off the rest of the time.")))
-        self.alwaysOn = make_switch(True)
-        g.add_row("Always on", self.alwaysOn, help="On for as long as Vision Station runs")
-        self.onBefore = _ispin(0, 3000, 50, " ms", width=120)
-        self._onBeforeRow = g.add_row(
-            "Light on before the picture", self.onBefore,
-            help="Time for the light to settle before the camera takes the picture")
-        self.offAfter = _ispin(0, 10000, 100, " ms", width=120)
-        self._offAfterRow = g.add_row(
-            "Keep on after the picture", self.offAfter,
-            help="How long the light stays on once the picture is taken")
-        self.alwaysOn.toggled.connect(self._enable_timing)
-
-        g = self.add(FormGroup("Brightness", footer=(
-            "0 to 255 - drag or type; the light follows as you change it. Off: the "
-            "brightness set on the controller's own panel is left alone.")))
-        self.setBright = make_switch(False)
-        g.add_row("Set the brightness from Vision Station", self.setBright)
-        self.levels, self.sliders, self._level_rows = [], [], []
-        for ch in range(1, L.CHANNELS_MAX + 1):
-            sl = QSlider(Qt.Horizontal)
-            sl.setRange(0, 255)
-            sl.setPageStep(16)
-            sl.setMinimumWidth(240)
-            sp = _ispin(0, 255, 1, width=80)
-            sl.valueChanged.connect(sp.setValue)
-            sp.valueChanged.connect(sl.setValue)
-            sp.valueChanged.connect(lambda v, ch=ch: self._level_changed(ch, v))
-            self.levels.append(sp)
-            self.sliders.append(sl)
-            self._level_rows.append(g.add_row("Channel %d" % ch, _row(sl, sp)))
-        self.readBtn = QPushButton("Read from the controller")
-        self.readBtn.clicked.connect(self.read)
-        g.add_row("", self.readBtn)
-        self.setBright.toggled.connect(self._enable_levels)
-        # the light follows the slider, a moment after it stops moving
+        g.add_row("Brightness", _row(self.level, self.onBtn, self.offBtn),
+                  help="0-255. A job taught from a camera picture uses that picture's level "
+                       "instead")
+        self.level.valueChanged.connect(self._level_changed)
         self._live = QTimer(self)
         self._live.setSingleShot(True)
-        self._live.timeout.connect(self._send_levels)
-        self._pending = {}
+        self._live.timeout.connect(self._send_level)
 
-        g = self.add(FormGroup("Automatic brightness", footer=(
-            "Sets the light from the camera's picture, so every picture is as bright as you "
-            "aim for - whatever the light's age or the daylight. Adjust now does it once, "
-            "in a few seconds.")))
         self.auto = make_switch(False)
-        g.add_row("Adjust automatically on every run", self.auto,
-                  help="Each part's picture sets the light for the next part")
-        self.target = _combo([("The teach picture", "reference"),
-                              ("A brightness I choose", "fixed")], 220)
-        g.add_row("Make pictures as bright as", self.target)
-        self.targetPct = _ispin(2, 95, 1, " %", width=80)
-        self.targetSlider = QSlider(Qt.Horizontal)
-        self.targetSlider.setRange(2, 95)
-        self.targetSlider.setMinimumWidth(200)
-        self.targetSlider.valueChanged.connect(self.targetPct.setValue)
-        self.targetPct.valueChanged.connect(self.targetSlider.setValue)
-        self._targetRow = g.add_row("Brightness", _row(self.targetSlider, self.targetPct),
-                                    help="0 % black, 100 % white")
-        self.adjustBtn = QPushButton("Adjust now")
-        self.adjustBtn.setToolTip("Find the light's level from the camera now")
-        self.adjustBtn.clicked.connect(self.adjust_now)
-        self.adjustState = QLabel("")
-        self.adjustState.setObjectName("rowHelp")
-        self.adjustState.setWordWrap(True)
-        ar = QHBoxLayout()
-        ar.addWidget(self.adjustState, 1)
-        ar.addWidget(self.adjustBtn)
-        g.add_widget(ar)
-        self.target.currentIndexChanged.connect(lambda _i: self._show_target())
-        self._adjust = None
-        self._adjust_poll = QTimer(self)
-        self._adjust_poll.timeout.connect(self._adjust_tick)
+        g.add_row("Keep pictures as bright as the job's reference", self.auto,
+                  help="Each picture sets the light for the next one, as the lamp ages "
+                       "or daylight changes")
         self.finish()
 
     # -- values ---------------------------------------------------------------
@@ -1462,26 +1396,23 @@ class LightPage(Page):
                 i = self.port.findData(port)
             if i >= 0:
                 self.port.setCurrentIndex(i)
-            self.channels.setValue(int(d.get("channels") or 1))
-            self.alwaysOn.setChecked(bool(d.get("always_on", True)))
-            self.setBright.setChecked(bool(d.get("set_brightness")))
-            for sp, v in zip(self.levels, list(d.get("brightness") or []) + [255] * 4):
-                sp.setValue(int(v))
-            self.target.setCurrentIndex(max(0, self.target.findData(d.get("target",
-                                                                          "reference"))))
-            self.targetPct.setValue(int(d.get("target_percent", 45)))
+            (self.alwaysOn if d.get("always_on", True) else self.whenPicture).setChecked(True)
+            level = int((list(d.get("brightness") or []) + [255])[0])
+            if not d.get("set_brightness"):
+                # the controller's own brightness was left alone so far: show it
+                lt = self._light()
+                if lt is not None and lt.sent_level is not None:
+                    level = int(lt.sent_level)
+            self.level.setValue(level)
             self.auto.setChecked(bool(d.get("auto")))
-            self.onBefore.setValue(int(d.get("on_before_ms", 150)))
-            self.offAfter.setValue(int(d.get("off_after_ms", 300)))
+            for k in self._kept:
+                if k in d:
+                    self._kept[k] = int(d[k])
         finally:
             self._loading = False
-        self._show_channels()
-        self._enable_levels()
-        self._enable_timing()
-        self._show_target()
         self._show_state()
 
-    KEEPS = "whether Vision Station controls the light, its COM port and number of channels"
+    KEEPS = "whether Vision Station controls the light and its port"
 
     def restore_defaults(self):
         from vision_station.hardware import light as L
@@ -1494,40 +1425,10 @@ class LightPage(Page):
         typed = self.port.currentText().split("   ")[0].strip()
         if port is None or typed != port:
             port = typed
-        return {"enabled": self.enabled.isChecked(), "port": port,
-                "channels": int(self.channels.value()),
-                "always_on": self.alwaysOn.isChecked(),
-                "set_brightness": self.setBright.isChecked() or self.auto.isChecked(),
-                "brightness": [int(sp.value()) for sp in self.levels],
-                "auto": self.auto.isChecked(),
-                "target": self.target.currentData(),
-                "target_percent": int(self.targetPct.value()),
-                "on_before_ms": int(self.onBefore.value()),
-                "off_after_ms": int(self.offAfter.value())}
-
-    def _show_channels(self):
-        n = int(self.channels.value())
-        for i, row in enumerate(self._level_rows):
-            row.setVisible(i < n)
-            # and the line drawn above it, or hidden rows leave their lines
-            lay = row.parentWidget().layout() if row.parentWidget() else None
-            k = lay.indexOf(row) if lay is not None else -1
-            sep = lay.itemAt(k - 1).widget() if k > 0 else None
-            if sep is not None and sep.objectName() == "formRowSep":
-                sep.setVisible(i < n)
-
-    def _enable_timing(self):
-        switched = not self.alwaysOn.isChecked()
-        self._onBeforeRow.setEnabled(switched)
-        self._offAfterRow.setEnabled(switched)
-
-    def _show_target(self):
-        self._targetRow.setVisible(self.target.currentData() == "fixed")
-
-    def _enable_levels(self):
-        on = self.setBright.isChecked()
-        for sp in self.levels:
-            sp.parentWidget().setEnabled(on)
+        return dict(self._kept, enabled=self.enabled.isChecked(), port=port,
+                    always_on=self.alwaysOn.isChecked(), set_brightness=True,
+                    brightness=[int(self.level.value())] * 4, auto=self.auto.isChecked(),
+                    target="reference")
 
     def _say(self, text, tone=None):
         self.state.setText(text)
@@ -1549,27 +1450,22 @@ class LightPage(Page):
         elif lt.error:
             self._say(lt.error, "fail")
         elif lt.ctl is not None:
-            self._say("Connected on %s - light %s, brightness %d" % (
+            self._say("Connected on %s - light %s, brightness %s" % (
                 lt.cfg["port"], {True: "on", False: "off", None: "as it was"}[lt.is_on],
-                lt.level()), "pass")
+                lt.sent_level if lt.sent_level is not None else lt.level()), "pass")
         else:
             self._say("Not connected")
 
-    def _level_changed(self, ch, v):
-        if self._loading or not self.setBright.isChecked():
-            return
-        self._pending[ch] = v
-        self._live.start(120)
+    def _level_changed(self, _v):
+        if not self._loading:
+            self._live.start(150)             # the light follows the number
 
-    def _send_levels(self):
+    def _send_level(self):
         lt = self._light()
         if lt is None or not lt.enabled or lt.cfg.get("port") != self.values()["port"]:
-            return                        # not connected with these settings yet
-        pending, self._pending = self._pending, {}
-        for ch, v in pending.items():
-            if ch <= int(self.channels.value()) and not lt.set_channel(ch, v):
-                self._say(lt.error or "the brightness was not sent", "fail")
-                return
+            return                            # not connected with these settings yet
+        if not lt.send_level(int(self.level.value())):
+            self._say(lt.error or "the brightness was not sent", "fail")
 
     def find(self):
         from vision_station.hardware import light as L
@@ -1577,7 +1473,7 @@ class LightPage(Page):
         if lt is not None and lt.ctl is not None:
             port = lt.cfg["port"]            # connected: it is answering there
         else:
-            self._say("Asking every serial port...")
+            self._say("Looking on every serial port...")
             QApplication.processEvents()
             port = L.find_port()
         if not port:
@@ -1589,7 +1485,7 @@ class LightPage(Page):
             self.port.addItem(port, port)
             i = self.port.findData(port)
         self.port.setCurrentIndex(i)
-        self._say("A light controller answers on %s." % port, "pass")
+        self._say("Light controller found on %s." % port, "pass")
         return port
 
     def _apply_here(self):
@@ -1610,134 +1506,9 @@ class LightPage(Page):
         except LightError as e:
             self._say(str(e), "fail")
             return False
-        self._say("Light %s (%s). Done or Apply puts the rules above back in charge."
+        self._say("Light %s (%s). Done or Apply puts the rule above back in charge."
                   % ("on" if on else "off", lt.cfg["port"]), "pass")
         return True
-
-    def read(self):
-        from vision_station.hardware.light import LightError
-        lt = self._apply_here()
-        if lt is None:
-            return None
-        try:
-            got = lt.read()
-        except LightError as e:
-            self._say(str(e), "fail")
-            return None
-        self._loading = True
-        try:
-            for ch, v in got.items():
-                self.levels[ch - 1].setValue(v)
-        finally:
-            self._loading = False
-        self._say("The controller has: %s" % ", ".join("channel %d at %d" % kv
-                                                       for kv in sorted(got.items())), "pass")
-        return got
-
-    # -- automatic --------------------------------------------------------------
-    def _reference(self):
-        """The teach picture of the first job that takes its picture from the
-        camera -- what Match the teach picture aims for."""
-        qb = self.dlg.qb
-        st = getattr(qb, "station", None)
-        if st is None:
-            return None
-        for j in st.jobs:
-            src = st.sources.get(j["pid"])
-            if src is not None and src.uses_camera():
-                p = st.projects.get(j["pid"])
-                return getattr(p, "reference", None)
-        return None
-
-    def adjust_now(self):
-        import threading
-        import time
-        if self._adjust is not None:
-            self._adjust["stop"] = True          # pressed again: stop
-            return False
-        lt = self._apply_here()
-        if lt is None:
-            return False
-        if lt.ctl is None:
-            self._say(lt.error or "the light controller is not connected", "fail")
-            return False
-        if self.target.currentData() == "reference" and self._reference() is None:
-            self.adjustState.setText("No job takes its picture from the camera, so there is "
-                                     "no teach picture to match - choose a fixed brightness.")
-            return False
-        if self.dlg.open_camera is None:
-            self.adjustState.setText("No camera can be opened from here.")
-            return False
-        try:
-            cam = self.dlg.open_camera(0)
-        except Exception as e:
-            self.adjustState.setText("The camera would not open: %s" % e)
-            return False
-        ref = self._reference()
-        job = {"stop": False, "progress": None, "result": None, "error": None,
-               "cam": cam, "done": False}
-
-        def grab():
-            t0 = time.time()
-            while getattr(cam, "backend", None) is None and time.time() - t0 < 8:
-                time.sleep(0.05)              # the camera may still be opening
-            return cam.frame_after(None, settle=3, timeout_s=5.0)
-
-        def work():
-            try:
-                job["result"] = lt.adjust_now(
-                    grab, ref, stop=lambda: job["stop"],
-                    progress=lambda i, n, lv, m, c: job.__setitem__("progress", (i, n, lv, m, c)))
-            except Exception as e:
-                job["error"] = str(e)
-            finally:
-                job["done"] = True
-
-        self._adjust = job
-        self.adjustBtn.setText("Stop")
-        self.adjustState.setText("Adjusting...")
-        threading.Thread(target=work, name="light-adjust", daemon=True).start()
-        self._adjust_poll.start(100)
-        return True
-
-    def _adjust_tick(self):
-        job = self._adjust
-        if job is None:
-            self._adjust_poll.stop()
-            return
-        if job["progress"] and not job["done"]:
-            i, n, lv, m, c = job["progress"]
-            self.adjustState.setText("Try %d: level %d gives %.0f %% grey, %.1f %% white"
-                                     % (i, lv, 100 * m, 100 * c))
-        if not job["done"]:
-            return
-        self._adjust_poll.stop()
-        self._adjust = None
-        self.adjustBtn.setText("Adjust now")
-        try:
-            job["cam"].stop()
-        except Exception:
-            pass
-        if job["error"]:
-            self.adjustState.setText("Not adjusted: %s" % job["error"])
-            return
-        level, m, c, tries = job["result"]
-        self._loading = True
-        try:
-            self.setBright.setChecked(True)
-            for sp in self.levels:
-                sp.setValue(level)
-        finally:
-            self._loading = False
-        note = " - the light is at its brightest and the picture is still darker than " \
-               "the target" if level >= 254 and m < 0.95 * self._target_value() else ""
-        self.adjustState.setText("Level %d: %.0f %% grey, %.1f %% white, after %d pictures%s. "
-                                 "Done or Apply keeps it." % (level, 100 * m, 100 * c,
-                                                              len(tries), note))
-
-    def _target_value(self):
-        from vision_station.hardware import light as L
-        return L.target_of(self.values(), self._reference())
 
 
 # ---------------------------------------------------------------- the window

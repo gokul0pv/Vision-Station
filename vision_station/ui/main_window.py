@@ -972,6 +972,41 @@ class Station(QObject):
         self.running = False
         self.runFinished.emit()
 
+    def ensure_light_level(self, pid, grab=None):
+        """A camera job with no light level of its own -- its reference a
+        file with none kept in it -- gets one, once: the level at which the
+        camera's picture is as bright as that reference, kept in its recipe.
+        Without it its teaching run, live test and runs took their pictures
+        at whatever the controller had (0 on the line PC: the light looked
+        off), and the teaching run could not vary the light."""
+        p = self.projects.get(pid)
+        if p is None:
+            return None
+        if p.spec.get("light_level") is not None:
+            return p.spec["light_level"]
+        src = self.sources.get(pid)
+        if (p.reference is None or not self.light.enabled or src is None
+                or not src.uses_camera()
+                or pid in (self.light.cfg.get("job_levels") or {})):
+            return None
+
+        def g():
+            img = (grab or src.grab)()
+            if img is None:
+                raise RuntimeError(getattr(src, "last_error", "") or "no camera picture")
+            return img
+        from vision_station.hardware import light as _light
+        try:
+            lv = self.light.match_reference(p.reference, g)
+        except Exception as e:
+            _light.log("job %s: could not match its reference: %s" % (pid, e))
+            return None
+        if lv is None:
+            return None
+        p.spec["light_level"] = int(lv)
+        write_recipe_keys(p.path, {"light_level": int(lv)})
+        return int(lv)
+
     def _grab_all(self, pids, code):
         """(pid, project, image, tools) for every job that delivered a
         picture; None when none did."""
@@ -984,6 +1019,7 @@ class Station(QObject):
                 # the job's own light level -- the one its teach picture was
                 # taken at -- before its picture; the grab waits for frames
                 # exposed after the change
+                self.ensure_light_level(pid)
                 self.light.use_job_level(pid, p.spec.get("light_level"))
             if self.continuous and self.sources[pid].waiting():
                 continue                     # its next picture has not arrived yet
@@ -3444,6 +3480,18 @@ class JobEditor(QMainWindow):
                                     image.shape[1], image.shape[0], old.shape[1], old.shape[0]))
             return None
         p.set_reference(image.copy())
+        if ask:
+            # a picture saved from the camera carries its light level: that
+            # is the job's level from now on; one without (any other file)
+            # drops the old level, and the light is matched to it before the
+            # next camera picture (Station.ensure_light_level)
+            lv = getattr(self.qb, "_ref_light", None)
+            if lv is not None:
+                p.spec["light_level"] = int(lv)
+            else:
+                p.spec.pop("light_level", None)
+            write_recipe_keys(p.path, {"light_level": p.spec.get("light_level")})
+            self.qb.station.light.forget_job(self.pid)
         if M is not None:
             # The part lies elsewhere on this picture: every region goes with
             # it, by the transform the fixture found, so each stays on its
@@ -6310,6 +6358,8 @@ class QuickBuild(QMainWindow):
         """The reference image, or None -- having said why when a file was
         chosen but cannot be read. It used to stop without a word."""
         img = imio.imread(image_path) if image_path else None
+        # the light level a camera picture was saved at (None: unknown)
+        self._ref_light = imio.read_info(image_path).get("light_level") if image_path else None
         if img is None and image_path:
             QMessageBox.warning(self, title, "Could not read %s as an image." %
                                 os.path.basename(image_path))
@@ -6445,6 +6495,8 @@ class QuickBuild(QMainWindow):
         # a camera job is taught in rounds: the board placed and tilted by
         # hand between them, each round's pictures one per light level
         kw.setdefault("rounds", cam)
+        if cam:
+            self.station.ensure_light_level(pid, grab)
         sess = advanced.Session(p, grab, light=self.station.light if cam else None,
                                 light_level=p.spec.get("light_level"), pid=pid, **kw)
         sess.live_test = cam
@@ -6476,6 +6528,7 @@ class QuickBuild(QMainWindow):
         if p is None or src is None or not src.uses_camera() or self.station.running:
             return None
         light = self.station.light
+        self.station.ensure_light_level(pid)
         light.use_job_level(pid, p.spec.get("light_level"))
         light.hold("live test")
         light.settle()
@@ -6703,7 +6756,10 @@ class QuickBuild(QMainWindow):
         image_path = image_path or self._ask_image(
             "Picture of a GOOD part - every part is compared with it")
         img = self._read_reference(image_path, title)
-        return (img, {}) if img is not None else (None, None)
+        if img is None:
+            return None, None
+        lv = getattr(self, "_ref_light", None)
+        return img, ({"light_level": int(lv)} if lv is not None else {})
 
     def new_application(self, name=None, image_path=None, source=None):
         """A new application: a job folder with a first job made from a

@@ -993,7 +993,8 @@ class Session:
                                          self.project.reference.shape[0]))
                 # named by when it was taken: kept beside earlier teachings'
                 p = os.path.join(good, "good_%s_%02d.png" % (stamp, len(pics) + 1))
-                if not imio.imwrite(p, img):
+                # tagged with the level it was taken at (imio.read_info)
+                if not imio.imwrite(p, img, info=imio.light_info()):
                     raise OSError("could not write %s" % p)
                 pics.append(p)
                 if self.rounds:

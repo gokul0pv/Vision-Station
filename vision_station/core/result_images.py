@@ -89,7 +89,7 @@ def write(cfg, image, result, job_name, when=None):
         if imio.imwrite(ann_path, pic, params):
             out.append(ann_path)
     if cfg.get("original", False):
-        if imio.imwrite(orig_path, image, params):
+        if imio.imwrite(orig_path, image, params, info=imio.light_info()):
             out.append(orig_path)
     return out
 

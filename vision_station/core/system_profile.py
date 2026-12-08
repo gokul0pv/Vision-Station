@@ -250,6 +250,7 @@ def apply_device():
         return os.environ["VS_DEVICE"]
     _prof, p = current()
     os.environ["VS_DEVICE"] = p["device"]
+    os.environ["VS_DEVICE_AUTO"] = "1"      # chosen here, not by hand
     return p["device"]
 
 

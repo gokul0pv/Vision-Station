@@ -498,7 +498,7 @@ def test_rotation_is_kept_in_settings(qapp, tmp_path):
     assert sd.load_camera_settings(qs, 0).rotation == 180
     dlg = sd.SettingsDialog(None, qs)
     assert dlg.cameraPage.settings().rotation == 180
-    dlg.cameraPage.rotationSlider.setValue(-37)
+    dlg.cameraPage.rotation.setValue(-3.7)
     assert dlg.cameraPage.rotation.value() == -3.7
     assert dlg.apply()
     assert sd.load_camera_settings(qs, 0).rotation == 356.3

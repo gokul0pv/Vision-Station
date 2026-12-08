@@ -184,7 +184,8 @@ class ResultStore:
             full = os.path.join(d, name)
             # the run is logged either way; a path is recorded only for an
             # image that was actually written
-            if imio.imwrite(full, image, [int(cv2.IMWRITE_JPEG_QUALITY), 85]):
+            if imio.imwrite(full, image, [int(cv2.IMWRITE_JPEG_QUALITY), 85],
+                            info=imio.light_info()):
                 img_path = os.path.relpath(full, self.folder)
                 self._archived_since_prune += 1
 

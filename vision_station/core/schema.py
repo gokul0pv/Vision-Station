@@ -98,6 +98,8 @@ SCHEMA = {
         ("scratch_elongation", "Scratch aspect ratio", "float", 3.5, (1.0, 50.0, 0.1)),
         ("max_defects", "Allowed defects", "int", 0, (0, 9999, 1)),
         ("max_area_px", "Allowed defect size", "int", 0, (0, 1000000, 10)),
+        ("search_pad", "Follow the part (search margin, px; 0 = compare in place)", "int", 0,
+         (0, 500, 1)),
     ],
     "anomaly": [
         *INFERENCE_ROWS,
