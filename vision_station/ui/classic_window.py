@@ -407,6 +407,7 @@ class PropertySheet(QWidget):
         if trimmed:
             byname = {r[0]: r for r in rows}
             rows = [byname[k] for k in essential if k in byname]
+        bools = {}
         for key, lab, kind, dv, extra in rows:
             val = p.get(key, dv)
             if kind == "int":
@@ -426,6 +427,7 @@ class PropertySheet(QWidget):
                 w = QCheckBox()
                 w.setChecked(bool(val))
                 w.toggled.connect(lambda v, k=key: self._set(k, v))
+                bools[key] = w
             elif kind == "choice":
                 w = QComboBox()
                 w.addItems(extra)
@@ -478,6 +480,7 @@ class PropertySheet(QWidget):
                     h.setObjectName("fieldHelp")
                     h.setWordWrap(True)
                     self.form.addRow("", h)
+        self._exclusive(bools)
         if self.simple and essential is not None and len(essential) < len(SCHEMA.get(tool["type"], [])):
             more = QPushButton("Show fewer settings" if self.show_all else
                                "Show all settings  (%d)" % len(SCHEMA.get(tool["type"], [])))
@@ -499,6 +502,25 @@ class PropertySheet(QWidget):
         self.rcapture.setCurrentIndex(max(0, j))
         guard_wheel(self.settings)
         self._loading = False
+
+    def _exclusive(self, bools):
+        """Settings that cannot both be on (schema.EXCLUSIVE): one ticked
+        greys the other out ("Use this as the part's code" and "Compare
+        barcode with barcode scanned")."""
+        from vision_station.core.schema import EXCLUSIVE
+        for a, b in EXCLUSIVE:
+            wa, wb = bools.get(a), bools.get(b)
+            if wa is None or wb is None:
+                continue
+
+            def sync(_v=None, wa=wa, wb=wb):
+                wb.setEnabled(not wa.isChecked())
+                wa.setEnabled(not wb.isChecked())
+            if wa.isChecked() and wb.isChecked():
+                wb.setChecked(False)          # a recipe with both on: the code wins
+            sync()
+            wa.toggled.connect(sync)
+            wb.toggled.connect(sync)
 
     def _set(self, key, val):
         if self._loading or not self.tool:

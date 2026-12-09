@@ -212,3 +212,93 @@ def test_a_scan_that_does_not_match_the_part_is_ng(qb, qapp):
     res = qb.station.last[pid]
     assert not res["barcode_ng"] and "barcode_match" not in \
         {t["tool_id"]: t for t in res["tools"]}["serial"]["values"]
+
+
+# ---------------------------------------------------------------- the camera reads the code
+# "Use this as the part's code": the code is read by a Read text / Read code
+# check instead of a scanner; it must pass the barcode rule, names the result
+# folder and the XML, and no scan is asked for.
+RULE = {"prefix": "FIC", "length": 11}
+
+
+def test_a_code_read_must_pass_the_rule():
+    assert B.code_from_texts(["S/N FIC12345678"], RULE) == ("FIC12345678", "")
+    assert B.code_from_texts(["FIC 1234 5678"], RULE)[0] == "FIC12345678"
+    code, why = B.code_from_texts(["ABC12345678"], RULE)
+    assert code is None and "start with FIC" in why
+    code, why = B.code_from_texts(["FIC123"], RULE)
+    assert code is None and "11 characters" in why
+    assert B.code_from_texts([], RULE) == (None, "nothing was read")
+    assert B.code_from_texts(["anything"], {})[0] == "anything", "no rule: any code"
+
+
+def test_the_code_check_goes_after_the_fixture_and_is_found():
+    tools = [_tool("fix", "align"), _tool("a", "presence"),
+             {"id": "c", "type": "ocr", "params": {"code_from_text": True}}]
+    assert B.place_compare_checks(tools) == ["c"]
+    assert [t["id"] for t in tools] == ["fix", "c", "a"]
+    assert B.reads_code({"tools": tools})
+    assert not B.reads_code({"tools": [_tool("x", "ocr")]})
+    off = [{"id": "c", "type": "ocr", "enabled": False, "params": {"code_from_text": True}}]
+    assert not B.reads_code({"tools": off}), "a switched-off check reads no code"
+
+
+def _code_project(tmp_path):
+    import json
+    from vision_station.core.engine import Project
+    d = tmp_path / "codejob"
+    d.mkdir()
+    img = _qr("FIC12345678")
+    cv2.imwrite(str(d / "reference.png"), img)
+    spec = {"name": "j", "reference_image": "reference.png", "tools": [
+        {"id": "qr", "type": "code_read", "params": {"code_from_text": True}},
+        {"id": "after", "type": "presence",
+         "params": {"roi": [60, 60, 100, 100], "min_score": 0.5}}]}
+    (d / "project.json").write_text(json.dumps(spec), encoding="utf-8")
+    return Project(str(d)), img
+
+
+def test_the_camera_read_code_names_the_part_or_stops_it(tmp_path):
+    p, img = _code_project(tmp_path)
+    good = p.inspect(img, code_rule=RULE)
+    assert good["code"] == "FIC12345678" and good["verdict"] == "PASS"
+    assert [t["tool_id"] for t in good["tools"]] == ["qr", "after"]
+    bad = p.inspect(img, code_rule={"prefix": "XYZ", "length": 0})
+    assert bad["code"] is None and bad["verdict"] == "FAIL"
+    assert bad["barcode_ng"].startswith("Code not valid") and "XYZ" in bad["barcode_ng"]
+    assert [t["tool_id"] for t in bad["tools"]] == ["qr"], "checks ran after a bad code"
+
+
+def test_the_two_boxes_grey_each_other_out(qapp):
+    from vision_station.ui.classic_window import PropertySheet
+    panel = PropertySheet()
+    tool = {"id": "c", "type": "ocr", "params": {"code_from_text": True}}
+    panel.load(tool)
+    from PySide6.QtWidgets import QCheckBox
+    boxes = {b.text(): b for b in panel.findChildren(QCheckBox)}
+    assert boxes, "no boxes"
+    # the form's labels are beside the boxes: find them by order instead
+    labels = [w for w in panel.findChildren(QCheckBox) if not w.text()]
+    states = [(w.isChecked(), w.isEnabled()) for w in labels]
+    assert (True, True) in states and (False, False) in states, states
+
+
+def test_no_scan_is_asked_when_the_camera_reads_the_code(qb, qapp):
+    pid = qb.station.jobs[0]["pid"]
+    p = qb.station.projects[pid]
+    p.spec["tools"].insert(1, {"id": "serial", "type": "ocr",
+                               "params": {"roi": [150, 230, 260, 46],
+                                          "code_from_text": True}})
+    qb.apply_barcode({"enabled": True, "prefix": "AB", "length": 8, "auto_run": True},
+                     save=False)
+    qb._refresh_barcode_mode()
+    assert not qb.barcodeBar.field.isEnabled(), "scanning still offered"
+    assert not qb.barcode_scanned("AB123456"), "a scan was taken"
+    written = []
+    qb._write_xml = lambda c, v: written.append((c.code, v)) or []
+    assert qb.station.run_once()                          # no scan waited for
+    qb.station.wait(120)
+    _pump(qapp, 0.3)
+    res = qb.station.last[pid]
+    assert res.get("code") == "AB123456" and res.get("barcode") == "AB123456", res.get("barcode_ng")
+    assert written and written[0][0] == "AB123456", "no XML for the code read"

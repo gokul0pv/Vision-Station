@@ -36,7 +36,9 @@ MAX_ENTRIES = 200
 # a row of five black parts scored 0.87-0.97 against one of them; at 0.60
 # two board patches came in, at 0.95 only two of the five
 LIBRARY_SCORE = 0.85             # the black-part row: 0.87-0.97; round caps ~0.8
-COMPLETE_SCORE = 0.75             # an R15 turned 3 degrees: 0.79
+COMPLETE_SCORE = 0.85             # live, the old board: at 0.75 screw holes and cage
+                                  # springs were "more of the kind"
+COMPLETE_MIN_FOUND = 2            # a kind the network saw once may be its mistake
 MIN_SIDE = 12               # smaller pictures match noise
 MAX_KINDS = 16              # kinds completed per search (time)
 CAP_FACTOR, CAP_MIN = 2, 4  # at most this many more of a kind than were found
@@ -249,6 +251,8 @@ def extras(image, parts, rect=None, angle=0.0, cancelled=None, folder=None,
     for t in sorted(by_type, key=lambda t: -counts[t])[:MAX_KINDS]:
         if cancelled and cancelled():
             return out
+        if counts[t] < COMPLETE_MIN_FOUND:
+            continue
         # each look among the kind's parts: a member no earlier picture of
         # the kind matched is searched too (one R15 style's picture matched
         # only itself; the row of the other style, found by the network at

@@ -423,13 +423,20 @@ def test_a_switched_light_holds_the_cameras_white_balance(qb, qapp, monkeypatch)
     from vision_station.ui import main_window as V
     from vision_station.ui.settings_dialog import load_camera_settings, save_camera_settings
     calls = []
+    # the camera's colour gains, left pink; a white label seen under a light
+    # the sensor shows strongly green (blue x0.3, red x0.35 at gain 1)
+    gains = {"Red": 4.67, "Green": 1.0, "Blue": 6.11}
 
     class Handle:
         backend = "pylon"
 
         def frame_after(self, *a, **k):
             calls.append("frame")
-            return np.zeros((4, 4, 3), np.uint8)
+            img = np.zeros((200, 200, 3), np.float32)
+            img[:] = (20, 60, 20)                         # green board
+            w = 150.0
+            img[60:140, 60:140] = (w * 0.3 * gains["Blue"], w, w * 0.35 * gains["Red"])
+            return np.clip(img, 0, 255).astype(np.uint8)
 
         def call(self, fn):
             class PC:
@@ -441,7 +448,17 @@ def test_a_switched_light_holds_the_cameras_white_balance(qb, qapp, monkeypatch)
 
                 @staticmethod
                 def white_balance_once():
-                    calls.append("once")
+                    calls.append("once")                  # the whole-picture balance: never
+                    return True
+
+                @staticmethod
+                def balance_ratios():
+                    return dict(gains)
+
+                @staticmethod
+                def set_balance_ratios(red, blue, green=1.0):
+                    calls.append("gains")
+                    gains.update(Red=red, Blue=blue)
                     return True
 
                 @staticmethod
@@ -467,7 +484,12 @@ def test_a_switched_light_holds_the_cameras_white_balance(qb, qapp, monkeypatch)
     while "stop" not in calls and time.time() - t0 < 5:
         _pump(qapp, 0.02)
     assert not load_camera_settings(qb._settings(), 0).auto_white_balance
-    assert [c for c in calls if c != "frame"] == ["off", "once", "stop"], calls
+    done = [c for c in calls if c != "frame"]
+    assert "once" not in done, "the camera's whole-picture balance was used (pink boards)"
+    assert done[0] == "off" and done[-1] == "stop" and "gains" in done, done
+    assert abs(0.35 * gains["Red"] - 1) < 0.05 and abs(0.3 * gains["Blue"] - 1) < 0.05, gains
+    kept = load_camera_settings(qb._settings(), 0)
+    assert abs(kept.balance_red - gains["Red"]) < 0.01, "the gains were not kept"
     assert not dev.on[1], "the light stayed on after balancing"
     calls.clear()
     assert qb._keep_camera_balance() is False and not calls, "balanced again"

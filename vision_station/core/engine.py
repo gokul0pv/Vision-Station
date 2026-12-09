@@ -356,7 +356,7 @@ class Project:
 
     # -- the hot path ----------------------------------------------------
     def inspect(self, image, source: str = "api", keep_images: bool = False,
-                tools=None, barcode=None) -> Dict[str, Any]:
+                tools=None, barcode=None, code_rule=None) -> Dict[str, Any]:
         """`image` is either a single frame, or a dict of capture id to frame.
 
         Passing a single frame keeps every existing recipe working unchanged:
@@ -391,6 +391,7 @@ class Project:
         results: List[ToolResult] = []
         aborted = None
         barcode_ng = None
+        part_code = None              # the code the camera read (core/barcode.CODE_KEY)
         missing = set()
 
         fixtures, by_id = {}, {}
@@ -531,6 +532,22 @@ class Project:
                 barcode_ng = r.message or "Barcode not good"
                 aborted = "Barcode not good — remaining checks skipped"
                 break
+            # The camera reads the part's code: it must pass the barcode rule
+            # (Settings > Barcode) before anything else is inspected.
+            if getattr(tool, "p", {}).get("code_from_text") and                     tool.type_name in ("ocr", "code_read"):
+                from vision_station.core import barcode as _bc
+                v = r.values or {}
+                texts = v.get("texts") or v.get("lines") or                     ([v["text"]] if v.get("text") else [])
+                if not texts and isinstance(v.get("codes"), list):
+                    texts = [c.get("data", "") if isinstance(c, dict) else str(c)
+                             for c in v["codes"]]
+                code, why = _bc.code_from_texts(texts, code_rule or {})
+                if code is None:
+                    barcode_ng = "Code not valid: %s" % why
+                    aborted = "Code not valid — remaining checks skipped"
+                    break
+                part_code = code
+                ctx.share["barcode"] = code
         # a run stopped early (alignment, barcode) leaves no check still
         # running against this picture once it returns
         for f in ahead.values():
@@ -574,6 +591,7 @@ class Project:
             "image_size": [int(primary.shape[1]), int(primary.shape[0])],
             "aborted": aborted,
             "barcode_ng": barcode_ng,
+            "code": part_code,
             "failed_tools": [r.tool_id for r in crit_fail],
             "tools": [r.to_dict() for r in results],
         }

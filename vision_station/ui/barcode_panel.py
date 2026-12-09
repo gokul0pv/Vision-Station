@@ -298,7 +298,25 @@ class BarcodeBar(QFrame):
         h.addWidget(gear)
         self.waiting("")
 
+    def camera_mode(self, on):
+        """A job reads the part's code with the camera: scanning is off and
+        the bar says so (and shows each part's code as it is read)."""
+        on = bool(on)
+        if on == getattr(self, "_camera", False):
+            return
+        self._camera = on
+        self.field.setEnabled(not on)
+        self.field.setPlaceholderText("Read by the camera - no scan needed" if on else
+                                      "Scan the part's barcode")
+        if on:
+            self.field.clear()
+            self._say("The camera reads the code", "idle")
+        else:
+            self.waiting("")
+
     def _enter(self):
+        if getattr(self, "_camera", False):
+            return
         code = self.field.text()
         if code.strip():
             self.scanned.emit(code)

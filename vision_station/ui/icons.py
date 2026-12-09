@@ -42,6 +42,10 @@ ACTIONS = {
                       '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" ' + _A + '/>'
                       '<path d="M19.8 3.8v3.5h-3.5" ' + _A + '/>',
     "stop": '<rect x="6.5" y="6.5" width="11" height="11" rx="2" ' + _F + '/>',
+    "pause": '<path d="M9 5.5v13M15 5.5v13" fill="none" stroke="{c}" stroke-width="2.2" '
+             'stroke-linecap="round"/>',
+    "light": '<path d="M12 3.5a6 6 0 0 0-3.5 10.9V17h7v-2.6A6 6 0 0 0 12 3.5z" ' + _S + '/>'
+             '<path d="M9.5 20h5" ' + _S + '/>',
     "open": '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" ' + _S + '/>',
     "save": '<path d="M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1z" ' + _S + '/>'
             '<path d="M8 4v5h7V4M8 20v-6h8v6" ' + _S + '/>',

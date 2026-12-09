@@ -146,6 +146,13 @@ class CameraSettings:
         # this camera shows a white light as strongly green. A setting for a
         # job that works in black and white from one colour.
         self.neutral_balance = False
+        # The colour gains (white balance), kept here and set every time the
+        # camera opens: left to the camera, a balance done once on a green
+        # board (whole-picture grey) stayed in it and every picture was pink.
+        # 0 = leave the camera's own. Set by Settings > Camera > Balance on
+        # white, or typed.
+        self.balance_red = 0.0
+        self.balance_blue = 0.0
 
     def copy(self):
         c = CameraSettings()
@@ -562,6 +569,12 @@ class PylonCamera:
         if getattr(s, "neutral_balance", False):
             self.set_neutral_balance()
             return
+        red, blue = float(getattr(s, "balance_red", 0) or 0), float(getattr(s, "balance_blue", 0) or 0)
+        if red > 0 and blue > 0 and not s.auto_white_balance:
+            # the colour gains kept in the settings, every time: whatever the
+            # camera was left with (a power cut, another program) is replaced
+            self.set_balance_ratios(red, blue)
+            return
         if auto is not None:
             auto.SetValue("Continuous" if s.auto_white_balance else "Off")
 
@@ -584,8 +597,36 @@ class PylonCamera:
         return True
 
     def white_balance_once(self):
-        """Balance white once on what the camera sees now, then hold it."""
+        """The camera's own balance (makes the whole picture's average grey).
+        Not used on boards -- a green board balanced so came out pink; see
+        balance_on_white."""
         return self._set_enum(["BalanceWhiteAuto"], "Once")
+
+    def balance_ratios(self):
+        """{"Red", "Green", "Blue"} colour gains now, or None."""
+        sel = self._first_node(["BalanceRatioSelector"])
+        ratio = self._first_node(["BalanceRatioAbs", "BalanceRatio"])
+        if sel is None or ratio is None:
+            return None
+        out = {}
+        for c in ("Red", "Green", "Blue"):
+            sel.SetValue(c)
+            out[c] = float(ratio.GetValue())
+        return out
+
+    def set_balance_ratios(self, red, blue, green=1.0):
+        """Fixed colour gains (automatic balance off). True when set."""
+        auto = self._first_node(["BalanceWhiteAuto"])
+        if auto is not None:
+            auto.SetValue("Off")
+        sel = self._first_node(["BalanceRatioSelector"])
+        ratio = self._first_node(["BalanceRatioAbs", "BalanceRatio"])
+        if sel is None or ratio is None:
+            return False
+        for c, v in (("Red", red), ("Green", green), ("Blue", blue)):
+            sel.SetValue(c)
+            ratio.SetValue(max(ratio.GetMin(), min(ratio.GetMax(), float(v))))
+        return True
 
     def _apply_pixel_format(self, s):
         if s.pixel_format and s.pixel_format != "auto":
@@ -1213,3 +1254,54 @@ class CameraThread(threading.Thread):
         self.alive = False
         if self.is_alive() and threading.current_thread() is not self:
             self.join(timeout=timeout_s)
+
+
+# ---------------------------------------------------------------- white balance
+# The camera's own "Balance Once" makes the average of the whole picture grey.
+# A board is mostly green, so it took the green out and every picture came out
+# pink (gains red 4.7, blue 6.1 measured on the line camera). White-patch
+# balance instead: the whitest things in view -- labels, silkscreen, metal
+# cages, pads -- are made white. Measured on the line board's white label:
+# from B 255 / G 127 / R 247 to B 198 / G 194 / R 189 in four pictures.
+def white_patch(img, share=0.005, min_pixels=150):
+    """((B, G, R) mean, (B, G, R) clipped) of the whitest pixels in view --
+    ranked by their weakest colour, so a bright yellow or green part does not
+    count as white -- or None when nothing light is in view. clipped: which
+    colours are burnt out there (their mean is then only a lower bound)."""
+    import numpy as np
+    if img is None or img.ndim != 3:
+        return None
+    px = img[::4, ::4].reshape(-1, 3).astype(np.float32)
+    if len(px) < min_pixels:
+        return None
+    weakest = px.min(1)
+    n = max(min_pixels, int(len(px) * share))
+    top = px[np.argsort(weakest)[-n:]]
+    if top.max(1).mean() < 60:
+        return None                      # nothing light: in the dark, or no white in view
+    mean = top.mean(0)
+    return tuple(float(v) for v in mean), tuple(bool(v >= 245) for v in mean)
+
+
+def balance_on_white(call, grab, steps=8, tol=0.03):
+    """Colour gains set so the whitest things in view are white.
+    call(fn): fn(pylon camera) on the camera's thread; grab(): a picture
+    taken after the last change. A burnt-out colour is turned down first: its
+    true level is unknown (a white label first read B 255 / G 127 / R 247)."""
+    lo, hi = 0.1, 15.98
+    for _ in range(steps):
+        m = white_patch(grab())
+        if m is None:
+            return False, ("nothing white in view - switch the light on and put a white "
+                           "label or card under the camera")
+        (b, g, r), (cb, cg, cr) = m
+        if not (cb or cr) and abs(r - g) <= tol * g and abs(b - g) <= tol * g:
+            return True, "white balanced"
+        rt = call(lambda pc: pc.balance_ratios() if pc else None)
+        if not rt:
+            return False, "this camera cannot set its colour gains"
+        red = rt["Red"] * (0.6 if cr else g / max(r, 1.0))
+        blue = rt["Blue"] * (0.6 if cb else g / max(b, 1.0))
+        red, blue = min(hi, max(lo, red)), min(hi, max(lo, blue))
+        call(lambda pc, red=red, blue=blue: pc.set_balance_ratios(red, blue) if pc else False)
+    return True, "white balanced (close)"

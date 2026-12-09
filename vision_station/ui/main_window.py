@@ -631,9 +631,10 @@ class _Worker(QObject):
     def _one(self, seq, job):
         pid, project, image, tools = job[:4]
         code = job[4] if len(job) > 4 else None    # the barcode scanned for this part
+        rule = job[5] if len(job) > 5 else None    # the barcode rule, for a code the camera reads
         try:
             res = project.inspect(image, source="quickbuild", keep_images=True, tools=tools,
-                                  barcode=code)
+                                  barcode=code, code_rule=rule)
             self.done.emit(seq, pid, res)
         except Exception as e:
             self.failed.emit(seq, pid, "%s: %s" % (type(e).__name__, e))
@@ -691,6 +692,7 @@ class Station(QObject):
 
     jobResult = Signal(str, object)          # pid, result
     runFinished = Signal()
+    codeRunDone = Signal(str, object)        # code read by the camera, {pid: result}
     runError = Signal(str, str)
     _start = Signal(int, object)
     _warm = Signal()
@@ -913,6 +915,8 @@ class Station(QObject):
             return False
         if code is not None:
             gate = False                     # this board's code, from its cycle
+        if gate and self.camera_reads_code(pids):
+            gate = False                     # the camera reads the code: no scan asked for
         if gate and self.barcode.enabled:
             code = self.barcode.take()
             if code is None:
@@ -971,6 +975,14 @@ class Station(QObject):
             self.runError.emit(pid, "no result within %.0f s - not inspected" % limit)
         self.running = False
         self.runFinished.emit()
+
+    def camera_reads_code(self, pids=None):
+        """A job of this run reads the part's code with the camera (a Read
+        text / Read code check with "Use this as the part's code")."""
+        from vision_station.core import barcode as barcodes
+        pids = pids or [j["pid"] for j in self.jobs]
+        return any(barcodes.reads_code(self.projects[p].spec) for p in pids
+                   if p in self.projects)
 
     def ensure_light_level(self, pid, grab=None):
         """A camera job with no light level of its own -- its reference a
@@ -1032,7 +1044,7 @@ class Station(QObject):
             # in the editors take effect on this run, and the worker never
             # reads a dictionary the window is in the middle of changing.
             snapshot = json.loads(json.dumps(p.spec))
-            work.append((pid, p, img, p.build_tools(snapshot), code))
+            work.append((pid, p, img, p.build_tools(snapshot), code, dict(self.barcode.cfg)))
         if not work:
             if code is not None and not getattr(self, "_code_given", False):
                 self.barcode.pending = code      # not used: still this part's code
@@ -1072,6 +1084,14 @@ class Station(QObject):
         if seq != self._seq:
             return                           # a stale result from an older run
         getattr(self, "_outstanding", {}).get(seq, set()).discard(pid)
+        if res.get("code"):
+            # the camera read this part's code: it names its folder and XML,
+            # and the run's other jobs' pictures go with it
+            self._codes[seq] = res["code"]
+            self._read_codes = {seq: res["code"]}
+        self._run_results = getattr(self, "_run_results", {}) if seq in getattr(
+            self, "_run_results", {}) else {seq: {}}
+        self._run_results[seq][pid] = res
         code = self._codes.get(seq)
         if code:
             res["barcode"] = code
@@ -1172,6 +1192,10 @@ class Station(QObject):
         if seq != self._seq:
             return
         self.running = False
+        read = getattr(self, "_read_codes", {}).pop(seq, None)
+        results = getattr(self, "_run_results", {}).pop(seq, {})
+        if read:
+            self.codeRunDone.emit(read, results)
         self.runFinished.emit()
         if self.continuous:
             # Checked again when the timer fires: Stop pressed in between must
@@ -1769,6 +1793,26 @@ class ReferenceSourceDialog(QDialog):
     def _chosen(self, choice):
         self.choice = choice
         self.accept()
+
+
+def keep_colour_gains(qs, index, call):
+    """The camera's colour gains now, kept in its settings: set again every
+    time it opens (camera.CameraSettings.balance_red / balance_blue)."""
+    from vision_station.ui.settings_dialog import load_camera_settings, save_camera_settings
+    try:
+        rt = call(lambda pc: pc.balance_ratios() if pc else None)
+        if not rt:
+            return False
+        s = load_camera_settings(qs, index)
+        if s is None:
+            return False
+        s.balance_red, s.balance_blue = round(rt["Red"], 3), round(rt["Blue"], 3)
+        s.auto_white_balance = False
+        save_camera_settings(qs, index, s)
+        return True
+    except Exception as e:
+        print("[camera] colour gains not kept: %s" % e)
+        return False
 
 
 def write_recipe_keys(path, keys):
@@ -4488,6 +4532,7 @@ class QuickBuild(QMainWindow):
         self.station.jobResult.connect(self._job_result)
         self.station.barcodeNeeded.connect(self._barcode_needed)
         self.station.runFinished.connect(self._run_finished)
+        self.station.codeRunDone.connect(self._camera_code_done)
         self.station.runError.connect(self._job_error)
         self.station.warmedUp.connect(self._warmed_up)
         # while a model is being taught, nothing else runs (the training
@@ -5417,16 +5462,14 @@ class QuickBuild(QMainWindow):
                 lt.send_level(BALANCE_LEVEL)             # lit, not burnt out
                 lt.settle()
                 handle.frame_after(None, settle=3, timeout_s=5)   # lit frames only
-                # balanced on lit frames only: balanced in the dark, every
-                # picture came out pink; with the gains at 1, green
-                handle.call(lambda pc: pc.white_balance_once() if pc else False)
-                t0 = _t.time()                           # Once ends by itself
-                while _t.time() - t0 < 4:
-                    v = handle.call(lambda pc: str(pc.cam.BalanceWhiteAuto.GetValue())
-                                    if pc else "Off")
-                    if v != "Once":
-                        break
-                    _t.sleep(0.2)
+                # balanced on lit frames only, on the whitest things in view:
+                # in the dark every picture came out pink, and the camera's
+                # own balance (whole picture grey) made a green board pink
+                from vision_station.hardware.camera import balance_on_white
+                ok, _msg = balance_on_white(
+                    handle.call, lambda: handle.frame_after(None, settle=3, timeout_s=5))
+                if ok:
+                    keep_colour_gains(self._settings(), index, handle.call)
             except Exception as e:
                 print("[light] white balance once: %s" % e)
             finally:
@@ -5698,7 +5741,36 @@ class QuickBuild(QMainWindow):
             else None
         return simple.WelcomePage(self, demo)
 
+    def _refresh_barcode_mode(self):
+        """A job reading the part's code with the camera: the barcode bar
+        shows it and scanning is off; otherwise as Settings > Barcode says."""
+        if not hasattr(self, "barcodeBar"):
+            return
+        cam = self.station.camera_reads_code()
+        self.barcodeBar.camera_mode(cam)
+        self.barcodeBar.setVisible(bool(cam or self.station.barcode.enabled))
+        if cam:
+            self.barcodeBar.set_rule(self.station.barcode.cfg)
+
+    def _camera_code_done(self, code, results):
+        """A run whose part's code the camera read: its verdict in the bar and
+        its XML -- the same as a scanned board's, named by the code read."""
+        from vision_station.core.board_cycle import BoardCycle
+        jobs = [{"pid": j["pid"], "name": j["name"]} for j in self.station.jobs
+                if j["pid"] in results]
+        if not jobs:
+            return None
+        c = BoardCycle(code, jobs)
+        c.results = dict(results)
+        c.index = len(jobs)
+        c.finished = time.time()
+        verdict = c.verdict()
+        folder = self.station.barcode.last[2] if self.station.barcode.last else ""
+        self.barcodeBar.done(code, verdict, folder)
+        return self._write_xml(c, verdict)
+
     def _refresh_jobs(self):
+        self._refresh_barcode_mode()
         self.jobs.clear()
         for j in self.station.jobs:
             res = self.station.last.get(j["pid"])
@@ -5801,6 +5873,8 @@ class QuickBuild(QMainWindow):
                                             ("   failed: " + ", ".join(failed)) if failed else ""))
         if res.get("barcode_ng"):
             self.statusBar().showMessage(res["barcode_ng"], 15000)
+            if not res.get("barcode") and self.station.camera_reads_code([pid]):
+                self.barcodeBar._say(res["barcode_ng"], "fail")
         elif res.get("aborted") and not res.get("tools"):
             # rejected because nothing was checked (no active checks): say why
             self.statusBar().showMessage("%s: %s" % (self.job_name(pid), res["aborted"]), 15000)
@@ -5921,6 +5995,12 @@ class QuickBuild(QMainWindow):
         gate = self.station.barcode
         if not gate.enabled:
             return False
+        if self.station.camera_reads_code():
+            from vision_station.core import barcode as rules
+            self.statusBar().showMessage(
+                "Barcode %s not used: the camera reads the part's code for this "
+                "application" % rules.clean(raw), 8000)
+            return False
         from vision_station.core import barcode as rules
         if self._cycle_open():
             # this board is not finished: its next job waits, not a new board
@@ -5958,7 +6038,8 @@ class QuickBuild(QMainWindow):
         'One job at a time' on, not a continuous run."""
         gate = self.station.barcode
         return (gate.enabled and bool(gate.cfg.get("one_job_at_a_time", True))
-                and bool(self.station.jobs) and not self.station.continuous)
+                and bool(self.station.jobs) and not self.station.continuous
+                and not self.station.camera_reads_code())
 
     def _cycle_open(self):
         return self.cycle is not None and not self.cycle.done
@@ -6634,15 +6715,13 @@ class QuickBuild(QMainWindow):
                 lt.send_level(BALANCE_LEVEL)
                 lt.settle()
                 grab()                                 # frames from before the change
-                if not cam_call(lambda pc: pc.white_balance_once() if pc else False):
-                    return                             # no such camera: as it is
-                t0 = time.time()                       # Once ends by itself
-                while time.time() - t0 < 6:
-                    v = cam_call(lambda pc: str(pc.cam.BalanceWhiteAuto.GetValue())
-                                 if pc else "Off")
-                    if v != "Once":
-                        break
-                    time.sleep(0.2)
+                # white patch, not the camera's whole-picture balance: that
+                # one took the green out of a green board (pink pictures)
+                from vision_station.hardware.camera import balance_on_white
+                ok, _msg = balance_on_white(cam_call, grab)
+                if not ok:
+                    return                             # nothing white in view: as it is
+                keep_colour_gains(self._settings(), camera, cam_call)
                 job["balance"] = "once"
             finally:
                 lt.release("teach")

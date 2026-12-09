@@ -13,10 +13,13 @@ tens of milliseconds to copy and draw on, a line item nothing.
 import time
 
 import cv2
-from PySide6.QtCore import QLineF, Qt, QTimer, Signal
+import math
+
+from PySide6.QtCore import QLineF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPen
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
-                               QLabel, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
+                               QLabel, QPushButton, QSlider, QSpinBox, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from vision_station.ui.display import VisionDisplay
 
@@ -67,12 +70,20 @@ class LiveCameraWindow(QWidget):
         self._fitted_size = None
 
         # ---- controls ------------------------------------------------------
+        # One slim header (camera, frame rate, icon buttons), the picture, and
+        # a side panel in sections -- CAMERA, EXPOSURE, LIGHT, GUIDE -- each a
+        # slider with its number. The single row of every control was too
+        # crowded to read; the light was only in Settings.
+        from vision_station.ui import icons
+        from vision_station.ui.design import make_switch
         self.index = QSpinBox()
         self.index.setRange(0, 16)
         self.index.setValue(index)
+        self.index.setPrefix("Camera ")
         self.index.setToolTip("Which camera: its address and settings are under "
                               "Settings > Camera (0 = the first, or only, camera)")
         self.camName = QLabel("")
+        self.camName.setObjectName("liveTitle")
         self.exposure = QDoubleSpinBox()
         self.exposure.setRange(0.05, 5000.0)
         self.exposure.setDecimals(2)
@@ -85,67 +96,335 @@ class LiveCameraWindow(QWidget):
         self.gain.setDecimals(1)
         self.gain.setKeyboardTracking(False)
         self.gain.setToolTip("Electronic brightening: adds noise. Prefer exposure or light.")
-        self.autoExp = QCheckBox("Auto")
+        self.autoExp = make_switch(False)
         self.autoExp.setToolTip("Let the camera choose the exposure -- for looking around "
                                 "only; turn it off before inspecting")
         self.overlay = QComboBox()
         self.overlay.addItems(OVERLAYS)
         self.overlay.setCurrentIndex(1)
         self.overlay.setToolTip("Lines over the picture for lining the part up")
-        self.fitBtn = QPushButton("Fit")
-        self.pauseBtn = QPushButton("Pause")
-        self.pauseBtn.setCheckable(True)
-        self.saveBtn = QPushButton("Save image...")
-        self.saveBtn.setToolTip("Save the frame on screen at full resolution -- "
-                                "for example as a job's reference image")
-        self.settingsBtn = QPushButton("Camera settings...")
-        self.settingsBtn.setToolTip("The camera's IP address, and every setting: gain, white "
-                                    "balance, trigger, sensor region, network")
-        self.settingsBtn.clicked.connect(self._open_settings)
 
-        top = QHBoxLayout()
-        top.setContentsMargins(10, 8, 10, 4)
-        for w in (QLabel("Camera"), self.index, self.camName):
-            top.addWidget(w)
-        top.addSpacing(16)
-        for w in (QLabel("Exposure"), self.exposure, self.autoExp):
-            top.addWidget(w)
-        top.addSpacing(8)
-        self.gainLabel = QLabel("Gain")
-        top.addWidget(self.gainLabel)
-        top.addWidget(self.gain)
-        top.addSpacing(16)
-        top.addWidget(QLabel("Guide"))
-        top.addWidget(self.overlay)
-        top.addStretch(1)
+        def tool(icon, tip, checkable=False, primary=False):
+            b = QToolButton()
+            ic = icons.icon(icon)
+            if ic.isNull():
+                ic = icons._ph_icon(icon, theme_ink()) or ic
+            if ic.isNull():
+                b.setText({"pause": "❚❚"}.get(icon, icon[:1].upper()))
+            b.setIcon(ic)
+            b.setIconSize(QSize(20, 20))
+            b.setToolTip(tip)
+            b.setCheckable(checkable)
+            b.setAutoRaise(False)
+            b.setObjectName("liveIconPrimary" if primary else "liveIcon")
+            b.setFixedSize(38, 38)
+            return b
+        self.fitBtn = tool("fit", "Fit the picture to the window")
+        self.pauseBtn = tool("pause", "Pause / resume the picture", checkable=True)
+        self.saveBtn = tool("save", "Save the frame at full resolution (with its light level) "
+                                    "-- for example as a job's reference image", primary=True)
+        self.settingsBtn = tool("gear", "Camera settings: the IP address and every setting -- "
+                                        "white balance, trigger, sensor region, network")
+        self.settingsBtn.clicked.connect(self._open_settings)
+        self.fpsChip = QLabel("")
+        self.fpsChip.setObjectName("liveChip")
+        self.fpsChip.setFixedHeight(38)
+        self.fpsChip.setMinimumWidth(96)
+        self.fpsChip.setAlignment(Qt.AlignCenter)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(16, 10, 14, 10)
+        head.setSpacing(10)
+        camIcon = QLabel()
+        camIcon.setPixmap(icons.icon("image_source").pixmap(QSize(22, 22)))
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        cap = QLabel("LIVE CAMERA")
+        cap.setObjectName("liveCaps")
+        names.addWidget(cap)
+        names.addWidget(self.camName)
+        head.addWidget(camIcon)
+        head.addLayout(names)
+        head.addStretch(1)
+        head.addWidget(self.fpsChip)
         for w in (self.fitBtn, self.pauseBtn, self.saveBtn, self.settingsBtn):
-            top.addWidget(w)
+            head.addWidget(w)
+        header = QFrame()
+        header.setObjectName("liveHeader")
+        header.setLayout(head)
+
+        # ---- the side panel ------------------------------------------------
+        side = QFrame()
+        side.setObjectName("liveSide")
+        side.setFixedWidth(330)
+        sv = QVBoxLayout(side)
+        sv.setContentsMargins(18, 16, 18, 16)
+        sv.setSpacing(0)
+
+        def section(title, right=None):
+            box = QVBoxLayout()
+            box.setSpacing(10)
+            h = QHBoxLayout()
+            t = QLabel(title.upper())
+            t.setObjectName("liveCaps")
+            h.addWidget(t)
+            h.addStretch(1)
+            if right is not None:
+                h.addWidget(right)
+            box.addLayout(h)
+            sv.addLayout(box)
+            return box
+
+        def rule():
+            ln = QFrame()
+            ln.setObjectName("liveRule")
+            ln.setFixedHeight(1)
+            sv.addSpacing(14)
+            sv.addWidget(ln)
+            sv.addSpacing(14)
+
+        def slider_row(box, label, slider, number):
+            r = QHBoxLayout()
+            r.setSpacing(10)
+            lab = QLabel(label)
+            lab.setObjectName("liveLabel")
+            lab.setFixedWidth(78)
+            r.addWidget(lab)
+            r.addWidget(slider, 1)
+            number.setFixedWidth(110)
+            slider.setFixedHeight(22)
+            r.addWidget(number)
+            box.addLayout(r)
+            return lab
+
+        b = section("Camera")
+        b.addWidget(self.index)
+        rule()
+        autoBox = QHBoxLayout()
+        autoBox.setSpacing(8)
+        al = QLabel("Auto")
+        al.setObjectName("liveLabel")
+        autoBox.addWidget(al)
+        autoBox.addWidget(self.autoExp)
+        autoW = QWidget()
+        autoW.setLayout(autoBox)
+        autoBox.setContentsMargins(0, 0, 0, 0)
+        b = section("Exposure", autoW)
+        self.expSlider = QSlider(Qt.Horizontal)
+        self.expSlider.setRange(0, 1000)            # logarithmic: 0.05 ms .. 5 s
+        self.expSlider.setToolTip(self.exposure.toolTip())
+        slider_row(b, "Time", self.expSlider, self.exposure)
+        self.gainSlider = QSlider(Qt.Horizontal)
+        self.gainSlider.setRange(0, 1000)
+        self.gainSlider.setToolTip(self.gain.toolTip())
+        self.gainLabel = slider_row(b, "Gain", self.gainSlider, self.gain)
+        rule()
+        # the light, here as well as in Settings: aiming and focusing need it
+        self.lightSwitch = make_switch(False)
+        self.lightSwitch.setToolTip("Switch the light on or off now")
+        self.lightState = QLabel("")
+        self.lightState.setObjectName("liveLabel")
+        sw = QHBoxLayout()
+        sw.setContentsMargins(0, 0, 0, 0)
+        sw.setSpacing(8)
+        sw.addWidget(self.lightState)
+        sw.addWidget(self.lightSwitch)
+        swW = QWidget()
+        swW.setLayout(sw)
+        b = section("Light", swW)
+        self.lightSlider = QSlider(Qt.Horizontal)
+        self.lightSlider.setRange(0, 255)
+        self.lightSlider.setPageStep(8)
+        self.lightLevel = QSpinBox()
+        self.lightLevel.setRange(0, 255)
+        self.lightLevel.setKeyboardTracking(False)
+        tip = ("The light's brightness (0-255), changed as you move it and kept as the "
+               "brightness in Settings > Light. A job taught from a camera picture uses "
+               "that picture's level when it runs.")
+        self.lightSlider.setToolTip(tip)
+        self.lightLevel.setToolTip(tip)
+        slider_row(b, "Level", self.lightSlider, self.lightLevel)
+        self.lightPort = QLabel("")
+        self.lightNote = QLabel("")
+        self.lightNote.setObjectName("liveLabel")
+        self.lightNote.setWordWrap(True)
+        b.addWidget(self.lightNote)
+        rule()
+        b = section("Guide")
+        b.addWidget(self.overlay)
+        sv.addStretch(1)
 
         self.display = VisionDisplay(records=False)
         self.display.canvas.placeholder = "Opening the camera..."
         self.status = QLabel("")
         self.status.setObjectName("liveStatus")
-        self.status.setContentsMargins(10, 4, 10, 6)
+        self.status.setContentsMargins(16, 6, 16, 7)
 
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self.display, 1)
+        body.addWidget(side)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-        lay.addLayout(top)
-        # the camera's angle is set in Settings > Camera (no slider here)
-        lay.addWidget(self.display, 1)
+        lay.addWidget(header)
+        lay.addLayout(body, 1)
         lay.addWidget(self.status)
+        self._style()
 
         self.index.valueChanged.connect(self._reopen)
         self.exposure.valueChanged.connect(self._apply)
         self.gain.valueChanged.connect(self._apply)
         self.autoExp.toggled.connect(self._apply)
+        self.exposure.valueChanged.connect(self._exp_to_slider)
+        self.gain.valueChanged.connect(self._gain_to_slider)
+        self.expSlider.valueChanged.connect(self._slider_to_exp)
+        self.gainSlider.valueChanged.connect(self._slider_to_gain)
         self.overlay.currentIndexChanged.connect(self._draw_overlay)
         self.fitBtn.clicked.connect(self.display.canvas.fit)
         self.saveBtn.clicked.connect(self.save_image)
+        self.lightSlider.valueChanged.connect(self.lightLevel.setValue)
+        self.lightLevel.valueChanged.connect(self.lightSlider.setValue)
+        self.lightLevel.valueChanged.connect(self._light_changed)
+        self.lightSwitch.toggled.connect(self._light_switch)
+        self._lightTimer = QTimer(self)
+        self._lightTimer.setSingleShot(True)
+        self._lightTimer.timeout.connect(self._send_light)
+        self._show_light()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
         self._reopen()
+
+    # ---- look --------------------------------------------------------------
+    def _style(self):
+        from vision_station.ui import theme
+        c = theme.color
+        self.setStyleSheet(("""
+            QFrame#liveHeader { background: %(layer)s; border-bottom: 1px solid %(divider)s; }
+            QFrame#liveSide { background: %(layer)s; border-left: 1px solid %(divider)s; }
+            QFrame#liveRule { background: %(divider)s; border: 0; }
+            QLabel#liveCaps { color: %(text_disabled)s; font-size: 8pt; font-weight: 700;
+                              letter-spacing: 1.4px; }
+            QLabel#liveTitle { font-size: 11pt; font-weight: 600; }
+            QLabel#liveLabel { color: %(text_disabled)s; }
+            QLabel#liveChip { background: %(control)s; border: 1px solid %(stroke)s;
+                              border-radius: 12px; padding: 3px 10px; }
+            QLabel#liveLightState { border-radius: 9px; padding: 1px 8px; font-weight: 700;
+                                    font-size: 8pt; }
+            QLabel#liveLightState[on="true"] { color: #f5b301; background: rgba(245,179,1,0.15);
+                                               border: 1px solid rgba(245,179,1,0.45); }
+            QLabel#liveLightState[on="false"] { color: %(text_disabled)s; border: 1px solid %(stroke)s; }
+            QToolButton#liveIcon { background: %(control)s; border: 1px solid %(stroke)s;
+                                   border-radius: 9px; }
+            QToolButton#liveIcon:hover { background: %(control_hover)s; }
+            QToolButton#liveIcon:checked { background: %(accent)s; border-color: %(accent)s; }
+            QToolButton#liveIconPrimary { background: %(accent)s; border: 1px solid %(accent)s;
+                                          border-radius: 9px; }
+            QToolButton#liveIconPrimary:hover { background: %(accent_hover)s; }
+            QLabel#liveStatus { background: %(layer)s; border-top: 1px solid %(divider)s; }
+            QFrame#liveSide QSlider::groove:horizontal { height: 4px; border-radius: 2px;
+                                                         background: %(stroke)s; margin: 0 2px; }
+            QFrame#liveSide QSlider::sub-page:horizontal { height: 4px; border-radius: 2px;
+                                                           background: %(accent)s; margin: 0 2px; }
+            QFrame#liveSide QSlider::handle:horizontal { width: 10px; height: 10px; margin: -6px 0;
+                                                         border-radius: 8px; background: #ffffff;
+                                                         border: 3px solid %(accent)s; }
+            QFrame#liveSide QSlider::handle:horizontal:disabled { border-color: %(stroke)s; }
+            QFrame#liveSide QSlider::sub-page:horizontal:disabled { background: %(stroke)s; }
+            QFrame#liveSide QSlider#lightSlider::sub-page:horizontal { background: #f5b301; }
+            QFrame#liveSide QSlider#lightSlider::handle:horizontal { border-color: #f5b301; }
+            QFrame#liveSide QAbstractSpinBox { min-height: 30px; color: %(text)s; }
+            QFrame#liveSide QComboBox { min-height: 30px; }
+        """) % {k: c(k) for k in ("layer", "divider", "text_disabled", "control", "stroke",
+                                 "control_hover", "accent", "accent_hover", "text")})
+        self.lightSlider.setObjectName("lightSlider")
+        self.saveBtn.setIcon(icons_white("save"))
+
+    # ---- sliders and their numbers -------------------------------------------
+    def _exp_to_slider(self, ms):
+        lo, hi = self.exposure.minimum(), self.exposure.maximum()
+        if lo <= 0 or hi <= lo:
+            return
+        v = 1000.0 * math.log(max(lo, ms) / lo) / math.log(hi / lo)
+        self.expSlider.blockSignals(True)
+        self.expSlider.setValue(int(round(v)))
+        self.expSlider.blockSignals(False)
+
+    def _slider_to_exp(self, v):
+        lo, hi = self.exposure.minimum(), self.exposure.maximum()
+        self.exposure.setValue(lo * (hi / lo) ** (v / 1000.0))
+
+    def _gain_to_slider(self, g):
+        lo, hi = self.gain.minimum(), self.gain.maximum()
+        if hi <= lo:
+            return
+        self.gainSlider.blockSignals(True)
+        self.gainSlider.setValue(int(round(1000.0 * (g - lo) / (hi - lo))))
+        self.gainSlider.blockSignals(False)
+
+    def _slider_to_gain(self, v):
+        lo, hi = self.gain.minimum(), self.gain.maximum()
+        self.gain.setValue(lo + (hi - lo) * v / 1000.0)
+
+    # ---- the light -----------------------------------------------------------
+    def _light(self):
+        st = getattr(self.parent(), "station", None)
+        return getattr(st, "light", None)
+
+    def _show_light(self):
+        """The light's state and level as it is now; the controls greyed out
+        when Vision Station does not control a light."""
+        lt = self._light()
+        on = lt is not None and lt.enabled
+        for w in (self.lightSlider, self.lightLevel, self.lightSwitch):
+            w.setEnabled(on)
+        if not on:
+            self.lightState.setText("")
+            self.lightNote.setText("Not controlled by Vision Station - Settings > Light")
+            return
+        lit = lt.is_on is True
+        port = str(lt.cfg.get("port") or "")
+        self.lightState.setText(("On" if lit else "Off") + ("  \u00b7  " + port if port else ""))
+        self.lightNote.setText(lt.error or "")
+        if self.lightSwitch.isChecked() != lit:
+            # not blockSignals: the switch draws its knob from its own signal
+            self._syncing = True
+            try:
+                self.lightSwitch.setChecked(lit)
+            finally:
+                self._syncing = False
+        level = lt.sent_level if lt.sent_level is not None else lt.level()
+        if not self.lightSlider.isSliderDown() and not self._lightTimer.isActive() \
+                and not self.lightLevel.hasFocus():
+            self.lightLevel.blockSignals(True)
+            self.lightLevel.setValue(int(level))
+            self.lightLevel.blockSignals(False)
+            self.lightSlider.blockSignals(True)
+            self.lightSlider.setValue(int(level))
+            self.lightSlider.blockSignals(False)
+
+    def _light_changed(self, _v):
+        self._lightTimer.start(120)         # the light follows the slider as it moves
+
+    def _send_light(self):
+        lt = self._light()
+        if lt is None or not lt.enabled:
+            return
+        if not lt.set_level(int(self.lightLevel.value())):
+            self.lightNote.setText(lt.error or "the brightness was not sent")
+        self._show_light()
+
+    def _light_switch(self, on):
+        lt = self._light()
+        if lt is None or getattr(self, "_syncing", False):
+            return
+        try:
+            lt.test(on)
+        except Exception as e:
+            self.lightNote.setText(str(e))
+        self._show_light()
 
     # ---- camera ------------------------------------------------------------
     def _open_settings(self):
@@ -187,7 +466,7 @@ class LiveCameraWindow(QWidget):
         cam = self.cam
         s = cam.settings
         pc = getattr(cam, "_pylon_cam", None)
-        widgets = (self.exposure, self.gain, self.autoExp)
+        widgets = (self.exposure, self.gain, self.autoExp, self.expSlider, self.gainSlider)
         for w in widgets:
             w.blockSignals(True)
         try:
@@ -202,6 +481,8 @@ class LiveCameraWindow(QWidget):
                     self.gainLabel.setText("Gain (%s)" % unit)
             self.exposure.setValue(s.exposure_ms)
             self.gain.setValue(s.gain_db)
+            self._exp_to_slider(s.exposure_ms)
+            self._gain_to_slider(s.gain_db)
             self.autoExp.setChecked(bool(s.auto_exposure))
         finally:
             for w in widgets:
@@ -212,10 +493,11 @@ class LiveCameraWindow(QWidget):
         if not settable:
             self.exposure.setToolTip("An OpenCV device: exposure cannot be set from here")
         self.exposure.setEnabled(settable and not self.autoExp.isChecked())
+        self.expSlider.setEnabled(settable and not self.autoExp.isChecked())
         info = cam.info or {}
-        self.camName.setText("%s  %s" % (info.get("model", ""),
-                                         ("serial %s" % info["serial"]) if info.get("serial")
-                                         else ""))
+        self.camName.setText("%s   %s" % (info.get("model", "") or "Camera %d" % self.index.value(),
+                                          ("serial %s" % info["serial"]) if info.get("serial")
+                                          else ""))
         self._settings_loaded = True
 
     def _apply_angle(self, value):
@@ -241,6 +523,7 @@ class LiveCameraWindow(QWidget):
         s.gain_db = float(self.gain.value())
         s.auto_gain = False
         self.exposure.setEnabled(not s.auto_exposure)
+        self.expSlider.setEnabled(not s.auto_exposure)
         self.cam.update_settings(s)
         if self._qs is not None:
             self._qs.setValue(self._key("exposure_ms"), s.exposure_ms)
@@ -284,8 +567,11 @@ class LiveCameraWindow(QWidget):
             canvas.fit()
             self._draw_overlay()
         mean, sat = brightness(f)
-        msg = ("%d x %d   %.1f frames/s   brightness %.0f / 255   saturated %.2f%%   "
-               "focus %.0f" % (w, h, self._fps, mean, sat, focus_score(f)))
+        self.fpsChip.setText("\u25cf  %.1f fps" % self._fps)
+        if self._fps_n == 0:
+            self._show_light()               # once a second: the light's state and level
+        msg = ("%.1f frames/s     brightness %.0f / 255     burnt out %.2f %%     "
+               "sharpness %.0f     %d x %d" % (self._fps, mean, sat, focus_score(f), w, h))
         if mean < 40:
             msg += "   - dark: lengthen the exposure or add light"
         elif sat > 2.0:
@@ -352,6 +638,33 @@ class LiveCameraWindow(QWidget):
         self.timer.stop()
         self._release()
         super().closeEvent(e)
+
+
+def icons_white(name):
+    from vision_station.ui import icons
+    ic = icons.icon(name, ink="#ffffff")
+    return ic
+
+
+def theme_ink():
+    from vision_station.ui import theme
+    return theme.color("text")
+
+
+def _white(icon):
+    """The icon drawn white (on the blue Save button)."""
+    from PySide6.QtGui import QIcon, QPainter, QPixmap
+    pm = icon.pixmap(QSize(20, 20))
+    if pm.isNull():
+        return icon
+    out = QPixmap(pm.size())
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.drawPixmap(0, 0, pm)
+    p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    p.fillRect(out.rect(), QColor("white"))
+    p.end()
+    return QIcon(out)
 
 
 def saved_settings(qs, index):

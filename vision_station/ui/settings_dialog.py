@@ -396,11 +396,26 @@ class CameraPage(Page):
         g.add_row("Gain", _row(self.gainUnit, self.gain, QLabel("Auto"), self.autoGain),
                   help="Electronic brightening - adds noise; prefer exposure or light")
         self.autoWB = make_switch()
-        self.wbOnce = QPushButton("Balance Once")
-        self.wbOnce.setToolTip("Point the camera at something white or grey and press: the "
-                               "balance is held from then on")
+        self.wbOnce = QPushButton("Balance on white")
+        self.wbOnce.setToolTip(
+            "With the light on: the whitest things in view (a label, silkscreen, metal) are "
+            "made white, and the colour gains are kept below. Not the camera's own balance, "
+            "which made a green board's pictures pink.")
         g.add_row("White balance", _row(self.wbOnce, QLabel("Auto"), self.autoWB),
-                  help="Turn Auto off once the lighting is fixed")
+                  help="Keep Auto off: the gains below are set every time the camera opens")
+        # the colour gains themselves, kept and set at every start: a pink or
+        # green picture is put right here, by hand or with Balance on white
+        self.wbRed = _dspin(0.0, 15.99, 2, 0.05)
+        self.wbRed.setSpecialValueText("Camera's own")
+        self.wbBlue = _dspin(0.0, 15.99, 2, 0.05)
+        self.wbBlue.setSpecialValueText("Camera's own")
+        self.wbReset = QPushButton("Reset")
+        self.wbReset.setToolTip("Back to the camera's own colour gains (Camera's own)")
+        self.wbReset.clicked.connect(lambda: (self.wbRed.setValue(0), self.wbBlue.setValue(0)))
+        g.add_row("Red gain", self.wbRed,
+                  help="Pictures too pink: lower red and blue. Too green: raise them. Green "
+                       "stays at 1.")
+        g.add_row("Blue gain", _row(self.wbBlue, self.wbReset))
         self.rotation = _dspin(-180, 180, 1, 0.1, "\u00b0")
         g.add_row("Camera angle", self.rotation,
                   help="Positive turns clockwise. After changing the angle, capture a new "
@@ -542,6 +557,8 @@ class CameraPage(Page):
         self.gain.setValue(float(s.gain_db))
         self.autoGain.setChecked(bool(s.auto_gain))
         self.autoWB.setChecked(bool(s.auto_white_balance))
+        self.wbRed.setValue(float(getattr(s, "balance_red", 0) or 0))
+        self.wbBlue.setValue(float(getattr(s, "balance_blue", 0) or 0))
         # not on the page: set by the AI reference image for a coloured light,
         # and kept unless automatic white balance is switched on here
         self._neutral = bool(getattr(s, "neutral_balance", False))
@@ -586,6 +603,8 @@ class CameraPage(Page):
         s.gain_db = float(self.gain.value())
         s.auto_gain = self.autoGain.isChecked()
         s.auto_white_balance = self.autoWB.isChecked()
+        s.balance_red = float(self.wbRed.value())
+        s.balance_blue = float(self.wbBlue.value())
         s.neutral_balance = getattr(self, "_neutral", False) and not s.auto_white_balance
         s.rotation = round(self.rotation.value() % 360, 1)
         s.pixel_format = self.pixfmt.currentData() or "auto"
@@ -779,19 +798,40 @@ class CameraPage(Page):
         return ip
 
     def _balance_once(self):
+        """White-patch balance on what the camera sees, the light on: the
+        whitest things in view made white, and the gains put in the boxes
+        (kept with Done / Apply, set at every start)."""
+        from vision_station.hardware.camera import balance_on_white
         h = self.handle
         if h is None or getattr(h, "backend", None) != "pylon":
             self._say("Connect to the camera first.", "warn")
             return
-        try:
-            ok = h.call(lambda pc: pc.white_balance_once() if pc else False)
-            msg = ""
-        except Exception as e:
-            ok, msg = False, str(e)
         self.autoWB.setChecked(False)
-        self._say("White balanced on the current picture." if ok else
-                  "This camera cannot balance white%s." % ((": " + msg) if msg else ""),
-                  "pass" if ok else "warn")
+        qb = self.dlg.qb
+        lt = getattr(getattr(qb, "station", None), "light", None)
+        held = False
+        try:
+            if lt is not None and lt.enabled:
+                lt.hold("balance")
+                held = True
+                lt.settle()
+            self._say("Balancing on white...")
+            QApplication.processEvents()
+            ok, msg = balance_on_white(h.call, lambda: h.frame_after(None, settle=3,
+                                                                     timeout_s=5))
+            rt = h.call(lambda pc: pc.balance_ratios() if pc else None)
+        except Exception as e:
+            ok, msg, rt = False, str(e), None
+        finally:
+            if held:
+                lt.release("balance")
+        if ok and rt:
+            self.wbRed.setValue(round(rt["Red"], 2))
+            self.wbBlue.setValue(round(rt["Blue"], 2))
+            self._say("White balanced: red %.2f, blue %.2f - Done or Apply keeps them."
+                      % (rt["Red"], rt["Blue"]), "pass")
+        else:
+            self._say("Not balanced: %s." % msg, "warn")
 
     def _live(self):
         self.dlg.apply_camera()

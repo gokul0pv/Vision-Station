@@ -380,7 +380,13 @@ def test_the_network_finds_parts_on_a_synthetic_board(monkeypatch):
     # the general model: one trained for a real board (parts_trained.onnx,
     # preferred when present) rightly finds nothing on a drawn one
     from vision_station.core import part_finder as pf
-    monkeypatch.setattr(pf, "MODEL", pf.GENERAL)
+    from vision_station import paths
+    # the upright-box model (our own, kept beside the rotated-box one): the
+    # rotated-box model was taught real boards only and boxes nothing drawn
+    own = paths.model("parts", "parts_general_rust_2026-12-07.onnx")
+    if not os.path.exists(own):
+        pytest.skip("the upright-box model is not on this PC")
+    monkeypatch.setattr(pf, "MODEL", own)
     pf._NET.clear()
     img = np.full((900, 1400, 3), (40, 95, 35), np.uint8)
     rng = np.random.default_rng(0)
@@ -692,6 +698,7 @@ def test_a_found_part_box_can_be_moved_before_it_becomes_a_check(qapp, tmp_path,
         return real(img, rect, sensitivity, raw=cand)
     monkeypatch.setattr(pf, "find_parts", fake)
     monkeypatch.setattr(pf, "available", lambda: True)
+    monkeypatch.setattr(pf, "is_obb", lambda: False)        # the fake gives upright boxes
     orig = V.QuickBuild._settings
     try:
         qb, ed = _editor(tmp_path)
@@ -880,3 +887,29 @@ def test_every_settings_page_restores_its_defaults_and_keeps_where_things_are(
     assert not dlg.securityPage.restoreBtn.isEnabled()
     assert dlg.linePage.restore_defaults() is False
     dlg.close()
+
+
+def test_a_rotated_box_model_gives_each_part_its_angle(monkeypatch):
+    """A rotated-box (OBB) model: one pass, each part with its own angle,
+    folded to (-45, 45] with width and height swapped to match, nearly
+    straight parts kept straight, a duplicate box at the same place dropped."""
+    from vision_station.core import part_finder as pf
+    img = np.full((700, 900, 3), (40, 95, 35), np.uint8)
+    for cx, cy in ((200, 200), (500, 300), (700, 500)):
+        cv2.rectangle(img, (cx - 30, cy - 20), (cx + 30, cy + 20), (30, 30, 30), -1)
+    found = np.float32([[200, 200, 60, 40, 0.5],      # straight (0.5 deg read)
+                        [500, 300, 40, 60, 80.0],     # 80 deg = -10 deg, w/h swapped
+                        [700, 500, 60, 40, 30.0],     # turned 30 deg
+                        [701, 501, 58, 41, 29.0]])    # the same part again
+    scores = np.float32([0.9, 0.8, 0.85, 0.6])
+    monkeypatch.setattr(pf, "is_obb", lambda: True)
+    monkeypatch.setattr(pf, "_size", lambda: 640)
+    monkeypatch.setattr(pf, "candidates_obb", lambda im, conf=0.05, progress=None: (
+        found - np.float32([0, 0, 0, 0, 0]), scores))
+    monkeypatch.setattr(pf, "group_types", lambda im, b, **k: np.zeros(len(b), int))
+    r = pf.find_parts(img, [0, 0, 900, 700], 0.5)
+    parts = sorted(r["parts"], key=lambda p: p["box"][0])
+    assert len(parts) == 3, parts
+    assert parts[0].get("angle", 0.0) == 0.0
+    assert abs(parts[1]["angle"] + 10.0) < 0.01 and parts[1]["box"][2:] == [60, 40], parts[1]
+    assert abs(parts[2]["angle"] - 30.0) < 0.01

@@ -106,6 +106,16 @@ class _FakePylon:
         self.line.balance_once()
         return True
 
+    # the colour gains, as the real camera gives and takes them (white-patch
+    # balance, camera.balance_on_white); gains are B, G, R here
+    def balance_ratios(self):
+        b, g, r = self.line.gains
+        return {"Red": r, "Green": g, "Blue": b}
+
+    def set_balance_ratios(self, red, blue, green=1.0):
+        self.line.gains = [float(min(15.98, blue)), float(green), float(min(15.98, red))]
+        return True
+
 
 class FakeCam:
     def __init__(self, line):

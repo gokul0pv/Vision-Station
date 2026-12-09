@@ -142,6 +142,11 @@ class Gate:
 # Only while the barcode check is on in Settings -- without a scanned code
 # there is nothing to compare, and the check reads as it always did.
 COMPARE_KEY = "compare_barcode"
+# A Read text or Read code check with "Use this as the part's code": the
+# camera reads the code instead of a scanner. What it reads must pass the
+# rule above (starts with, length) or the part is NG and the rest is not
+# inspected; the code names the result folder and the XML.
+CODE_KEY = "code_from_text"
 COMPARE_TYPES = ("ocr", "code_read")
 FIXTURE_TYPES = ("align", "fixture_npoint")
 
@@ -177,7 +182,8 @@ def place_compare_checks(tools):
     the first thing checked on a part, and is found there in the list.
     Returns the ids moved."""
     marked = [t for t in tools if t.get("type") in COMPARE_TYPES
-              and (t.get("params") or {}).get(COMPARE_KEY)]
+              and ((t.get("params") or {}).get(COMPARE_KEY)
+                   or (t.get("params") or {}).get(CODE_KEY))]
     if not marked:
         return []
     rest = [t for t in tools if t not in marked]
@@ -189,6 +195,35 @@ def place_compare_checks(tools):
     moved = [t.get("id") for t in marked]
     tools[:] = new
     return moved
+
+
+def reads_code(spec):
+    """Does a job read the part's code with the camera (a check with "Use
+    this as the part's code" on)?"""
+    return any(t.get("type") in COMPARE_TYPES and t.get("enabled", True) is not False
+               and (t.get("params") or {}).get(CODE_KEY)
+               for t in (spec or {}).get("tools", []))
+
+
+def code_from_texts(texts, cfg):
+    """(code, reason): the first text read on the part that passes the rule
+    -- a whole line, or a word of it ('S/N FIC12345678' gives FIC12345678);
+    else (None, why the first one does not)."""
+    tried = []
+    for t in texts or []:
+        t = clean(t)
+        if not t:
+            continue
+        for cand in [t, t.replace(" ", "")] + t.split():
+            if cand in tried:
+                continue
+            tried.append(cand)
+            ok, _why = check(cand, cfg)
+            if ok:
+                return cand, ""
+    if not tried:
+        return None, "nothing was read"
+    return None, check(tried[0], cfg)[1] + " (read %s)" % tried[0]
 
 
 def result_cfg(base, root, code):

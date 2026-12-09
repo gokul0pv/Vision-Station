@@ -28,6 +28,10 @@ CHANNEL_ROW = ("channel", "Colour channel", "choice", "auto",
                ["auto", "grey", "red", "green", "blue"])
 # Read text and Read code both compare what they read with the scanned barcode.
 BARCODE_ROW = ("compare_barcode", "Compare barcode with barcode scanned", "bool", False, None)
+CODE_ROW = ("code_from_text", "Use this as the part's code (result folder and XML)", "bool", False,
+            None)
+# settings that cannot both be on: ticking one greys the other out
+EXCLUSIVE = (("code_from_text", "compare_barcode"),)
 # Graphics card or not is one choice for the whole application (Settings >
 # General shows what this PC uses; VS_DEVICE overrides it). A "Use GPU if
 # available" box in each AI check said the same thing again, differently for
@@ -111,6 +115,7 @@ SCHEMA = {
     "ocr": [
         ("expect_contains", "Must contain", "text", "", None),
         BARCODE_ROW,
+        CODE_ROW,
         *TEXT_ROWS,
     ],
     "image_process": [
@@ -307,6 +312,7 @@ SCHEMA = {
     ],
     "code_read": [
         BARCODE_ROW,
+        CODE_ROW,
         ("datamatrix", "Try DataMatrix", "bool", True, None),
         ("timeout_ms", "Decode timeout (ms)", "int", 800, (50, 10000, 50)),
         ("expect_regex", "Expected pattern", "text", "", None),
@@ -482,11 +488,11 @@ ESSENTIAL = {
     "led_glow": ["expect_state", "source"],
     "defect_diff": ["threshold", "min_area", "max_defects"],
     "anomaly": ["model", "threshold"],
-    "ocr": ["expect_contains", "compare_barcode", "min_confidence"],
+    "ocr": ["expect_contains", "compare_barcode", "code_from_text", "min_confidence"],
     "ocv": ["expect_text", "expect_regex", "min_confidence"],
     "ocr_auto": ["expect_contains", "min_confidence"],
     "text_detect": ["expect_contains", "min_confidence"],
-    "code_read": ["compare_barcode", "expect_regex", "datamatrix"],
+    "code_read": ["compare_barcode", "code_from_text", "expect_regex", "datamatrix"],
     "measure_length": ["nominal_mm", "tolerance_mm", "axis"],
     "caliper": ["expect_count", "nominal_width", "tolerance"],
     "find_line": ["polarity", "min_contrast"],
@@ -525,6 +531,12 @@ HELP = {
                        "part must be the scanned code, or the part is NG - Barcode not "
                        "good - and its other checks are skipped. Checking it moves this "
                        "check to just after the fixture.",
+    "code_from_text": "The camera reads the part's code here, instead of a barcode scanner: "
+                      "what it reads must pass the barcode rule in Settings > Barcode "
+                      "(starts with, number of characters), or the part is NG and its "
+                      "other checks are skipped. The code names the folder of the result "
+                      "pictures and the XML. Scanning is not asked for while a job has "
+                      "this on. Checking it moves this check to just after the fixture.",
     "ignore_stray_marks": "A pad, a solder joint or the next part at the edge of the box is "
                           "sometimes read as a letter, differently on each picture. On, those "
                           "are left out so one part gives one result every run.",
