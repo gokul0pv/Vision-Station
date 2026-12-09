@@ -1027,7 +1027,13 @@ class PartFinderPanel(QDialog):
 
     def _update_add(self):
         n = len(self.kept())
-        what = {"parts": "Part present", "ocv": "Verify text", "ocr": "Read text"}[self.mode]
+        if self.mode == "inspect":
+            # each kept part gets its checks (present, damage, text if any)
+            self.addBtn.setText("Add checks for %d part%s" % (n, "" if n == 1 else "s"))
+            self.addBtn.setEnabled(n > 0)
+            return
+        what = {"parts": "Part present", "ocv": "Verify text", "ocr": "Read text"}.get(
+            self.mode, "Part present")
         self.addBtn.setText("Add %d %s check%s" % (n, what, "" if n == 1 else "s"))
         self.addBtn.setEnabled(n > 0)
 

@@ -402,6 +402,21 @@ def test_rows_of_the_find_panel_toggle_with_a_click_anywhere(qb):
     p.close()
 
 
+def test_parts_text_and_damage_mode_shows_what_it_found(qb):
+    # the result of "Parts + their text + damage" crashed while being shown
+    # (no button label for the mode): the table stayed empty, "Finding parts..."
+    je = qb.open_job_editor(_pid(qb))
+    p = je.find_parts()
+    p.set_mode("inspect")
+    p._show({"parts": [{"box": [10, 10, 40, 40], "type": 0, "score": 0.9},
+                       {"box": [60, 10, 40, 40], "type": 0, "score": 0.9}],
+             "text_lines": [], "ms": 5, "types": 1, "device": "CPU"})
+    _pump()
+    assert p.table.rowCount() >= 1
+    assert p.addBtn.isEnabled() and "2 parts" in p.addBtn.text()
+    p.close()
+
+
 def test_the_find_panel_rows_are_readable_on_the_dark_theme(qb):
     from vision_station.ui import theme
     _drop_closed_windows()
