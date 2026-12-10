@@ -351,11 +351,19 @@ def board_colour(img, boxes):
                 px = px[rng.choice(len(px), 64, replace=False)]
             ring.append(px)
         pts = np.concatenate(ring).reshape(-1, 3) if ring else np.zeros((0, 3), np.uint8)
+        # blown-out pixels carry no colour: never the board
+        pts = pts[pts[:, 0] < 250]
         if len(pts) >= 100:
+            # the most common hue counted with its neighbouring bins: a board's
+            # green spreads over several bins, white or grey sits in one, and
+            # by single bins a white socket area won on a board turned 30 deg
             q = (pts[:, 1:] // 6).astype(np.int32)
-            key = q[:, 0] * 100 + q[:, 1]
-            vals, counts = np.unique(key, return_counts=True)
-            top = pts[key == vals[np.argmax(counts)]]
+            hist = np.zeros((44, 44), np.float32)
+            np.add.at(hist, (q[:, 0], q[:, 1]), 1.0)
+            near = cv2.boxFilter(hist, -1, (3, 3), normalize=False,
+                                 borderType=cv2.BORDER_CONSTANT)
+            ia, ib = np.unravel_index(int(np.argmax(near)), near.shape)
+            top = pts[(np.abs(q[:, 0] - ia) <= 1) & (np.abs(q[:, 1] - ib) <= 1)]
             return np.median(top, axis=0).astype(np.float32), lab
     step = max(1, int(np.sqrt(img.shape[0] * img.shape[1] / 250000.0)))
     mask = np.ones(img.shape[:2], bool)

@@ -17,7 +17,8 @@ WORK = os.path.join(ROOT, "build", "app")          # icon and version file from 
 # Ultralytics-made models (AGPL-3.0) a developer PC may still hold: the
 # application ships only its own (Find parts: parts_general.onnx)
 NOT_SHIPPED = {"parts_yoloe26s.onnx", "parts_trained.onnx", "parts_general_rust_2026-12-07.onnx",
-               "parts_general_yolo11m_obb_2026-12-08.onnx"}
+               "parts_general_yolo11m_obb_2026-12-08.onnx",
+               "parts_general_rust_p5_2026-12-09.onnx"}
 
 
 def tree(src, dest, skip=("__pycache__", "results", "dataset")):
