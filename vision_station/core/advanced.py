@@ -47,7 +47,7 @@ import cv2
 import numpy as np
 
 from vision_station import paths
-from vision_station.core import imio
+from vision_station.core import imio, trainer_guard
 
 ADV = "advanced"
 KINDS = {"presence": "part", "ocv": "text", "ocr": "text"}
@@ -839,6 +839,10 @@ class Session:
 
     def _run(self):
         try:
+            # a trainer left running by an app that died would train beside
+            # this one on the same card and folder (3+ hours, 2026-12-11)
+            if self.forge:
+                trainer_guard.stop_stale(self.adv, self.forge[0])
             if os.path.isdir(self.new):
                 shutil.rmtree(self.new, ignore_errors=True)   # a crash's leftovers
             os.makedirs(self.new, exist_ok=True)
@@ -1169,6 +1173,8 @@ class Session:
             self._proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=err, cwd=out, env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            trainer_guard.tie_to_app(self._proc)     # dies with the app
+            trainer_guard.write_pid(self.adv, self._proc.pid)
             last = {"precision": None, "recall": None}
             for raw in self._proc.stdout:
                 if self._cancel.is_set():
@@ -1203,6 +1209,7 @@ class Session:
                     got = {"error": msg, "oom": bool(m.get("oom")) or
                            "out of memory" in msg.lower()}
             self._proc.wait()
+            trainer_guard.clear_pid(self.adv)
         self._check()
         if not got:
             tail = ""

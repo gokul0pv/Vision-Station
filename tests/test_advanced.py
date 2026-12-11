@@ -1023,6 +1023,72 @@ def test_vision_forge_trains_by_default_at_640_and_installs_its_weights(tmp_path
     assert st["result"]["metrics"]["recall"] == 1.0
 
 
+def _alive(proc):
+    return proc.poll() is None
+
+
+def test_leftover_trainer_on_the_job_is_ended_before_teaching(tmp_path, forge):
+    """2026-12-11: an app died mid-teaching, its trainer ran on, and the next
+    teaching ran a second one beside it (3+ hours). The leftover is ended."""
+    import subprocess
+    from vision_station.core import trainer_guard as G
+    p = job(tmp_path)
+    adv = os.path.join(p.folder, "advanced")
+    os.makedirs(adv, exist_ok=True)
+    # a "trainer" of the same program, still working in this job's folder
+    stale = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                              os.path.join(adv, "new", "runs")])
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        G.write_pid(adv, stale.pid)
+        st = run(A.Session(p, grabber()))
+        assert st["ok"], st["error"]
+        stale.wait(5)
+        assert not _alive(stale)
+        assert _alive(other)                     # one not on this job is left alone
+        assert not os.path.exists(os.path.join(adv, G.PID_FILE))
+    finally:
+        for q in (stale, other):
+            if _alive(q):
+                q.kill()
+
+
+def test_pid_file_of_another_program_is_not_ended(tmp_path):
+    import subprocess
+    from vision_station.core import trainer_guard as G
+    q = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        G.write_pid(str(tmp_path), q.pid)
+        assert G.stop_stale(str(tmp_path), r"C:\x\vforge.exe", wait_s=1) == []
+        assert _alive(q)
+    finally:
+        q.kill()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job object")
+def test_trainer_dies_when_the_app_dies(tmp_path):
+    """The app ended hard (crash, Task Manager): its trainer ends too."""
+    import subprocess
+    pid_out = tmp_path / "child.pid"
+    app = (
+        "import subprocess, sys, os\n"
+        "sys.path.insert(0, %r)\n"
+        "from vision_station.core import trainer_guard as G\n"
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "assert G.tie_to_app(c)\n"
+        "open(%r, 'w').write(str(c.pid))\n"
+        "os._exit(1)\n" % (os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(A.__file__)))), str(pid_out)))
+    r = subprocess.run([sys.executable, "-c", app], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 1, r.stderr
+    from vision_station.core import trainer_guard as G
+    pid = int(pid_out.read_text())
+    end = time.time() + 5
+    while G._image_name(pid) and time.time() < end:
+        time.sleep(0.1)
+    assert G._image_name(pid) is None
+
+
 def test_vision_forge_zoom_is_half_the_tiles_zoom(tmp_path, forge, monkeypatch):
     p = job(tmp_path)
     got = {}
