@@ -38,7 +38,14 @@ from vision_station.ui.design import FormGroup, make_switch, page_header
 from vision_station.core import annotate as _look
 
 RESULT_DEFAULTS = {"folder": "", "which": "all", "annotated": True, "original": False,
-                   "format": "jpg", "quality": 97, "per_day": True, "labels": True,
+                   # a good part saved clean only; a rejected one marked and clean
+                   "clean_good": True,
+                   # Save with markings (below the colours): which results
+                   # also get a marked picture beside the clean one
+                   "marked_good": False, "marked_ng": True,
+                   # AVIF q55: a 20 MP picture in 0.9 MB (24 MB as PNG)
+                   "format": "avif", "quality": 55, "format_v": 2,
+                   "per_day": True, "labels": True,
                    "banner": True, "ok_colour": _look.DEFAULT_OK,
                    "ng_colour": _look.DEFAULT_NG, "line_scale": 1.0}
 LINE_SCALE_NAMES = {0.5: "Thin", 1.0: "Standard", 1.5: "Thick", 2.0: "Extra thick", 3.0: "Heavy"}
@@ -86,10 +93,16 @@ def load_result_settings(qs):
         return out
     raw = qs.value("results/saving")
     if raw:
+        saved = {}
         try:
-            out.update(json.loads(str(raw)))
+            saved = dict(json.loads(str(raw)))
         except (TypeError, ValueError):
             pass
+        out.update(saved)
+        if int(saved.get("format_v") or 0) < 2:
+            # saved before AVIF: PNG (24 MB a picture) / JPEG 97 (6 MB) made
+            # the results folder grow by gigabytes a day -- once, to AVIF
+            out.update(format="avif", quality=55, format_v=2)
     return out
 
 
@@ -872,6 +885,11 @@ class ResultsPage(Page):
         self.which = _combo([("Every part", "all"), ("Rejected parts only", "fail"),
                              ("Accepted parts only", "pass")], 220)
         g.add_row("Save", self.which)
+        self.cleanGood = make_switch(True)
+        g.add_row("Clean picture of every part", self.cleanGood,
+                  help="Every part is saved clean - nothing drawn on it - and, as chosen under "
+                       "Save with markings (below the colours), also marked where it passed or "
+                       "failed. Off: the Annotated / Original switches below decide")
         self.annotated = make_switch(True)
         g.add_row("Annotated picture", self.annotated,
                   help="The result page's boxes and verdict on the full-resolution image")
@@ -883,15 +901,18 @@ class ResultsPage(Page):
         self.original = make_switch(False)
         g.add_row("Original picture", self.original,
                   help="Exactly what the camera delivered - full resolution, nothing drawn")
-        self.format = _combo([("JPEG - best quality", "jpg"),
-                              ("PNG - lossless", "png")], 220)
-        g.add_row("File format", self.format)
-        self.quality = _ispin(70, 100, 1, width=90)
-        g.add_row("JPEG quality", self.quality)
-        self.format.currentIndexChanged.connect(
-            lambda _i: self.quality.setEnabled(self.format.currentData() == "jpg"))
-        self.annotated.toggled.connect(lambda on: (self.labels.setEnabled(on),
-                                                   self.banner.setEnabled(on)))
+        self.format = _combo([("AVIF - small, about 1 MB", "avif"),
+                              ("JPEG - about 3-6 MB", "jpg"),
+                              ("PNG - lossless, about 24 MB", "png")], 220)
+        g.add_row("File format", self.format,
+                  help="AVIF quality 55 keeps a 20-megapixel picture under 1 MB and differs from "
+                       "the camera's picture less than its own noise does. Lossless (PNG) "
+                       "cannot be made small: the camera's noise is most of the picture")
+        self.quality = _ispin(30, 100, 1, width=90)
+        g.add_row("Quality", self.quality, help="AVIF 55 / JPEG 90 suggested")
+        self.format.currentIndexChanged.connect(self._format_changed)
+        self.annotated.toggled.connect(lambda _on: self._enable_kinds())
+        self.cleanGood.toggled.connect(lambda _on: self._enable_kinds())
 
         # OK / NG colours and line thickness: on screen, in saved pictures
         from vision_station.ui.accent_picker import AccentPicker, interlock
@@ -905,6 +926,20 @@ class ResultsPage(Page):
         interlock(self.okColour, self.ngColour)
         g.add_row("OK colour", self.okColour)
         g.add_row("NG colour", self.ngColour)
+        # Save with markings: a marked copy (boxes, words, verdict drawn in
+        # the colours above) for good and / or NG parts, beside the clean one
+        self.markedGood = QPushButton("Good pictures")
+        self.markedNg = QPushButton("NG pictures")
+        for b, tip in ((self.markedGood, "Good parts: also saved with their markings"),
+                       (self.markedNg, "NG parts: also saved marked where they failed")):
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setMinimumWidth(130)
+            b.setToolTip(tip)
+            b.toggled.connect(lambda on, b=b: self._mark_button(b, on))
+        g.add_row("Save with markings", _row(self.markedGood, self.markedNg),
+                  help="Pressed: that kind of part is also saved with its markings drawn "
+                       "in the OK / NG colours above. The clean picture is always kept")
         self.lineScale = _combo([("%s  (x%g)" % (LINE_SCALE_NAMES[v], v), v)
                                  for v in _look.LINE_SCALES], 220)
         self.lineScale.setCurrentIndex(self.lineScale.findData(1.0))
@@ -950,12 +985,41 @@ class ResultsPage(Page):
         lab = d.get("labels", True)
         self.labels.setCurrentIndex(1 if lab == "failed" else 0 if lab is True else 2)
         self.banner.setChecked(bool(d.get("banner", True)))
-        self.format.setCurrentIndex(max(0, self.format.findData(d.get("format", "jpg"))))
-        self.quality.setValue(int(d.get("quality", 97)))
-        self.quality.setEnabled(self.format.currentData() == "jpg")
-        self.labels.setEnabled(self.annotated.isChecked())
-        self.banner.setEnabled(self.annotated.isChecked())
+        self.format.setCurrentIndex(max(0, self.format.findData(d.get("format", "avif"))))
+        self.quality.setValue(int(d.get("quality", 55)))
+        self.quality.setEnabled(self.format.currentData() != "png")
+        self.cleanGood.setChecked(bool(d.get("clean_good", True)))
+        self.markedGood.setChecked(bool(d.get("marked_good", False)))
+        self.markedNg.setChecked(bool(d.get("marked_ng", True)))
+        self._mark_button(self.markedGood, self.markedGood.isChecked())
+        self._mark_button(self.markedNg, self.markedNg.isChecked())
+        self._enable_kinds()
         self._show_look(d.get("ok_colour"), d.get("ng_colour"), d.get("line_scale", 1.0))
+
+    def _format_changed(self, _i=None):
+        f = self.format.currentData()
+        self.quality.setEnabled(f != "png")
+        # each format's own sensible quality when switched to it
+        if f == "avif" and self.quality.value() > 80:
+            self.quality.setValue(55)
+        elif f == "jpg" and self.quality.value() < 70:
+            self.quality.setValue(90)
+
+    def _mark_button(self, b, on):
+        b.setText(("\u2713  " if on else "") + ("Good pictures" if b is self.markedGood
+                                               else "NG pictures"))
+
+    def _enable_kinds(self):
+        """Good parts clean: the Annotated / Original switches do not apply
+        (a rejected part gets both); the marking options do (its marked one)."""
+        own = not self.cleanGood.isChecked()
+        self.annotated.setEnabled(own)
+        self.original.setEnabled(own)
+        self.markedGood.setEnabled(not own)
+        self.markedNg.setEnabled(not own)
+        marks = not own or self.annotated.isChecked()
+        self.labels.setEnabled(marks)
+        self.banner.setEnabled(marks)
 
     def _show_look(self, ok, ng, scale):
         from vision_station.ui.accent_picker import set_pair
@@ -982,6 +1046,9 @@ class ResultsPage(Page):
     def values(self):
         return {"folder": self.folder.text().strip(), "which": self.which.currentData(),
                 "annotated": self.annotated.isChecked(), "original": self.original.isChecked(),
+                "clean_good": self.cleanGood.isChecked(),
+                "marked_good": self.markedGood.isChecked(),
+                "marked_ng": self.markedNg.isChecked(), "format_v": 2,
                 "labels": self.labels.currentData(), "banner": self.banner.isChecked(),
                 "format": self.format.currentData(), "quality": int(self.quality.value()),
                 "ok_colour": self.okColour.colour(), "ng_colour": self.ngColour.colour(),
@@ -1122,13 +1189,15 @@ class BarcodePage(Page):
     def values(self):
         return self.form.values()
 
-    KEEPS = "how the scanner is connected (keyboard or COM port, baud) and the folder"
+    KEEPS = "the scanning mode, the scanner's port (speed, parity) and the folder"
 
     def restore_defaults(self):
         from vision_station.core import barcode as rules
         v = self.form.values()
         self.form.show_values(dict(rules.DEFAULTS, **{k: v[k] for k in
-                                                      ("source", "port", "baud", "folder")
+                                                      ("mode", "auto_port", "auto_baud",
+                                                       "auto_parity", "auto_found",
+                                                       "auto_read_ms", "folder")
                                                       if k in v}))
 
 

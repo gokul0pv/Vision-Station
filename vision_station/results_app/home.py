@@ -41,10 +41,48 @@ def unpack(path):
         with open(done, encoding="utf-8") as f:
             info = json.load(f)
         if os.path.isdir(os.path.join(root, info.get("app_id", ""))):
+            _touch(done)
+            prune(keep=folder)
             return root, info["app_id"], manifest
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
     app_id = package.import_package(path, root)
     with open(done, "w", encoding="utf-8") as f:
         json.dump({"app_id": app_id, "package": os.path.abspath(path)}, f)
+    prune(keep=folder)
     return root, app_id, manifest
+
+
+KEEP = 2      # unpacked packages kept: the one open and the one before
+
+
+def _touch(path):
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def prune(keep=None, n=KEEP):
+    """Older unpacked packages deleted: every export opened was kept for
+    ever (7 GB on the line PC, 12-11). The n most recently opened stay --
+    their image sources changed here with them; `keep` always."""
+    base = base_folder()
+    try:
+        entries = [os.path.join(base, d) for d in os.listdir(base)]
+    except OSError:
+        return []
+
+    def used(d):
+        try:
+            return os.path.getmtime(os.path.join(d, "unpacked.json"))
+        except OSError:
+            return 0.0
+    dirs = sorted((d for d in entries if os.path.isdir(d)), key=used, reverse=True)
+    gone = []
+    for d in dirs[n:]:
+        if keep and os.path.normcase(os.path.abspath(d)) == os.path.normcase(os.path.abspath(keep)):
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        gone.append(d)
+    return gone

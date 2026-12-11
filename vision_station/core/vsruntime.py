@@ -423,7 +423,7 @@ class Application:
         if isinstance(source, str) and source.startswith("camera:"):
             return [source]
         if isinstance(source, str) and os.path.isdir(source):
-            exts = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+            exts = (".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")
             return sorted(os.path.join(source, f) for f in os.listdir(source)
                           if f.lower().endswith(exts))
         return [source]

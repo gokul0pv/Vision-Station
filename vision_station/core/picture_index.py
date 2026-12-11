@@ -18,9 +18,12 @@ import re
 import threading
 import time
 
-IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".avif", ".bmp", ".tif", ".tiff"}
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME = re.compile(r"^(\d{2})(\d{2})(\d{2})_(\d{3})_")
+# a scanned part's picture named by its code (2026-12-10 on):
+# CODE_Job_2026-12-10_143502_118 -- the verdict already cut off
+_CODED = re.compile(r"_(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})(\d{2})_(\d{3})$")
 MAX_DEPTH = 4             # root/day/code/file is 3; one more for safety
 
 
@@ -45,6 +48,19 @@ class Picture:
             stem = stem[:-len("_original")]
         self.verdict = "ACCEPT" if stem.endswith("_ACCEPT") else \
             "REJECT" if stem.endswith("_REJECT") else ""
+        self.key = rel.lower()
+        bare = stem[:-len("_ACCEPT")] if self.verdict else stem
+        c = _CODED.search(bare)
+        if c is not None:
+            # CODE_Job_day_time: the job is what lies between the code and the day
+            from vision_station.core.result_images import _safe
+            head = bare[:c.start()]
+            pre = _safe(self.code) + "_" if self.code else ""
+            job = head[len(pre):] if pre and head.startswith(pre) else head.partition("_")[2]
+            self.job = (job or head).replace("_", " ")
+            self.time = "%s:%s:%s" % c.groups()[1:4]
+            self.day = self.day or c.group(1)
+            return
         m = _TIME.match(stem)
         self.time = "%s:%s:%s" % m.groups()[:3] if m else \
             time.strftime("%H:%M:%S", time.localtime(mtime))
@@ -177,10 +193,15 @@ class PictureIndex:
         items = self._newest_first()
         exact, starts, rest = [], [], []
         whole = " ".join(words)
+        if not originals:
+            # a clean picture is still listed when its part has no marked one
+            # (a good part saved without markings)
+            marked = {os.path.splitext(p.path)[0] for p in items if not p.original}
         for p in items:
             if verdict and p.verdict != verdict:
                 continue
-            if not originals and p.original:
+            if not originals and p.original and \
+                    os.path.splitext(p.path)[0][:-len("_original")] in marked:
                 continue
             k = p.key
             if words and not all(w in k for w in words):

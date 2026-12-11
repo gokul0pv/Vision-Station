@@ -3,6 +3,10 @@ zip of that folder to copy to another PC.
 
     python packaging/build.py            build and zip
     python packaging/build.py --no-zip   build only
+    python packaging/build.py --install-only
+                                         put the last build in place (it is
+                                         left in build/dist_new when the
+                                         program was running), then zip
 
 Needs PyInstaller (pip install pyinstaller) and the networks in models/
 (scripts/get_ocr_models.py, scripts/make_backbone.py, scripts/make_part_model.py).
@@ -77,11 +81,52 @@ def make_icon(path):
     shutil.copyfile(mk.main(), path)
 
 
+def make_result_icon(path):
+    """VisionResult.exe's own icon: the viewfinder mark (results_app/logo.py)."""
+    from PySide6.QtGui import QGuiApplication
+    app = QGuiApplication.instance() or QGuiApplication(["build"])
+    from vision_station.results_app import logo
+    logo.write_ico(path)
+    del app
+
+
+def install(fresh, app_dir):
+    """The new program files into app_dir; everything else there (projects,
+    logs, anything the operator made) is left as it is. Returns the names
+    kept."""
+    os.makedirs(app_dir, exist_ok=True)
+    # a running VisionStation.exe / VisionResult.exe: its files cannot be
+    # replaced, and stopping half way would leave a broken program -- the
+    # new build is left in build\dist_new instead
+    for exe in ("VisionStation.exe", "VisionResult.exe"):
+        path = os.path.join(app_dir, exe)
+        if os.path.isfile(path):
+            try:
+                open(path, "r+b").close()
+            except OSError:
+                raise SystemExit("  %s is running - close it and build again (the new build "
+                                 "is in %s, nothing in %s was changed)" % (exe, fresh, app_dir))
+    program = set(os.listdir(fresh))
+    for name in program:
+        old = os.path.join(app_dir, name)
+        if os.path.isdir(old):
+            shutil.rmtree(old)
+        elif os.path.exists(old):
+            os.remove(old)
+        src = os.path.join(fresh, name)
+        if os.path.isdir(src):
+            shutil.copytree(src, old)
+        else:
+            shutil.copy2(src, old)
+    return sorted(n for n in os.listdir(app_dir) if n not in program)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     v = version()
     os.makedirs(WORK, exist_ok=True)
     make_icon(os.path.join(WORK, "VisionStation.ico"))
+    make_result_icon(os.path.join(WORK, "VisionResult.ico"))
     parts = (v.split(".") + ["0", "0", "0"])[:3]
     with open(os.path.join(WORK, "version.txt"), "w", encoding="utf-8") as f:
         f.write(VERSION_FILE.format(version=v, v0=parts[0], v1=parts[1], v2=parts[2]))
@@ -93,27 +138,45 @@ def main(argv=None):
               "be possible (copy vforge.exe and WebView2Loader.dll from the Vision on Rust "
               "build)")
 
-    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
-           "--distpath", DIST, "--workpath", os.path.join(ROOT, "build", "pyinstaller"),
-           os.path.join(HERE, "vision_station.spec")]
-    print("  building Vision Station %s ..." % v)
-    r = subprocess.run(cmd, cwd=ROOT)
-    if r.returncode:
-        return r.returncode
-    app_dir = os.path.join(DIST, "VisionStation")
-    with open(os.path.join(app_dir, "README.txt"), "w", encoding="utf-8") as f:
+    # Built beside, never in dist\VisionStation: PyInstaller --noconfirm
+    # deletes its output folder whole, and the operator's work lives in
+    # dist\VisionStation (projects\, logs\) -- a build there once deleted a
+    # taught application. Only the program files are swapped in (install()).
+    fresh_root = os.path.join(ROOT, "build", "dist_new")
+    fresh = os.path.join(fresh_root, "VisionStation")
+    if "--install-only" in argv:
+        # the last build (left in build\dist_new while the program was
+        # running) put in place, without building again
+        if not os.path.isfile(os.path.join(fresh, "VisionStation.exe")):
+            print("  nothing built yet in %s" % fresh)
+            return 1
+    else:
+        cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+               "--distpath", fresh_root, "--workpath",
+               os.path.join(ROOT, "build", "pyinstaller"),
+               os.path.join(HERE, "vision_station.spec")]
+        print("  building Vision Station %s ..." % v)
+        r = subprocess.run(cmd, cwd=ROOT)
+        if r.returncode:
+            return r.returncode
+    with open(os.path.join(fresh, "README.txt"), "w", encoding="utf-8") as f:
         f.write(README.format(version=v))
-    shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(app_dir, "LICENSE.txt"))
+    shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(fresh, "LICENSE.txt"))
+    app_dir = os.path.join(DIST, "VisionStation")
+    kept = install(fresh, app_dir)
     print("  application: %s" % os.path.join(app_dir, "VisionStation.exe"))
     print("  result only: %s" % os.path.join(app_dir, "VisionResult.exe"))
+    if kept:
+        print("  kept:        %s" % ", ".join(kept))
 
     if "--no-zip" not in argv:
+        # the program only: no one's projects or logs in the zip
         z = os.path.join(DIST, "VisionStation-%s-win64.zip" % v)
         with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            for root, _dirs, files in os.walk(app_dir):
+            for root, _dirs, files in os.walk(fresh):
                 for name in files:
                     full = os.path.join(root, name)
-                    zf.write(full, os.path.join("VisionStation", os.path.relpath(full, app_dir)))
+                    zf.write(full, os.path.join("VisionStation", os.path.relpath(full, fresh)))
         print("  zip:         %s  (%.0f MB)" % (z, os.path.getsize(z) / 1e6))
     return 0
 

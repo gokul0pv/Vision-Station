@@ -377,6 +377,8 @@ def test_the_light_waits_before_and_stays_on_after_the_picture(qb, qapp, monkeyp
     src.mode = "camera"
     t0 = time.perf_counter()
     assert qb.station.run_once(gate=False)
+    while not lit_for and time.perf_counter() - t0 < 3:
+        _pump(qapp, 0.005)                 # the picture is taken on the camera's thread
     assert lit_for[0] >= 0.24, "the picture was taken %.0f ms after the light came on" % (
         lit_for[0] * 1000)
     assert dev.on[1], "off the moment the picture was taken"
@@ -786,3 +788,35 @@ def test_a_job_without_a_level_gets_one_before_its_picture(qb, qapp, monkeypatch
     import json
     assert json.load(open(p.path, encoding="utf-8"))["light_level"] == lv, "not kept"
     assert qb.station.ensure_light_level(pid) == lv, "matched again"
+
+
+def test_an_off_lost_to_a_silent_controller_is_sent_again(monkeypatch):
+    # 12-10 on the line: the controller stopped answering just as a run's
+    # light was released -- the 'off' was lost and nothing sent it again
+    # until the next picture, so the light stayed on
+    monkeypatch.setattr(L.Light, "RETRY_S", 0.2)
+    dev = FakeController()
+    lt = _light(dev, always_on=False)
+    lt.hold("run 1")
+    assert dev.lit()
+    dev.dead = True                          # no answer now
+    lt.release("run 1")
+    assert dev.on[1], "the fake should still be on (its off was lost)"
+    assert lt.error, "the lost off was not noticed"
+    dev.dead = False                         # answering again
+    end = time.monotonic() + 3.0
+    while dev.on[1] and time.monotonic() < end:
+        time.sleep(0.05)
+    assert not dev.on[1], "the light was left on after the controller came back"
+    lt.shutdown()
+
+
+def test_the_scanner_never_probes_the_lights_port():
+    from vision_station.hardware.auto_scanner import AutoReader
+    light = {"port": ""}
+    r = AutoReader({"mode": "auto", "auto_found": ["COM7", 9600, "E"]}, lambda c: None,
+                   lambda s, t: None, skip_ports=lambda: [light["port"]],
+                   ports=lambda: ["COM1", "COM7", "COM8"])
+    light["port"] = "COM7"                   # the light's settings read after the scanner started
+    c = r.candidates()
+    assert c and all(p != "COM7" for p, _b, _q in c), c

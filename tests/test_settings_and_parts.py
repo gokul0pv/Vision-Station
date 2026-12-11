@@ -305,14 +305,14 @@ def test_result_pictures_are_saved_annotated_and_original(tmp_path):
     assert not ri.wanted({"folder": "x", "which": "fail"}, "PASS")
     assert not ri.wanted({"folder": "", "which": "all"}, "FAIL")
     assert not ri.wanted({"folder": "x", "which": "all", "annotated": False,
-                          "original": False}, "FAIL")
+                          "original": False, "clean_good": False}, "FAIL")
 
 
 def test_the_station_saves_each_result_picture_in_the_background(tmp_path):
     from vision_station.core import result_images as ri
     w = ri.ResultImageWriter()
     w.configure({"folder": str(tmp_path), "which": "fail", "annotated": True,
-                 "format": "jpg", "quality": 95, "per_day": False})
+                 "format": "jpg", "quality": 95, "per_day": False, "clean_good": False})
     img = np.full((120, 160, 3), 50, np.uint8)
     ok = dict(_result(), verdict="PASS")
     assert not w.submit(img, ok, "job")              # accepted parts not asked for
@@ -871,8 +871,8 @@ def test_every_settings_page_restores_its_defaults_and_keeps_where_things_are(
     bc.restore_defaults()
     after = bc.values()
     assert after["prefix"] == rules.DEFAULTS["prefix"] and after["length"] == rules.DEFAULTS["length"]
-    assert (after["source"], after["port"], after["baud"]) == \
-        (before["source"], before["port"], before["baud"])
+    keep = ("mode", "auto_port", "auto_baud", "auto_parity")
+    assert [after[k] for k in keep] == [before[k] for k in keep]
     # light: levels and timing back, the port kept
     from vision_station.hardware import light as L
     lp = dlg.lightPage

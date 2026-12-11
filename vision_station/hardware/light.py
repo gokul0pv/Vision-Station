@@ -256,7 +256,7 @@ def _port_order(name):
 def _open_serial(port, timeout):
     import serial
     return serial.Serial(port, BAUD, bytesize=8, parity="N", stopbits=1,
-                         timeout=timeout, write_timeout=1.0)
+                         timeout=timeout, write_timeout=0.5)
 
 
 class LightController:
@@ -294,8 +294,11 @@ class LightController:
             self.open()
             try:
                 self._s.reset_input_buffer()
+                # write() returns once sent (write_timeout bounds it). No
+                # flush(): pyserial's waits for the out-queue to empty with
+                # no time limit -- a stuck USB adapter held the lock, and the
+                # window waiting on it froze (12-10: 28 s, Write timeout)
                 self._s.write(data)
-                self._s.flush()
                 got = self._s.read(answer_len)
                 if 0 < len(got) < answer_len and got[:1] != b"&":
                     got += self._s.read(answer_len - len(got))
@@ -378,6 +381,8 @@ class Light:
         self._lock = threading.RLock()
         self.on_change = []           # told (is_on, error) after every change
         self.on_level = []            # told the new brightness when it is changed
+        self._retry_timer = None      # the wanted on/off sent again after a failure
+        self._closed = False
         atexit.register(self.shutdown)
         global _APP
         _APP = self
@@ -408,6 +413,7 @@ class Light:
                 if cfg.get("port") != old.get("port"):
                     self.found = {}           # another controller: its own levels
             self.cfg = cfg
+            self._closed = False              # a new setting: in use again (shutdown above)
             self.error = ""
             self._next_try = 0.0
             if self.enabled:
@@ -506,6 +512,26 @@ class Light:
         except LightError as e:
             self._fail(e)
 
+    def _retry_later(self):
+        """The wanted state could not be sent (no answer, port busy): tried
+        again in a few seconds, and again, until it is. Before, nothing sent
+        it again until the next picture -- an 'off' lost to a controller
+        that did not answer left the light on (78 s on the line, 12-10)."""
+        if self._retry_timer is not None or self._closed or not self.enabled:
+            return
+        t = threading.Timer(self.RETRY_S + 0.2, self._retry)
+        t.daemon = True
+        self._retry_timer = t
+        t.start()
+
+    def _retry(self):
+        with self._lock:
+            self._retry_timer = None
+            if self._closed or not self.enabled:
+                return
+            if self.ctl is None or self.is_on != self.wanted():
+                self._update()
+
     def _update(self):
         want = self.wanted()
         if not self.enabled:
@@ -515,10 +541,12 @@ class Light:
             return
         if self.ctl is None:
             if not self._connect():
+                self._retry_later()
                 self._notify()
                 return
             self._apply_brightness()
             if self.ctl is None:
+                self._retry_later()
                 self._notify()
                 return
         try:
@@ -535,6 +563,7 @@ class Light:
             self.error = ""
         except LightError as e:
             self._fail(e)
+            self._retry_later()
         self._notify()
 
     def _notify(self):
@@ -611,8 +640,24 @@ class Light:
         if lv is None or not self.enabled:
             return None
         if lv != self.sent_level:
-            self.send_level(lv)
-            log("job %s at level %d" % (pid, lv))
+            ok = self.send_level(lv)
+            if not ok:
+                # The controller missed it (12-10 on the line: "Write timeout"
+                # right after "job_1 at level 39"): the picture was then taken
+                # at the last job's level (16-20), too dark for the small R15
+                # print -- NG, and Good on a second run once it had
+                # reconnected. Connected again now and sent again, and the
+                # light switched back on, before the picture.
+                with self._lock:
+                    self._next_try = 0.0
+                ok = self.send_level(lv)
+                if ok:
+                    with self._lock:
+                        if self.wanted() and self.is_on is not True:
+                            self._update()
+                    self.settle()
+            log("job %s at level %d%s" % (pid, lv, "" if ok else
+                                          " NOT SET - the controller did not answer"))
         return lv
 
     def match_reference(self, reference, grab, progress=None, stop=None):
@@ -739,6 +784,10 @@ class Light:
         on -- its state whenever the application is not running. Safe to call
         twice; also run when Python exits."""
         with self._lock:
+            self._closed = True
+            t, self._retry_timer = self._retry_timer, None
+            if t is not None:
+                t.cancel()
             ctl = self.ctl
             if ctl is None and self.enabled and self.found:
                 try:

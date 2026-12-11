@@ -83,6 +83,13 @@ class _Loader(QObject):
                 # shrinking it; a small one whole, or it would be blurred
                 flag = cv2.IMREAD_REDUCED_COLOR_4 if data.size > 1_500_000 else cv2.IMREAD_COLOR
                 img = cv2.imdecode(data, flag)
+                if img is None:
+                    # an AVIF result picture (OpenCV has no AVIF): Pillow
+                    from vision_station.core import imio
+                    img = imio._avif_decode(data.tobytes())
+                    if img is not None and img.shape[1] > 2000:
+                        img = cv2.resize(img, (img.shape[1] // 4, img.shape[0] // 4),
+                                         interpolation=cv2.INTER_AREA)
             except Exception:
                 img = None
             if img is None:

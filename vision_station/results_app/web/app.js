@@ -38,6 +38,9 @@ function poll() {
 
 function render(s) {
   S = s;
+  // Settings > General > Appearance: light or dark, as the station's
+  const th = s.theme === "dark" ? "dark" : "light";
+  if (document.documentElement.dataset.theme !== th) document.documentElement.dataset.theme = th;
   $("clock").textContent = s.time || "";
   const on = !!s.app;
   $("welcome").classList.toggle("on", !on);
@@ -52,8 +55,8 @@ function render(s) {
   drawView(s.show, s);
   // a result's job state and board verdict appear with its picture, not before
   const fresh = !s.show || !s.show.image || s.show.image.key === shownKey;
-  if (fresh && changed("flow", [s.jobs, s.board, s.barcode, s.show && s.show.pid])) drawFlow(s);
-  if (changed("board", [s.board, s.barcode, s.running, s.continuous, s.last_board && s.last_board.code])) drawBoard(s);
+  if (fresh && changed("flow", [s.jobs, s.board, s.barcode, s.show && s.show.pid, s.xml])) drawFlow(s);
+  if (changed("board", [s.board, s.barcode, s.running, s.continuous, s.last_board && s.last_board.code, s.loop])) drawBoard(s);
   if (changed("alerts", s.jobs.filter((j) => j.problem || j.state === "error").map((j) => [j.pid, j.problem, j.error, j.source]))) drawAlerts(s.jobs);
   if (fresh && changed("verdict", [s.board && s.board.code, s.board && s.board.busy, s.board && s.board.taken, s.last_board, s.barcode.cycles, s.show && s.show.verdict, s.show && s.show.pid, s.running, shownKey])) drawVerdict(s);
   if (changed("recent", s.recent)) drawRecent(s.recent);
@@ -64,7 +67,7 @@ function render(s) {
 // ---------------------------------------------------------------- parts
 function drawDevices(list) {
   $("devices").innerHTML = list.map((d, i) =>
-    `<div class="dev ${d.state}" style="animation-delay:${i * 60}ms" title="${esc(d.text)}"><i></i>${esc(d.name)}<small>${esc(d.text)}</small></div>`).join("");
+    `<div class="dev ${d.state}" title="${esc(d.text)}"><i></i>${esc(d.name)}<small>${esc(d.text)}</small></div>`).join("");
 }
 
 const DOT = { pass: "✓", fail: "✕", notset: "!", error: "!", busy: "", next: "", waiting: "" };
@@ -89,9 +92,12 @@ function drawFlow(s) {
     before = before && done;
   });
   if (cyc) {
-    const all = s.jobs.length && s.jobs.every((j) => ["pass", "fail"].includes(j.state)) && !s.board;
-    nodes.push(`<div class="node ${before && s.board ? "done" : ""} n-waiting"><div class="dot" style="font-size:10px;color:#64748b">XML</div>
-      <div class="lbl">Result</div><div class="sub">after all jobs</div></div>`);
+    // the board's XML: green once written, red when it could not be, grey when off
+    const x = s.xml || { state: "off" };
+    const xs = { written: ["n-pass done", "✓", "XML written"], failed: ["n-fail done failed", "!", "XML not written"],
+                 off: ["n-off", "XML", "XML off"], waiting: ["n-waiting " + (before && s.board ? "done" : ""), "XML", "after all jobs"] }[x.state] || ["n-waiting", "XML", ""];
+    nodes.push(`<div class="node xml ${xs[0]}" title="${esc(x.error || x.file || "")}"><div class="dot">${xs[1]}</div>
+      <div class="lbl">Result</div><div class="sub">${xs[2]}</div></div>`);
   }
   $("flow").innerHTML = nodes.join("");
   $("flow").querySelectorAll(".node.job").forEach((n) => n.onclick = () => call("show", n.dataset.pid));
@@ -132,9 +138,9 @@ function drawView(show, s) {
         shownKey = want;
         detailKey = "";
         img.style.opacity = live ? 1 : .55;
-        img.classList.remove("fresh"); void img.offsetWidth; img.classList.add("fresh");
-        $("backdrop").style.backgroundImage = `url("${url}")`;
-        resetZoom();
+        // the picture changes in place: no fade, no re-tinted background
+        // (both flashed the whole page at every result)
+        if (Z.k !== 1) resetZoom();
         if (S) render(S);                         // its outlines, checks and verdict now
       };
       img.onload = reveal;
@@ -154,8 +160,11 @@ function fit() {
   const im = S && S.show && S.show.image;
   if (!im) return;
   const k = Math.min(st.clientWidth / im.w, st.clientHeight / im.h);
-  fr.style.width = Math.floor(im.w * k) + "px";
-  fr.style.height = Math.floor(im.h * k) + "px";
+  const w = Math.floor(im.w * k) + "px", h = Math.floor(im.h * k) + "px";
+  // every poll asks: the page is laid out again only when the size changed
+  if (fr.style.width === w && fr.style.height === h) return;
+  fr.style.width = w;
+  fr.style.height = h;
   applyZoom();
 }
 addEventListener("resize", fit);
@@ -247,7 +256,7 @@ function drawOverlay(show, im) {
     const pts = sh.pts.map((p) => p.join(",")).join(" ");
     const st = sh.status === "pass" ? "" : sh.status;
     const tag = sh.closed ? "polygon" : "polyline";
-    return `<${tag} class="s ${st} ${sh.closed ? "" : "open"}" points="${pts}" style="animation-delay:${(k++) * 45}ms"><title>${esc(t.id)} ${esc(t.text)}</title></${tag}>`;
+    return `<${tag} class="s ${st} ${sh.closed ? "" : "open"}" points="${pts}"><title>${esc(t.id)} ${esc(t.text)}</title></${tag}>`;
   })).join("");
 }
 
@@ -261,7 +270,7 @@ function drawChecks(tools) {
     return;
   }
   $("checks").innerHTML = list.map((t, i) =>
-    `<div class="chk ${t.status}" style="animation-delay:${Math.min(i, 20) * 30}ms" title="${esc(t.message)}"><i></i><b>${esc(t.id)}</b><span>${esc(t.text)}${t.ai != null ? " · AI " + t.ai.toFixed(2) : ""}</span></div>`).join("");
+    `<div class="chk ${t.status}" title="${esc(t.message)}"><i></i><b>${esc(t.id)}</b><span>${esc(t.text)}${t.ai != null ? " · AI " + t.ai.toFixed(2) : ""}</span></div>`).join("");
 }
 
 function drawBoard(s) {
@@ -271,7 +280,13 @@ function drawBoard(s) {
   const text = b ? b.code : s.last_board ? s.last_board.code : "Scan a barcode";
   if (code.textContent !== text) { code.textContent = text; code.classList.remove("fresh"); void code.offsetWidth; code.classList.add("fresh"); }
   code.style.color = b ? "" : "var(--faint)";
+  drawLoop(s.loop, s.barcode.on);
   const btns = [];
+  // Read the code: When Scan is pressed -- nothing is read until then
+  if (s.loop && s.loop.button)
+    btns.push(`<button class="btn primary scanbtn" data-c="scan_now" ${s.loop.can_scan ? "" : "disabled"} title="Read the board's code now (F6)">${s.loop.stage === "scanning" ? "Scanning…" : "Scan"}</button>`);
+  if (s.loop && s.loop.can_read_again)
+    btns.push(`<button class="btn primary" data-c="rescan" title="Take the code under the scanner once more - the same board inspected again">Read again</button>`);
   if (s.barcode.cycles) {
     btns.push(`<button class="btn primary" data-c="capture" ${!b || b.busy ? "disabled" : ""}>Capture</button>`);
     btns.push(`<button class="btn" data-c="undo" ${!b || !b.can_undo ? "disabled" : ""}>Undo last job</button>`);
@@ -282,14 +297,27 @@ function drawBoard(s) {
   if (!s.barcode.on) {
     card.style.display = "";
     code.textContent = s.running ? "Inspecting…" : "Ready";
-    $("scanForm").style.display = "none";
     $("boardBtns").innerHTML = `<button class="btn primary" data-c="capture" ${s.running ? "disabled" : ""}>Run once</button>
       <button class="btn ${s.continuous ? "on" : ""}" data-c="continuous">${s.continuous ? "Stop" : "Run continuously"}</button>`;
-  } else $("scanForm").style.display = "";
+  }
   $("boardBtns").querySelectorAll("[data-c]").forEach((x) => x.onclick = async () => {
     if (x.dataset.c === "cancel" && !confirm("Cancel board " + (S.board && S.board.code) + "? No XML is written for it.")) return;
     await call(x.dataset.c); poll();
   });
+}
+
+// The loop every board goes round, the step it is at, and what it waits for
+// (QuickBuild.scan_loop) -- the same words as Vision Station's barcode bar.
+const STEPS = ["Read code", "Take jobs", "Result", "Next board"];
+function drawLoop(loop, on) {
+  const el = $("loop");
+  if (!on || !loop || loop.stage === "off") { el.style.display = "none"; return; }
+  el.style.display = "";
+  const esc = (t) => String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  el.className = "loop st-" + loop.stage;
+  el.innerHTML = `<div class="steps">${STEPS.map((n, i) =>
+      `<span class="${i === loop.step ? "on" : i < loop.step ? "past" : ""}">${n}</span>`).join("")}</div>
+    <div class="say">${esc(loop.text)}</div>`;
 }
 
 function drawAlerts(jobs) {
@@ -327,12 +355,16 @@ function drawVerdict(s) {
   card.className = "verdict glass " + cls;
   $("verdictCap").textContent = cap;
   $("verdictSub").textContent = sub;
-  if (word.textContent !== w) { word.textContent = w; word.classList.remove("fresh"); void word.offsetWidth; word.classList.add("fresh"); }
+  if (word.textContent !== w) {
+    word.textContent = w;
+    // stamped only when the verdict itself appears, not for "1 / 3" -> "2 / 3"
+    if (w === "PASS" || w === "FAIL") { word.classList.remove("fresh"); void word.offsetWidth; word.classList.add("fresh"); }
+  }
 }
 
 function drawRecent(list) {
   $("recent").innerHTML = list.length ? list.map((r, i) =>
-    `<div class="row" style="animation-delay:${i * 40}ms"><span class="t mono">${esc(r.time)}</span><span class="c mono">${esc(r.code)}</span><span class="pill ${esc(r.verdict)}">${esc(r.verdict)}</span></div>`).join("")
+    `<div class="row"><span class="t mono">${esc(r.time)}</span><span class="c mono">${esc(r.code)}</span><span class="pill ${esc(r.verdict)}">${esc(r.verdict)}</span></div>`).join("")
     : `<div class="row" style="color:var(--faint)">Nothing inspected yet</div>`;
 }
 
@@ -353,49 +385,81 @@ function drawCounts(c) {
 let lastToast = 0;
 const ROUTINE = [/^Board \S+: \d+ of \d+ taken/, /^Board \S+: \d+ jobs?, one picture each/,
   /^Barcode \S+ accepted/, /^Scanner on /];
+// The station's messages in the status line at the bottom -- the newest
+// one, with its time -- never over the picture.
 function toasts(msgs) {
   for (const m of msgs) {
     if (m.seq <= lastToast) continue;
     lastToast = m.seq;
     // what the flow strip and the board card already show is not said twice
     if (ROUTINE.some((r) => r.test(m.text))) continue;
-    const t = document.createElement("div");
-    t.className = "toast"; t.textContent = m.text;
-    $("toasts").appendChild(t);
-    setTimeout(() => t.classList.add("out"), 6000);
-    setTimeout(() => t.remove(), 6500);
-    while ($("toasts").children.length > 4) $("toasts").firstChild.remove();
+    const el = $("msg");
+    const bad = /not |wrong|error|failed|reject|no code|stopped|cannot|could not/i.test(m.text);
+    el.className = "msg " + (bad ? "bad" : /accept|written|pass/i.test(m.text) ? "good" : "");
+    $("msgText").textContent = m.text;
+    $("msgText").title = m.text;
+    $("msgTime").textContent = new Date().toLocaleTimeString([], { hour12: false });
+    el.classList.remove("fresh"); void el.offsetWidth; el.classList.add("fresh");
   }
 }
 
 // ---------------------------------------------------------------- the barcode
-// A USB scanner types its code and Enter: wherever the focus is, the keys
-// build the code -- unless a text box has the focus (it keeps its typing).
-let keys = "", keyTime = 0;
+// The scanner is read on its COM port by the station (Manual or Auto in
+// Settings > Barcode); keys typed here are not taken as a code.
 document.addEventListener("keydown", (e) => {
-  if (e.key === "F11") { e.preventDefault(); call("fullscreen"); return; }
-  if (e.target && e.target.tagName === "INPUT") return;
-  if (e.ctrlKey || e.altKey || e.metaKey) return;
-  const now = performance.now();
-  if (now - keyTime > 1500) keys = "";
-  keyTime = now;
-  if (e.key === "Enter") { if (keys.trim()) scan(keys.trim()); keys = ""; return; }
-  if (e.key.length === 1) keys += e.key;
+  if (e.key === "F11") { e.preventDefault(); call("fullscreen"); }
+  else if (e.key === "F6") { e.preventDefault(); call("scan_now").then(poll); }
+  else if (e.key === "Escape") closeHistory();
 });
-$("scanForm").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const v = $("scanInput").value.trim();
-  if (v) scan(v);
-  $("scanInput").value = "";
-});
-async function scan(code) {
-  const r = await call("scan", code);
-  if (!r.ok) {
-    const f = $("scanForm");
-    f.classList.remove("refused"); void f.offsetWidth; f.classList.add("refused");
-  }
-  poll();
+
+// ---------------------------------------------------------------- history
+// As Vision Station's History page: yield per job, the checks rejecting
+// parts most, and every inspection with its barcode and saved picture.
+let H = null;
+function openHistory() {
+  $("history").classList.add("on");
+  $("history").setAttribute("aria-hidden", "false");
+  loadHistory();
 }
+function closeHistory() {
+  $("history").classList.remove("on");
+  $("history").setAttribute("aria-hidden", "true");
+}
+function loadHistory() {
+  if (window.DEMO_HISTORY) { H = window.DEMO_HISTORY; drawHistory(); return; }
+  if (!vs) return;
+  vs.history($("hPeriod").value, (txt) => { try { H = JSON.parse(txt); drawHistory(); } catch (e) { console.error(e); } });
+}
+const pct = (v) => v == null ? "-" : v.toFixed(1) + " %";
+function drawHistory() {
+  if (!H) return;
+  $("hKpis").innerHTML = [["Inspected", H.total ?? 0, ""], ["Accepted", H.passed ?? 0, "ok"],
+    ["Rejected", H.failed ?? 0, "ng"], ["Yield", pct(H.yield), ""]].map(([c, v, k]) =>
+    `<div class="h-kpi"><div class="cap">${c}</div><div class="v ${k}">${esc(v)}</div></div>`).join("");
+  $("hJobs").innerHTML = `<tr><th>Job</th><th>Inspected</th><th>Accepted</th><th>Yield</th><th>Avg cycle</th></tr>` +
+    (H.jobs.length ? H.jobs.map((j) => `<tr><td>${esc(j.name)}</td><td>${j.total}</td><td>${j.passed}</td><td>${pct(j.yield)}</td><td>${fmtMs(j.avg_ms)}</td></tr>`).join("")
+      : `<tr><td colspan="5" class="none">Nothing inspected in this period</td></tr>`);
+  $("hPareto").innerHTML = `<tr><th>Job</th><th>Check</th><th>Rejected parts</th></tr>` +
+    (H.pareto.length ? H.pareto.map((r) => `<tr><td>${esc(r.job)}</td><td>${esc(r.check)}</td><td><span class="bar-n"><i style="width:${Math.min(100, r.pct)}%"></i></span>${r.count}</td></tr>`).join("")
+      : `<tr><td colspan="3" class="none">No rejected parts in this period</td></tr>`);
+  drawRuns();
+}
+function drawRuns() {
+  const q = $("hFind").value.trim().toUpperCase();
+  const rows = H.runs.filter((r) => !q || (r.barcode || "").toUpperCase().includes(q));
+  $("hRuns").innerHTML = `<tr><th>Time</th><th>Barcode</th><th>Job</th><th>Result</th><th>Cycle</th><th>Picture</th></tr>` +
+    (rows.length ? rows.map((r) => `<tr><td class="mono">${esc(r.time)}</td><td class="mono">${esc(r.barcode || "-")}</td><td>${esc(r.job)}</td>
+      <td><span class="pill ${esc(r.verdict)}">${r.verdict === "PASS" ? "PASS" : esc(r.verdict || "-")}</span></td><td>${fmtMs(r.ms)}</td>
+      <td>${r.picture ? `<button class="link" data-pic="${esc(r.picture)}">Open</button>` : "-"}</td></tr>`).join("")
+      : `<tr><td colspan="6" class="none">${q ? "No barcode matches " + esc(q) : "Nothing inspected in this period"}</td></tr>`);
+  $("hRuns").querySelectorAll("[data-pic]").forEach((b) => b.onclick = () => call("open_picture", b.dataset.pic));
+}
+$("btnHistory").onclick = openHistory;
+$("hClose").onclick = closeHistory;
+$("history").addEventListener("click", (e) => { if (e.target === $("history")) closeHistory(); });
+$("hPeriod").onchange = loadHistory;
+$("hFind").oninput = () => H && drawRuns();
+$("hExport").onclick = () => call("history_export", $("hPeriod").value);
 
 $("btnSettings").onclick = () => call("settings", "general");
 $("btnOpen").onclick = () => call("open");

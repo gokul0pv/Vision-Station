@@ -154,14 +154,30 @@ def test_run_view_inspects_only_after_a_valid_barcode(qb, tmp_path):
     dlg.close()
 
 
-def test_a_scanner_typing_onto_the_picture_reaches_the_barcode_bar(qb, tmp_path):
+def test_keys_typed_are_never_a_barcode(qb, tmp_path):
+    """The scanner is read on its COM port only (Manual or Auto): typing on
+    the picture or into the bar starts nothing."""
     qb.apply_barcode({"enabled": True, "prefix": "FIC", "length": 11,
                       "folder": str(tmp_path / "p")})
     _pump()
+    done = sum(qb.station.counts.values())
     canvas = qb._displays[_pid(qb)][1].canvas
     QTest.keyClicks(canvas, "FIC00000002")
+    QTest.keyClicks(qb.barcodeBar.field, "FIC00000002")
     QTest.keyClick(qb.barcodeBar.field, Qt.Key_Return)
+    _pump()
+    qb.station.wait(10)
+    assert sum(qb.station.counts.values()) == done
+    assert qb.barcodeBar.field.isReadOnly()
+
+
+def test_a_code_from_the_scanner_port_starts_the_part(qb, tmp_path):
+    qb.apply_barcode({"enabled": True, "prefix": "FIC", "length": 11,
+                      "folder": str(tmp_path / "p")})
+    _pump()
+    qb._auto_scanned("FIC00000002")
     qb.station.wait(60)
+    _pump()
     assert qb.station.last[_pid(qb)].get("barcode") == "FIC00000002"
 
 

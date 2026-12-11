@@ -56,7 +56,7 @@ def check():
                     ocr_engine.status().get("device")))
                 r = part_finder.find_parts(img, None, 0.5)
                 print("  part finder: %d parts in %.0f ms on %s" % (len(r["parts"]), r["ms"],
-                                                                  r["device"]))
+                                                               r["device"]))
         except Exception:
             traceback.print_exc()
         try:
@@ -136,10 +136,11 @@ def main(argv=None):
         return classic()
     from vision_station.ui.main_window import main as app
     return app(argv)
+    
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main()) 
 
 
 

@@ -78,7 +78,12 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     # serial barcode scanners; qtawesome finds Qt through qtpy
-    hiddenimports=["PySide6.QtSerialPort", "qtawesome", "qtpy"],
+    hiddenimports=["PySide6.QtSerialPort", "qtawesome", "qtpy",
+                   # the scanner and the light on their COM ports (imported late)
+                   "serial", "serial.tools.list_ports",
+                   "vision_station.hardware.auto_scanner",
+                   # result pictures saved as AVIF (core/imio.py): Pillow's codec
+                   "PIL.Image", "PIL.AvifImagePlugin", "PIL._avif"],
     excludes=excludes,
     noarchive=False,
 )
@@ -124,7 +129,10 @@ r = Analysis(
     pathex=[ROOT],
     binaries=binaries,
     datas=[],
-    hiddenimports=["PySide6.QtSerialPort", "qtawesome", "qtpy"] + web,
+    hiddenimports=["PySide6.QtSerialPort", "qtawesome", "qtpy", "serial",
+                   "serial.tools.list_ports",
+                   "vision_station.hardware.auto_scanner",
+                   "PIL.Image", "PIL.AvifImagePlugin", "PIL._avif"] + web,
     excludes=[e for e in excludes if e not in web and e != "PySide6.QtWebEngineQuick"],
     noarchive=False,
 )
@@ -135,7 +143,7 @@ rexe = EXE(
     [],
     exclude_binaries=True,
     name="VisionResult",
-    icon=os.path.join(WORK, "VisionStation.ico"),
+    icon=os.path.join(WORK, "VisionResult.ico"),
     version=os.path.join(WORK, "version.txt"),
     console=False,
     upx=False,

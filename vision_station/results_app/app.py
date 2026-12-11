@@ -30,6 +30,18 @@ def settings():
     return QSettings("VisionStation", "Result")
 
 
+def _encode(img, px, quality):
+    """JPEG bytes of a picture at most px on its longer side."""
+    import cv2
+    h, w = img.shape[:2]
+    k = min(1.0, px / float(max(h, w)))
+    if k < 1.0:
+        img = cv2.resize(img, (max(1, int(w * k)), max(1, int(h * k))),
+                         interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return buf.tobytes() if ok else None
+
+
 # ================================================================ the station
 class Host(QObject):
     """One opened package and the hidden Vision Station running it."""
@@ -53,6 +65,12 @@ class Host(QObject):
         self._msg_seq = 0
         self.versions = {}                               # pid -> picture version
         self._jpeg = {}                                  # pid -> (version, bytes)
+        # a new result's picture is made ready for the page on a thread of
+        # its own: resizing and encoding a 20 MP picture on the window's
+        # thread held the page (and the station) up each result
+        from concurrent.futures import ThreadPoolExecutor
+        self._encoder = ThreadPoolExecutor(1, thread_name_prefix="result-jpeg")
+        self._pending = {}                               # (pid, detail) -> (version, future)
         self.last_pid = None
         self.last_ms = None
         self.recent = []
@@ -72,6 +90,10 @@ class Host(QObject):
         self.last_pid = pid
         self.last_ms = res.get("total_ms")
         self.versions[pid] = self.versions.get(pid, 0) + 1
+        img = res.get("input_image")
+        if img is not None:
+            v = self.versions[pid]
+            self._pending[(pid, False)] = (v, self._encoder.submit(_encode, img, IMAGE_PX, 88))
         if not self._cycles():
             self._remember(res.get("barcode") or self.job_name(pid), res.get("verdict"),
                            self.job_name(pid))
@@ -87,6 +109,27 @@ class Host(QObject):
     def _cycles(self):
         g = self.qb.station.barcode
         return bool(g.enabled and g.cfg.get("one_job_at_a_time", True))
+
+    def _xml(self):
+        qb = self.qb
+        on = bool((getattr(qb, "xml_cfg", None) or {}).get("enabled"))
+        xs = getattr(qb, "xml_status", None) or {}
+        last = qb.last_cycle
+        if not on:
+            return {"on": False, "state": "off"}
+        if qb.cycle is not None and not qb.cycle.done:
+            return {"on": True, "state": "waiting"}      # this board's is not due yet
+        if last is not None and xs.get("code") == last.code:
+            return {"on": True, "state": xs.get("state", "off"), "error": xs.get("error", ""),
+                    "file": os.path.basename((xs.get("paths") or [""])[0])}
+        return {"on": True, "state": "waiting"}
+
+    def _theme(self):
+        try:
+            from vision_station.ui import theme
+            return "dark" if theme.is_dark() else "light"
+        except Exception:
+            return "light"
 
     def _devices(self):
         st, qb = self.qb.station, self.qb
@@ -107,10 +150,12 @@ class Host(QObject):
                             " · %s" % lt.sent_level) if lt.sent_level is not None else "")})
         g = st.barcode
         if g.enabled:
-            src = g.cfg.get("source")
-            port = getattr(qb.scanner, "port", None)
-            out.append({"name": "Scanner", "state": "ok" if src != "serial" or port else "error",
-                        "text": port or ("keyboard" if src != "serial" else "not connected")})
+            sc = qb.autoScanner
+            state, text = sc.state
+            mode = "auto" if g.cfg.get("mode") == "auto" else "manual"
+            out.append({"name": "Scanner", "state": {"ok": "ok", "error": "error"}.get(
+                            state, "idle"),
+                        "text": "%s · %s" % (sc.port, mode) if sc.port else text})
         if qb.line is not None:
             out.append({"name": "Line", "state": "ok",
                         "text": "TCP %s" % getattr(qb.line, "port", "")})
@@ -214,7 +259,14 @@ class Host(QObject):
                     "created": (self.manifest or {}).get("created", "")},
             "devices": self._devices(),
             "barcode": {"on": g.enabled, "cycles": self._cycles(),
-                        "auto": bool(g.cfg.get("auto_run", True))},
+                        "auto": bool(g.cfg.get("auto_run", True)),
+                        "scanner": "auto" if g.cfg.get("mode") == "auto" else "manual"},
+            # where the board loop is: Read code > Take jobs > Result > Next board
+            "loop": qb.scan_loop(),
+            # the last board's XML: written (green), failed, off
+            "xml": self._xml(),
+            # Settings > General > Appearance: the page follows it
+            "theme": self._theme(),
             "running": st.running, "continuous": st.continuous,
             "board": board, "last_board": last_board, "jobs": jobs, "show": show,
             "counts": {"ok": n_ok, "ng": n_ng, "total": n_ok + n_ng,
@@ -234,6 +286,15 @@ class Host(QObject):
         got = self._jpeg.get((pid, detail))
         if got is not None and got[0] == v:
             return got[1]
+        pend = self._pending.pop((pid, detail), None)
+        if pend is not None and pend[0] == v:
+            try:
+                data = pend[1].result(timeout=10)
+            except Exception:
+                data = None
+            if data:
+                self._jpeg[(pid, detail)] = (v, data)
+                return data
         res = self.qb.station.last.get(pid) or {}
         img = res.get("input_image")
         if img is None:
@@ -253,9 +314,74 @@ class Host(QObject):
         self._jpeg[(pid, detail)] = (v, data)
         return data
 
+    # -- history ---------------------------------------------------------------------
+    def history(self, hours=24, limit=300):
+        """Production history, as Vision Station's History page: yield per
+        job, the checks rejecting parts most, and the latest runs (newest
+        first) with their barcode and where their picture was saved."""
+        st = self.qb.station
+        hours = float(hours or 0) or None
+        jobs, pareto, runs = [], [], []
+        for j in st.jobs:
+            lg = st.logs.get(j["pid"])
+            if lg is None:
+                continue
+            lg.flush()
+            sm = lg.summary(hours)
+            jobs.append({"pid": j["pid"], "name": j["name"], "total": sm["total"],
+                         "passed": sm["passed"], "failed": sm["failed"],
+                         "yield": sm["yield_pct"] if sm["total"] else None,
+                         "avg_ms": sm["avg_ms"] if sm["total"] else None})
+            for item in lg.pareto(hours):
+                pareto.append({"job": j["name"], "check": item["tool_id"],
+                               "count": item["count"], "pct": item["pct_of_rejects"]})
+            for r in lg.recent(limit, hours):
+                path = r.get("image_path") or ""
+                if path and not os.path.isabs(path):
+                    path = os.path.join(lg.folder, path)
+                runs.append({"ts": r.get("ts") or 0, "time": (r.get("iso") or "")[:19]
+                             .replace("T", " "), "job": j["name"], "verdict": r["verdict"],
+                             "ms": r["total_ms"], "barcode": r.get("barcode") or "",
+                             "picture": path if path and os.path.isfile(path) else ""})
+        pareto.sort(key=lambda r: -r["count"])
+        runs.sort(key=lambda r: -r["ts"])
+        tot = sum(j["total"] for j in jobs)
+        ok = sum(j["passed"] for j in jobs)
+        return {"hours": hours or 0, "jobs": jobs, "pareto": pareto[:12], "runs": runs[:limit],
+                "total": tot, "passed": ok, "failed": tot - ok,
+                "yield": (100.0 * ok / tot) if tot else None}
+
+    def export_history(self, hours, window=None):
+        folder = QFileDialog.getExistingDirectory(window, "Export history to folder")
+        if not folder:
+            return {"ok": False}
+        st = self.qb.station
+        out = []
+        for j in st.jobs:
+            lg = st.logs.get(j["pid"])
+            if lg is None:
+                continue
+            lg.flush()
+            name = "".join(c if c.isalnum() or c in "-_" else "_" for c in j["name"])
+            path = os.path.join(folder, "%s_history.csv" % name)
+            lg.export_csv(path, float(hours or 0) or None)
+            out.append(path)
+        self._message("History exported: %d file(s) in %s" % (len(out), folder))
+        return {"ok": True, "files": out}
+
     # -- commands -------------------------------------------------------------------
     def command(self, name, arg, window=None):
         qb = self.qb
+        if name == "scan_now":
+            return {"ok": bool(qb.scan_now())}
+        if name == "history_export":
+            return self.export_history(arg, window)
+        if name == "open_picture":
+            if arg and os.path.isfile(arg):
+                from PySide6.QtGui import QDesktopServices
+                QDesktopServices.openUrl(QUrl.fromLocalFile(arg))
+                return {"ok": True}
+            return {"ok": False, "message": "the picture is not there any more"}
         if name == "scan":
             return {"ok": bool(qb.barcode_scanned(arg))}
         if name == "capture":
@@ -268,6 +394,8 @@ class Host(QObject):
             qb.aRunCont.setChecked(on)
             qb.toggle_continuous()
             return {"ok": True, "on": on}
+        if name == "rescan":
+            return {"ok": bool(qb.read_again())}
         if name == "undo":
             return {"ok": bool(qb.undo_last_job())}
         if name == "cancel":
@@ -326,6 +454,7 @@ class Host(QObject):
         return {"ok": True}
 
     def close(self):
+        self._encoder.shutdown(wait=False, cancel_futures=True)
         try:
             self.qb.dirty.clear()
             self.qb.close()
@@ -346,9 +475,26 @@ class Bridge(QObject):
             return json.dumps({"app": None, "error": self.window.open_error,
                                "time": time.strftime("%H:%M:%S")})
         try:
-            return json.dumps(host.state(), default=str)
-        except Exception as e:                           # never blank the screen
-            return json.dumps({"app": None, "error": "state: %s" % e})
+            txt = json.dumps(host.state(), default=str)
+            self._last_good = txt
+            return txt
+        except Exception as e:
+            # never blank the screen: one bad read (a run changing what was
+            # being read) used to answer "no application", and the page
+            # flashed its welcome card for a poll
+            print("[result] state: %s" % e)
+            good = getattr(self, "_last_good", None)
+            return good if good else json.dumps({"app": None, "error": "state: %s" % e})
+
+    @Slot(str, result=str)
+    def history(self, hours):
+        host = self.window.host
+        if host is None:
+            return json.dumps({"jobs": [], "runs": [], "pareto": []})
+        try:
+            return json.dumps(host.history(hours), default=str)
+        except Exception as e:
+            return json.dumps({"jobs": [], "runs": [], "pareto": [], "error": str(e)})
 
     @Slot(str, result=str)
     def picture(self, pid):
@@ -424,16 +570,24 @@ class ResultWindow(QMainWindow):
                     self, "Open package", "Board %s is not finished. Open another package and "
                     "drop it?" % c.code) != QMessageBox.Yes:
                 return
-            # one station per program: started again with the new package
-            settings().setValue("last_package", os.path.abspath(path))
-            from PySide6.QtCore import QProcess
-            args = sys.argv[1:] if getattr(sys, "frozen", False) else \
-                ["-m", "vision_station.results_app"]
-            args = [a for a in args if not a.lower().endswith(".vsp")] + [path]
-            QProcess.startDetached(sys.executable, args)
-            self.close()
-            return
+        self.switch_package(path)
+
+    def switch_package(self, path):
+        """The open package closed -- camera, light and scanner let go --
+        and the new one opened in this window. It used to start the program
+        again and close this one: the window closed and opened twice, and
+        the new one asked for COM7 while the old one still held it (12-10:
+        'Access is denied')."""
+        old, self.host = self.host, None
+        if old is not None:
+            try:
+                old.close()
+            except Exception as e:
+                print("[result] %s" % e)
+        QApplication.processEvents()
+        self.open_error = ""
         self.load(path)
+        return self.host is not None
 
     def keyPressEvent(self, e):
         from PySide6.QtCore import Qt
@@ -467,8 +621,8 @@ def main(argv=None):
             pass
     app = QApplication.instance() or QApplication(argv)
     app.setApplicationName("Vision Result")
-    from vision_station.ui import icons
-    app.setWindowIcon(icons.app_icon())
+    from vision_station.results_app import logo
+    app.setWindowIcon(logo.icon())
     apply_theme(app)
     package = next((a for a in argv[1:] if a.lower().endswith(".vsp")), None)
     if package is None:

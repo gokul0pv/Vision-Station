@@ -402,3 +402,94 @@ def test_a_board_captures_a_camera_fed_job_without_waiting(qb, tmp_path):
         _settle(qb)
     assert qb.cycle is None and qb.last_cycle.done and qb.last_cycle.verdict() == "PASS"
     assert cam.taken == 3 and not any(list(f.iterdir()) for f in folders)
+
+
+# ---------------------------------------------------------------- the scanner's loop
+def test_one_code_one_board_and_read_again(qb, tmp_path, monkeypatch):
+    """A finished board left under the reader is not inspected again; Read
+    again takes it (its result deleted); a cancelled board waits for Read
+    again; the open board's own code repeated is not beeped at."""
+    pids, _pics = _three_jobs(qb, tmp_path)
+    qb.apply_barcode(dict(qb.station.barcode.cfg, mode="auto", auto_trigger="always"))
+    beeps = []
+    monkeypatch.setattr(QApplication, "beep", staticmethod(lambda: beeps.append(1)))
+    assert qb.scan_loop()["stage"] == "wait" and qb.scan_loop()["step"] == 0
+    qb._auto_scanned(CODE)
+    _settle(qb)
+    assert qb.cycle is not None and qb.scan_loop()["stage"] == "board"
+    assert qb.autoScanner.held_code() == CODE
+    qb.barcode_scanned(CODE, scanner=True)       # the same board's code again
+    assert not beeps and qb.cycle.code == CODE
+    qb.barcode_scanned("FIC99999999", scanner=True)
+    qb.barcode_scanned("FIC99999999", scanner=True)
+    assert len(beeps) == 1, "a code sent over and over beeped on and on"
+    for _ in range(2):
+        qb.capture_next()
+        _settle(qb)
+    assert qb.cycle is None and qb.last_cycle.done
+    # still under the reader: the reader sees it again (held) -> no new board
+    qb._auto_held(CODE)
+    loop = qb.scan_loop()
+    assert loop["stage"] == "held" and loop["can_read_again"]
+    assert qb.cycle is None
+    # its result deleted, the same board wanted again: Read again
+    assert qb.read_again()
+    assert qb.autoScanner.held_code() is None and qb.scan_loop()["stage"] == "wait"
+    qb._auto_scanned(CODE)
+    _settle(qb)
+    assert qb.cycle is not None and qb.cycle.code == CODE
+    # cancelled: held, nothing starts by itself
+    assert qb.cancel_board(ask=False)
+    assert qb.autoScanner.held_code() == CODE
+    assert qb.scan_loop()["can_read_again"]
+    assert qb.read_again()
+    qb._auto_scanned(CODE)
+    _settle(qb)
+    assert qb.cycle is not None and qb.cycle.code == CODE
+    qb.cancel_board(ask=False)
+
+
+def test_a_code_dropped_while_busy_is_not_held(qb, tmp_path):
+    _three_jobs(qb, tmp_path)
+    qb.apply_barcode(dict(qb.station.barcode.cfg, mode="auto", auto_trigger="always"))
+    qb.station.barcode.pending = "FIC00000000"   # not ready for a board
+    qb._auto_scanned(CODE)
+    assert qb.autoScanner.held_code() is None, "a dropped code was held: stuck"
+    qb.station.barcode.pending = None
+
+
+def test_scan_button_reads_only_when_pressed(qb, tmp_path, monkeypatch):
+    """Read the code: When Scan is pressed -- a board under the reader when
+    the program opens is not started; Scan takes it, and takes the same
+    board again after it was finished (its result deleted)."""
+    import time as _t
+    _three_jobs(qb, tmp_path)
+    qb.apply_barcode(dict(qb.station.barcode.cfg, mode="auto", auto_trigger="button",
+                          auto_scan_s=5))
+    qb.autoScanner.state = ("ok", "COM8 9600 even")
+    assert not qb._auto_ready(), "the reader reads before Scan"
+    qb._auto_scanned(CODE)                       # read anyway (a stray line)
+    _settle(qb)
+    assert qb.cycle is None, "a board started without Scan"
+    loop = qb.scan_loop()
+    assert loop["button"] and loop["can_scan"] and loop["stage"] == "wait"
+    assert qb.scan_now()
+    assert qb._auto_ready() and qb.scan_loop()["stage"] == "scanning"
+    qb._auto_scanned(CODE)
+    _settle(qb)
+    assert qb.cycle is not None and qb.cycle.code == CODE
+    assert not qb.scan_now(), "Scan took a new board while one is open"
+    for _ in range(2):
+        qb.capture_next()
+        _settle(qb)
+    assert qb.cycle is None and not qb._auto_ready()
+    assert qb.scan_now()                         # the same board once more
+    qb._auto_scanned(CODE)
+    _settle(qb)
+    assert qb.cycle is not None and qb.cycle.code == CODE
+    qb.cancel_board(ask=False)
+    # nothing read within the Scan time: it stops and says so
+    assert qb.scan_now()
+    qb._scan_until = _t.monotonic() - 0.1
+    qb._arm_auto_scanner()
+    assert not qb._auto_ready() and "No code read" in qb.barcodeBar.state.text()

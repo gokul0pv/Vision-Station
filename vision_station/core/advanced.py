@@ -596,24 +596,21 @@ def warm(projects):
         from vision_station.tools import count
         for p in projects:
             det = getattr(p, "advanced", None)
-            if det is None:
-                continue
-            try:
-                det.detect_tile(np.zeros((det.src, det.src, 3), np.uint8), 0, 0)
-            except Exception:
-                pass
-            # the part checks' good examples read now, not by the first part:
-            # 8 twenty-megapixel pictures took the first run from 0.8 to 4.3 s
-            ref = p.reference
-            for t in p.spec.get("tools", []):
-                roi = (t.get("params") or {}).get("roi")
-                if t.get("type") != "presence" or not roi or ref is None:
-                    continue
+            if det is not None:
                 try:
-                    x, y, w, h = [int(v) for v in roi]
-                    ang = float(t["params"].get("angle", 0.0) or 0.0)
-                    tpl = count.upright(ref, [x, y, w, h], ang)
-                    count.training_examples(p.folder, t["id"], [x, y, w, h], tpl, ang)
+                    det.detect_tile(np.zeros((det.src, det.src, 3), np.uint8), 0, 0)
+                except Exception:
+                    pass
+            # (a job without its own network skipped the rest: nothing was
+            # warmed and the first part took 12-51 s on the line)
+            # every check run once on the job's own teach picture, as the
+            # first part would: its good examples decoded and cut, its text
+            # and surface networks loaded -- the first part then takes what
+            # every part takes (a 2-side line job: 11.6 s -> 2.3 s)
+            ref = p.reference
+            if ref is not None:
+                try:
+                    p.inspect(ref, source="warm-up", keep_images=False)
                 except Exception:
                     pass
             count.release_pictures()

@@ -14,7 +14,7 @@ import os
 import random
 import shutil
 
-IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+IMG_EXT = (".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")
 
 CLASS_COLORS = ["#00A8FF", "#FF3B9A", "#18C25A", "#FFA000", "#B36BFF",
                 "#FF6B4A", "#00D4C8", "#FFE14A", "#7A8CFF", "#FF5C8A"]

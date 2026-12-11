@@ -14,3 +14,12 @@ def _own_part_library(tmp_path, monkeypatch):
     monkeypatch.setattr(part_library, "FOLDER", str(tmp_path / "part_library"))
     part_library._CACHE.update(mtime=None, entries=[], pics={})
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_scanner(monkeypatch):
+    """Barcode switched on in a test never opens the PC's COM ports (the
+    reader on the line answers LON/LOFF); tests of the scanner use fakes."""
+    from vision_station.ui import barcode_panel
+    monkeypatch.setattr(barcode_panel.AutoScanner, "start",
+                        lambda self, cfg, skip_ports=(): None)

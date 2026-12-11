@@ -12,10 +12,13 @@
 
 <div class="app" id="app">
   <header class="bar glass">
-    <div class="logo"></div>
+    <div class="logo"><svg viewBox="0 0 48 48" aria-hidden="true"><defs><linearGradient id="vrg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#00b4a6"/><stop offset="1" stop-color="#0a59f7"/></linearGradient></defs><rect width="48" height="48" rx="13" fill="url(#vrg)"/><path d="M12 18v-6h6M30 12h6v6M36 30v6h-6M18 36h-6v-6" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M17.5 24.5l4.5 4.5 9-9.5" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
     <div class="title"><span id="appName">Vision Result</span><small id="appSub"></small></div>
     <div class="devices" id="devices"></div>
     <div class="actions">
+      <button class="icon" id="btnHistory" title="History: yield, rejects, every board">
+        <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/></svg>
+      </button>
       <button class="icon" id="btnSettings" title="Settings: camera, light, barcode, XML, results">
         <svg viewBox="0 0 24 24"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
       </button>
@@ -57,9 +60,7 @@
     <div class="board glass" id="boardCard">
       <div class="cap">Board</div>
       <div class="code mono" id="boardCode">-</div>
-      <form class="scanbox" id="scanForm" autocomplete="off">
-        <input id="scanInput" placeholder="Scan or type the barcode" spellcheck="false">
-      </form>
+      <div class="loop" id="loop" style="display:none"></div>
       <div class="btns" id="boardBtns"></div>
     </div>
     <div class="alerts" id="alerts"></div>
@@ -74,18 +75,20 @@
     </div>
   </aside>
 
-  <section class="kpis">
-    <div class="kpi glass"><div class="cap">Inspected</div><div class="v" id="kTotal">0</div></div>
-    <div class="kpi glass"><div class="cap">Accepted</div><div class="v ok" id="kOk">0</div></div>
-    <div class="kpi glass"><div class="cap">Rejected</div><div class="v ng" id="kNg">0</div></div>
-    <div class="kpi glass"><div class="cap">Yield</div><div class="v" id="kYield">-</div></div>
-    <div class="kpi glass"><div class="cap">Cycle</div><div class="v" id="kCycle">-</div></div>
+  <!-- one slim line: what just happened (never over the picture) and the counts -->
+  <section class="statusbar glass">
+    <div class="msg" id="msg"><i></i><span id="msgText">Ready</span><small class="mono" id="msgTime"></small></div>
+    <div class="kpi"><span class="cap">Inspected</span><b class="v" id="kTotal">0</b></div>
+    <div class="kpi"><span class="cap">Accepted</span><b class="v ok" id="kOk">0</b></div>
+    <div class="kpi"><span class="cap">Rejected</span><b class="v ng" id="kNg">0</b></div>
+    <div class="kpi"><span class="cap">Yield</span><b class="v" id="kYield">-</b></div>
+    <div class="kpi"><span class="cap">Cycle</span><b class="v" id="kCycle">-</b></div>
   </section>
 </div>
 
 <div class="welcome" id="welcome">
   <div class="card glass">
-    <div class="logo big"></div>
+    <div class="logo big"><svg viewBox="0 0 48 48" aria-hidden="true"><defs><linearGradient id="vrg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#00b4a6"/><stop offset="1" stop-color="#0a59f7"/></linearGradient></defs><rect width="48" height="48" rx="13" fill="url(#vrg2)"/><path d="M12 18v-6h6M30 12h6v6M36 30v6h-6M18 36h-6v-6" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M17.5 24.5l4.5 4.5 9-9.5" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
     <h1>Vision Result</h1>
     <p>Runs an application taught and exported in Vision Station<br>
        (File &gt; Export Package) and shows its results.</p>
@@ -94,7 +97,29 @@
   </div>
 </div>
 
-<div class="toasts" id="toasts"></div>
+<div class="sheet" id="history" aria-hidden="true">
+  <div class="sheet-card glass">
+    <div class="sheet-head">
+      <h2>History</h2>
+      <select id="hPeriod">
+        <option value="1">Last hour</option><option value="8">Last 8 hours</option>
+        <option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option>
+        <option value="0">Everything</option>
+      </select>
+      <input id="hFind" placeholder="Find a barcode" spellcheck="false">
+      <div class="grow"></div>
+      <button class="btn" id="hExport">Export CSV…</button>
+      <button class="icon" id="hClose" title="Close (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div class="h-kpis" id="hKpis"></div>
+    <div class="h-grid">
+      <div class="h-box"><div class="cap">Yield by job</div><table id="hJobs"></table></div>
+      <div class="h-box"><div class="cap">Checks rejecting parts, most first</div><table id="hPareto"></table></div>
+    </div>
+    <div class="h-box h-runs"><div class="cap">Every inspection, newest first</div><div class="h-scroll"><table id="hRuns"></table></div></div>
+  </div>
+</div>
+
 <script src="app.js"></script>
 </body>
 </html>

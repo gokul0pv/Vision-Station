@@ -86,7 +86,7 @@ TRAINING_HELP = """Building your own detector
 8  Bring back best.onnx   Put it in the model's models folder, add a
                           "Detect with YOLO" tool and set its Model file.
                           No GPU is needed to run it."""
-IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+IMG_EXT = (".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")
 
 STYLE = """
 /* Instrument panel, not a web page. Low-chroma greys so the only saturated
@@ -1263,7 +1263,7 @@ class MainWindow(QMainWindow):
         if not d:
             return
         paths, _ = QFileDialog.getOpenFileNames(self, "Add test images", "",
-                                                "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                                                "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
         import shutil
         for p in paths:
             try:
@@ -2057,7 +2057,7 @@ class MainWindow(QMainWindow):
         if images is None:
             paths, _ = QFileDialog.getOpenFileNames(
                 self, "Checkerboard photographs - 8 to 15, reaching the frame corners",
-                self.project.folder, "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                self.project.folder, "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
             if not paths:
                 return None
             images = [imio.imread(pth) for pth in paths]
@@ -2860,7 +2860,7 @@ class MainWindow(QMainWindow):
 
     def open_image(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open image", "",
-                                              "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                                              "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
         if not path:
             return
         img = imio.imread(path)

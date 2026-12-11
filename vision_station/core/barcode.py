@@ -24,11 +24,65 @@ DEFAULTS = {
     # an application with several jobs: one board, one picture per job in
     # order, the next barcode only when every job is inspected (board_cycle)
     "one_job_at_a_time": True,
-    "source": "keyboard",    # "keyboard" (USB scanner typing) or "serial"
-    "port": "",              # serial: COM3...
-    "baud": 9600,
+    # The scanner is on a COM (RS-232) port in both modes
+    # (hardware/auto_scanner.py); keyboard typing is not used.
+    # "manual": the operator presses the scanner, the station listens;
+    # "auto": the station triggers a fixed reader, only while it waits for
+    # the next board.
+    "mode": "manual",
+    "source": "serial",
+    "auto_port": "",         # "" = found by itself
+    "auto_baud": 0,          # 0 = found by itself
+    "auto_parity": "",       # "" = found by itself; else N, E or O
+    "auto_found": [],        # [port, baud, parity] last found (tried first)
+    "auto_read_ms": 1000,    # auto: how long one trigger reads before LOFF
+    "auto_gap_ms": 300,      # auto: the pause between triggers
+    "auto_on": "LON",        # auto: the reader's start / stop commands and its
+    "auto_off": "LOFF",      # answer for no code read (Keyence SR series)
+    "auto_noread": "ERROR",
+    # auto: when the reader reads -- "button": only after Scan is pressed
+    # (on the Run view or the result app), for up to auto_scan_s seconds;
+    # "always": whenever the station waits for a board (a board left under
+    # the reader is then read the moment the program opens)
+    "auto_trigger": "button",
+    "auto_scan_s": 10,
     "folder": "",            # where barcode folders go; "" = the results folder
 }
+
+
+def migrate(cfg):
+    """Settings from before the two modes: a serial scanner's port and speed
+    become the scanner port's; a keyboard scanner is now found on its port."""
+    if cfg.get("port") and not cfg.get("auto_port"):
+        cfg["auto_port"] = cfg["port"]
+        cfg["auto_baud"] = int(cfg.get("baud") or 0)
+        cfg["auto_parity"] = cfg.get("auto_parity") or "N"
+    for k in ("port", "baud", "parity"):
+        cfg.pop(k, None)
+    cfg["source"] = "serial"
+    return cfg
+
+
+_SPLIT = re.compile(r"[,;:\t]+")
+
+
+def pick_code(line, cfg):
+    """(code, reason): from what the scanner sent -- one code, or several
+    when a label carries two and the reader sends every code it saw -- the
+    first that passes the rule; (None, why) when none does."""
+    line = clean(line)
+    parts = [p.strip() for p in _SPLIT.split(line) if p.strip()]
+    return code_from_texts(parts if len(parts) > 1 else [line], cfg)
+
+
+def is_auto(cfg):
+    """The station triggers a fixed reader (Scanning: Auto)."""
+    return bool((cfg or {}).get("enabled")) and (cfg or {}).get("mode") == "auto"
+
+
+def on_button(cfg):
+    """Auto, read only when Scan is pressed (Read the code: When Scan is pressed)."""
+    return is_auto(cfg) and (cfg or {}).get("auto_trigger", "button") != "always"
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -86,7 +140,7 @@ def load(qs):
             out.update(json.loads(str(raw)))
         except (TypeError, ValueError):
             pass
-    return out
+    return migrate(out)
 
 
 def save(qs, cfg):
@@ -228,9 +282,11 @@ def code_from_texts(texts, cfg):
 
 def result_cfg(base, root, code):
     """The picture settings for one scanned part: every picture of it, in
-    <root>/<today>/<code>/ (result_images.folder_for)."""
-    cfg = dict(base, folder=root, subfolder=folder_name(code), which="all")
-    if not (cfg.get("annotated", True) or cfg.get("original")):
+    <root>/<today>/<code>/ (result_images.folder_for), each named by the
+    code first (result_images.paths_for)."""
+    cfg = dict(base, folder=root, subfolder=folder_name(code), which="all", code=code)
+    if not cfg.get("clean_good", True) and not (cfg.get("annotated", True)
+                                                 or cfg.get("original")):
         cfg["annotated"] = True
     return cfg
 

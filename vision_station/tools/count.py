@@ -215,7 +215,11 @@ def _picture(path):
         st = os.stat(path)
     except OSError:
         return None, None
-    key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size) if st.st_ino else         (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    # the same picture copied under each check (a copied projects folder
+    # loses the hard links: 16 pictures became 1,509 files) is decoded once
+    # too: same size, same time to the nanosecond, same name
+    from vision_station.core.dedupe import _key as same_picture
+    key = same_picture(path, st)
     hit = _PICTURES.get(key)
     if hit is not None:
         return hit
@@ -302,7 +306,7 @@ def training_examples(folder, tool_id, roi, tpl, angle=0.0):
     files = []
     for label in ("ok", "ng"):
         for f in sorted(glob.glob(os.path.join(base, label, "*"))):
-            if f.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")):
+            if f.lower().endswith((".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")):
                 try:
                     files.append((label, f, os.path.getmtime(f)))
                 except OSError:

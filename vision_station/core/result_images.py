@@ -22,10 +22,23 @@ def _safe(name):
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in str(name)) or "job"
 
 
+def kinds(cfg, verdict):
+    """(marked, clean): which pictures a result gets. "Good parts saved
+    without markings" (clean_good, on by default): a good part is kept
+    clean only -- nothing drawn on it -- and a rejected part both marked
+    (where it failed) and clean. Off: the Annotated / Original switches."""
+    if cfg.get("clean_good", True):
+        # Settings > Results > Save with markings: Good / NG
+        if verdict == "PASS":
+            return bool(cfg.get("marked_good", False)), True
+        return bool(cfg.get("marked_ng", True)), True
+    return bool(cfg.get("annotated", True)), bool(cfg.get("original", False))
+
+
 def wanted(cfg, verdict):
     if not cfg or not cfg.get("folder"):
         return False
-    if not (cfg.get("annotated", True) or cfg.get("original", False)):
+    if not any(kinds(cfg, verdict)):
         return False
     which = cfg.get("which", "all")
     if which == "fail":
@@ -42,6 +55,7 @@ def annotate(image, result, title="", labels=True, banner=True):
 
 
 DAY_FORMAT = "%Y-%m-%d"
+EXT = {"png": ".png", "jpg": ".jpg", "avif": ".avif"}
 
 
 def day_folder(when=None):
@@ -64,13 +78,21 @@ def folder_for(cfg, when=None):
 
 
 def paths_for(cfg, job_name, verdict, when=None):
-    """(annotated path, original path) for a result at time `when`."""
+    """(annotated path, original path) for a result at time `when`. A part
+    with a barcode is named by it first, then the job, the date and time:
+
+        FIC12345678_Top_2026-12-10_143502_123_ACCEPT.jpg
+        143502_123_Top_ACCEPT.jpg                  (no barcode)"""
     when = when or time.time()
     dt = datetime.fromtimestamp(when)
     folder = folder_for(cfg, when)
-    stem = "%s_%s_%s" % (dt.strftime("%H%M%S_%f")[:-3], _safe(job_name),
-                         "ACCEPT" if verdict == "PASS" else "REJECT")
-    ext = ".png" if cfg.get("format") == "png" else ".jpg"
+    word = "ACCEPT" if verdict == "PASS" else "REJECT"
+    if cfg.get("code"):
+        stem = "%s_%s_%s_%s" % (_safe(cfg["code"]), _safe(job_name),
+                                dt.strftime("%Y-%m-%d_%H%M%S_%f")[:-3], word)
+    else:
+        stem = "%s_%s_%s" % (dt.strftime("%H%M%S_%f")[:-3], _safe(job_name), word)
+    ext = EXT.get(cfg.get("format"), ".jpg")
     return os.path.join(folder, stem + ext), os.path.join(folder, stem + "_original" + ext)
 
 
@@ -80,15 +102,18 @@ def write(cfg, image, result, job_name, when=None):
     os.makedirs(os.path.dirname(ann_path), exist_ok=True)
     if cfg.get("format") == "png":
         params = [int(cv2.IMWRITE_PNG_COMPRESSION), 3]
+    elif cfg.get("format") == "avif":
+        params = [imio.AVIF_QUALITY, int(cfg.get("quality", 55))]
     else:
         params = [int(cv2.IMWRITE_JPEG_QUALITY), int(cfg.get("quality", 97))]
     out = []
-    if cfg.get("annotated", True):
+    marked, clean = kinds(cfg, result.get("verdict"))
+    if marked:
         pic = annotate(image, result, job_name, cfg.get("labels", True),
                        cfg.get("banner", True))
         if imio.imwrite(ann_path, pic, params):
             out.append(ann_path)
-    if cfg.get("original", False):
+    if clean:
         if imio.imwrite(orig_path, image, params, info=imio.light_info()):
             out.append(orig_path)
     return out
@@ -135,8 +160,8 @@ class ResultImageWriter:
             return None
         when = time.time()
         ann, orig = paths_for(cfg, job_name, result.get("verdict"), when)
-        self.last_submitted = tuple(p for p, on in ((ann, cfg.get("annotated", True)),
-                                                    (orig, cfg.get("original", False))) if on)
+        marked, clean = kinds(cfg, result.get("verdict"))
+        self.last_submitted = tuple(p for p, on in ((ann, marked), (orig, clean)) if on)
         item = (dict(cfg), image, result, job_name, when)
         try:
             self._q.put_nowait(item)
@@ -150,7 +175,7 @@ class ResultImageWriter:
                 self._q.put_nowait(item)
             except queue.Full:
                 pass
-        return ann if cfg.get("annotated", True) else orig
+        return ann if marked else orig
 
     def discard(self, paths):
         """Delete pictures submitted earlier (Undo). Queued behind the writes,

@@ -31,7 +31,7 @@ from vision_station.core import atomic, imio
 from vision_station.core.engine import Context, Project
 from vision_station.tools import make_tool
 
-IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+IMG_EXT = (".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")
 
 
 def is_job(folder):

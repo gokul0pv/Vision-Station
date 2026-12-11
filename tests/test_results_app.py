@@ -118,6 +118,7 @@ def test_a_package_runs_a_board_and_a_job_not_set_says_so(qapp, tmp_path, settin
         settle(host)
         st = host.state()
         assert [j["state"] for j in st["jobs"]] == ["pass", "fail", "notset"]
+        assert st["loop"]["stage"] == "board" and st["loop"]["step"] == 1
         assert st["board"]["taken"] == 2 and st["show"]["tools"], "no checks shown"
         assert st["show"]["image"]["live"]
         assert host.picture(st["show"]["pid"])[:2] == b"\xff\xd8", "not a JPEG"
@@ -149,6 +150,19 @@ def test_a_package_runs_a_board_and_a_job_not_set_says_so(qapp, tmp_path, settin
         st = host.state()
         assert host.qb.cycle is None and st["last_board"]["verdict"] == "FAIL"
         assert st["recent"][0]["code"] == CODE and st["counts"]["total"] == 3
+        # the loop: the board done; its code still under the scanner is held
+        assert st["loop"]["stage"] == "wait" and st["loop"]["step"] == 0
+        host.qb.autoScanner.hold(CODE)
+        host.qb._auto_held(CODE)
+        st = host.state()
+        assert st["loop"]["stage"] == "held" and st["loop"]["can_read_again"]
+        assert host.command("rescan", "")["ok"]
+        assert host.state()["loop"]["stage"] == "wait"
+        # History: as Vision Station's, with each run's barcode
+        hist = host.history(24)
+        assert hist["total"] == 3 and len(hist["jobs"]) == 3
+        assert all(r["barcode"] == CODE for r in hist["runs"]), hist["runs"]
+        assert any(p["count"] for p in hist["pareto"]), "the rejecting check not listed"
         assert not list(here.iterdir()), "the picture was not taken from the job folder"
     finally:
         host.close()
@@ -184,3 +198,27 @@ def test_without_barcodes_run_once_inspects_every_job(qapp, tmp_path, settings_i
         assert len(st["recent"]) == 3 and st["counts"]["ok"] == 3
     finally:
         host.close()
+
+
+def test_opening_another_package_switches_in_this_window(qapp, tmp_path, settings_ini):
+    """12-11: the program used to start itself again and close -- the window
+    closed and opened twice, and the new one could not open COM7 while the
+    old one still held it. Now the old package is closed first, then the
+    new one opened, in the same process."""
+    from vision_station.results_app.app import Host, ResultWindow
+    vsp, _f = make_package(qapp, tmp_path)
+    closed = []
+
+    class W:
+        open_error = ""
+
+        def load(self, path):
+            self.host = Host(path)
+    w = W()
+    w.host = Host(vsp)
+    first = w.host
+    first.close = (lambda real=first.close: (closed.append(1), real())[1])
+    assert ResultWindow.switch_package(w, vsp)
+    assert closed == [1], "the old package let go of the devices before the new one opened"
+    assert w.host is not first and w.host.qb.station.jobs
+    w.host.close()

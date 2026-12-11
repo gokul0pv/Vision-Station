@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS runs (
     total_ms    REAL,
     source      TEXT,
     image_path  TEXT,
-    operator    TEXT
+    operator    TEXT,
+    barcode     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_ts      ON runs(ts);
 CREATE INDEX IF NOT EXISTS idx_runs_verdict ON runs(verdict);
@@ -98,6 +99,10 @@ class ResultStore:
         c = self._connect()
         try:
             c.executescript(SCHEMA)
+            # a log from before the barcode was recorded: the column added
+            cols = {r[1] for r in c.execute("PRAGMA table_info(runs)")}
+            if "barcode" not in cols:
+                c.execute("ALTER TABLE runs ADD COLUMN barcode TEXT")
             c.commit()
         finally:
             c.close()
@@ -191,10 +196,10 @@ class ResultStore:
 
         cur = conn.execute(
             "INSERT INTO runs (run_uid, ts, iso, project, verdict, total_ms, source,"
-            " image_path, operator) VALUES (?,?,?,?,?,?,?,?,?)",
+            " image_path, operator, barcode) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (result.get("id", ""), ts, iso, self.project_id,
              result.get("verdict", ""), float(result.get("total_ms", 0.0)),
-             result.get("source", ""), img_path, operator))
+             result.get("source", ""), img_path, operator, result.get("barcode") or ""))
         rid = cur.lastrowid
         conn.executemany(
             "INSERT INTO tool_results (run_id, tool_id, type, status, score, ms,"
@@ -215,7 +220,7 @@ class ResultStore:
             files = []
             for root, _dirs, names in os.walk(self.images_dir):
                 for n in names:
-                    if n.lower().endswith((".jpg", ".png")):
+                    if n.lower().endswith((".jpg", ".png", ".avif")):
                         p = os.path.join(root, n)
                         files.append((os.path.getmtime(p), p))
             self._archived_since_prune = 0
@@ -256,16 +261,20 @@ class ResultStore:
         return self.last_error
 
     # -- read path -------------------------------------------------------
-    def recent(self, limit=200):
+    def recent(self, limit=200, since_hours=None):
+        where, args = "", []
+        if since_hours:
+            where, args = " WHERE ts >= ?", [time.time() - since_hours * 3600]
         c = self._connect()
         try:
             rows = c.execute(
-                "SELECT id, iso, verdict, total_ms, source, image_path FROM runs"
-                " ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+                "SELECT id, iso, verdict, total_ms, source, image_path, barcode, ts FROM runs"
+                + where + " ORDER BY ts DESC LIMIT ?", args + [limit]).fetchall()
         finally:
             c.close()
         return [{"id": r[0], "iso": r[1], "verdict": r[2], "total_ms": r[3],
-                 "source": r[4], "image_path": r[5]} for r in rows]
+                 "source": r[4], "image_path": r[5], "barcode": r[6] or "", "ts": r[7]}
+                for r in rows]
 
     def failed_tools_for(self, run_id):
         c = self._connect()
@@ -341,7 +350,7 @@ class ResultStore:
 
     def export_csv(self, path, since_hours=None):
         import csv
-        q = ("SELECT r.iso, r.verdict, r.total_ms, r.source, r.image_path,"
+        q = ("SELECT r.iso, r.barcode, r.verdict, r.total_ms, r.source, r.image_path,"
              " tr.tool_id, tr.status, tr.score, tr.message"
              " FROM runs r LEFT JOIN tool_results tr ON tr.run_id = r.id")
         args = []
@@ -356,7 +365,7 @@ class ResultStore:
             c.close()
         with open(path, "w", newline="", encoding="utf-8") as f:
             wr = csv.writer(f)
-            wr.writerow(["timestamp", "verdict", "cycle_ms", "source", "image",
+            wr.writerow(["timestamp", "barcode", "verdict", "cycle_ms", "source", "image",
                          "tool", "tool_status", "score", "message"])
             wr.writerows(rows)
         return len(rows)

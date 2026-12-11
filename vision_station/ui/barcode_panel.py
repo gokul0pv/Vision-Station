@@ -93,24 +93,71 @@ class BarcodeForm(QWidget):
                        "job's picture is taken in turn (Capture or F5), with Undo for a "
                        "board placed the wrong way. The next barcode is taken only when "
                        "every job of this board is inspected.")
-        self.source = QComboBox()
-        self.source.addItem("USB scanner (keyboard)", "keyboard")
-        self.source.addItem("Serial port (COM)", "serial")
-        self.source.setFixedWidth(220)
-        g.add_row("Scanner", self.source)
-        self.port = QComboBox()
-        self.port.setEditable(True)
-        self.port.addItems(serial_ports())
-        self.port.setFixedWidth(110)
+        self.mode = QComboBox()
+        self.mode.addItem("Manual - the operator presses the scanner", "manual")
+        self.mode.addItem("Auto - the station triggers the reader", "auto")
+        self.mode.setFixedWidth(320)
+        g.add_row("Scanning", self.mode,
+                  help="Both read the scanner on its COM (RS-232) port. Auto: the station "
+                       "triggers a fixed reader (Keyence SR-1000...) whenever it waits for a "
+                       "board. Either way the next barcode is taken only when every job of "
+                       "this board is inspected.")
+        # Auto: the reader reads when Scan is pressed, or by itself
+        self.trigger = QComboBox()
+        self.trigger.addItem("When Scan is pressed", "button")
+        self.trigger.addItem("Automatically, whenever a board is wanted", "always")
+        self.trigger.setFixedWidth(320)
+        self.triggerRow = g.add_row(
+            "Read the code", self.trigger,
+            help="When Scan is pressed: nothing is read until the operator presses Scan "
+                 "(Run view or result app) - opening the program never starts a board, and "
+                 "Scan reads the same board again after its result was deleted. "
+                 "Automatically: the reader reads whenever the station waits for a board.")
+        self.scanSecs = QSpinBox()
+        self.scanSecs.setRange(2, 120)
+        self.scanSecs.setSuffix(" s")
+        self.scanSecs.setFixedWidth(120)
+        self.scanSecsRow = g.add_row("Scan looks for a code for", self.scanSecs,
+                                     help="After this long with no valid code, Scan stops "
+                                          "and waits to be pressed again")
+        # the reader's port: found by itself, or fixed by hand
+        self.autoPort = QComboBox()
+        self.autoPort.addItem("Find automatically", "")
+        for p in serial_ports():
+            self.autoPort.addItem(p, p)
+        self.autoPort.setFixedWidth(170)
         self.baud = QComboBox()
+        self.baud.addItem("Any speed", 0)
         for b in (9600, 19200, 38400, 57600, 115200):
             self.baud.addItem(str(b), b)
-        self.baud.setFixedWidth(100)
+        self.baud.setFixedWidth(110)
+        self.parity = QComboBox()
+        for name, code in (("Any parity", ""), ("No parity", "N"), ("Even", "E"),
+                           ("Odd", "O")):
+            self.parity.addItem(name, code)
+        self.parity.setFixedWidth(110)
         ph = QHBoxLayout()
         ph.setSpacing(8)
-        ph.addWidget(self.port)
+        ph.addWidget(self.autoPort)
         ph.addWidget(self.baud)
-        self.portRow = g.add_row("Port and speed", ph)
+        ph.addWidget(self.parity)
+        self.portRow = g.add_row("Scanner port", ph,
+                                 help="Find automatically: every COM port but the light's is "
+                                      "tried at the usual speeds; the scanner answers. A hand "
+                                      "scanner that does not answer needs its port, speed and "
+                                      "parity chosen here.")
+        self.readMs = QSpinBox()
+        self.readMs.setRange(200, 10000)
+        self.readMs.setSingleStep(100)
+        self.readMs.setSuffix(" ms")
+        self.readMs.setFixedWidth(120)
+        self.readRow = g.add_row("Read time per try", self.readMs,
+                                 help="How long one trigger looks for a code before it "
+                                      "tries again")
+        self.autoState = QLabel("")
+        self.autoState.setObjectName("rowHelp")
+        self.autoState.setWordWrap(True)
+        g.add_widget(self.autoState)
         self.folder = QLineEdit()
         self.folder.setPlaceholderText("the result pictures folder")
         self.folder.setMinimumWidth(240)
@@ -130,37 +177,61 @@ class BarcodeForm(QWidget):
         self.length.valueChanged.connect(self._update)
         for w in (self.enabled, self.match_case, self.auto_run, self.one_by_one):
             w.toggled.connect(self._update)
-        self.source.currentIndexChanged.connect(self._update)
+        for w in (self.mode, self.autoPort, self.baud, self.parity, self.trigger):
+            w.currentIndexChanged.connect(self._update)
+        self._cfg = dict(rules.DEFAULTS)
         self.show_values(rules.DEFAULTS)
 
     # ---- values --------------------------------------------------------
     def show_values(self, cfg):
-        cfg = dict(rules.DEFAULTS, **(cfg or {}))
+        cfg = rules.migrate(dict(rules.DEFAULTS, **(cfg or {})))
+        self._cfg = dict(cfg)              # keys not on the form are kept as they were
+        self.mode.setCurrentIndex(max(0, self.mode.findData(cfg.get("mode") or "manual")))
+        ap = str(cfg.get("auto_port") or "")
+        if ap and self.autoPort.findData(ap) < 0:
+            self.autoPort.addItem(ap, ap)
+        self.autoPort.setCurrentIndex(max(0, self.autoPort.findData(ap)))
+        self.baud.setCurrentIndex(max(0, self.baud.findData(int(cfg.get("auto_baud") or 0))))
+        self.parity.setCurrentIndex(max(0, self.parity.findData(cfg.get("auto_parity") or "")))
+        self.readMs.setValue(int(cfg.get("auto_read_ms") or 1000))
+        self.trigger.setCurrentIndex(max(0, self.trigger.findData(
+            cfg.get("auto_trigger") or "button")))
+        self.scanSecs.setValue(int(cfg.get("auto_scan_s") or 10))
         self.enabled.setChecked(bool(cfg["enabled"]))
         self.prefix.setText(str(cfg["prefix"] or ""))
         self.length.setValue(int(cfg["length"] or 0))
         self.match_case.setChecked(bool(cfg["match_case"]))
         self.auto_run.setChecked(bool(cfg["auto_run"]))
         self.one_by_one.setChecked(bool(cfg.get("one_job_at_a_time", True)))
-        i = self.source.findData(cfg["source"])
-        self.source.setCurrentIndex(max(0, i))
-        self.port.setCurrentText(str(cfg["port"] or ""))
-        i = self.baud.findData(int(cfg["baud"] or 9600))
-        self.baud.setCurrentIndex(max(0, i))
         self.folder.setText(str(cfg["folder"] or ""))
         self._update()
 
     def values(self):
-        return {"enabled": self.enabled.isChecked(),
-                "prefix": self.prefix.text().strip(),
-                "length": int(self.length.value()),
-                "match_case": self.match_case.isChecked(),
-                "auto_run": self.auto_run.isChecked(),
-                "one_job_at_a_time": self.one_by_one.isChecked(),
-                "source": self.source.currentData(),
-                "port": self.port.currentText().strip(),
-                "baud": int(self.baud.currentData() or 9600),
-                "folder": ""}
+        out = dict(getattr(self, "_cfg", None) or rules.DEFAULTS)
+        port = self.autoPort.currentData() or ""
+        baud = int(self.baud.currentData() or 0)
+        par = self.parity.currentData() or ""
+        if (port, baud, par) != (out.get("auto_port") or "", int(out.get("auto_baud") or 0),
+                                 out.get("auto_parity") or ""):
+            out["auto_found"] = []          # chosen by hand: found again within it
+        out.update({"enabled": self.enabled.isChecked(),
+                    "prefix": self.prefix.text().strip(),
+                    "length": int(self.length.value()),
+                    "match_case": self.match_case.isChecked(),
+                    "auto_run": self.auto_run.isChecked(),
+                    "one_job_at_a_time": self.one_by_one.isChecked(),
+                    "mode": self.mode.currentData() or "manual",
+                    "source": "serial",
+                    "auto_port": port, "auto_baud": baud, "auto_parity": par,
+                    "auto_read_ms": int(self.readMs.value()),
+                    "auto_trigger": self.trigger.currentData() or "button",
+                    "auto_scan_s": int(self.scanSecs.value()),
+                    "folder": ""})
+        return out
+
+    def show_auto_state(self, text):
+        """What the scanner's port is doing: connected on COM1, looking..."""
+        self.autoState.setText(text or "")
 
     # ---- behaviour -----------------------------------------------------
     def _browse(self):
@@ -173,10 +244,15 @@ class BarcodeForm(QWidget):
         v = self.values()
         on = v["enabled"]
         for w in (self.prefix, self.length, self.match_case, self.auto_run, self.one_by_one,
-                  self.source,
-                  self.port, self.baud, self.folder, self.trial):
+                  self.mode, self.autoPort, self.readMs, self.parity,
+                  self.baud, self.folder, self.trial, self.trigger, self.scanSecs):
             w.setEnabled(on)
-        self.portRow.setVisible(v["source"] == "serial")
+        auto = v["mode"] == "auto"
+        self.readRow.setVisible(auto)
+        self.triggerRow.setVisible(auto)
+        self.scanSecsRow.setVisible(auto and v["auto_trigger"] == "button")
+        # auto reads only when the board is wanted: the scan always starts it
+        self.auto_run.setEnabled(on and not auto)
         code = self.trial.text()
         if code.strip():
             ok, why = rules.check(code, v)
@@ -244,14 +320,23 @@ class BarcodeBar(QFrame):
     is typed or scanned into it and ended with Enter."""
     scanned = Signal(str)
     settingsRequested = Signal()
+    readAgainRequested = Signal()
+    scanRequested = Signal()
+
+    # the loop every board goes round, shown under the bar (show_loop)
+    STEPS = ("Read code", "Take jobs", "Result", "Next board")
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("barcodeBar")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        h = QHBoxLayout(self)
-        h.setContentsMargins(14, 8, 10, 8)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 8, 10, 6)
+        outer.setSpacing(4)
+        h = QHBoxLayout()
+        h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(10)
+        outer.addLayout(h)
         ic = QLabel()
         ic.setPixmap(icons.icon("barcode", ink=theme.color("accent")).pixmap(QSize(22, 22)))
         self.icon = ic
@@ -259,8 +344,10 @@ class BarcodeBar(QFrame):
         cap.setObjectName("barcodeCaption")
         self.field = QLineEdit()
         self.field.setObjectName("barcodeField")
-        self.field.setPlaceholderText("Scan the part's barcode")
-        self.field.setClearButtonEnabled(True)
+        # the code comes from the scanner's COM port: shown here, not typed
+        self.field.setPlaceholderText("Read by the scanner")
+        self.field.setReadOnly(True)
+        self.field.setFocusPolicy(Qt.NoFocus)
         self.field.setMinimumWidth(160)
         self.field.returnPressed.connect(self._enter)
         self.state = QLabel("")
@@ -294,9 +381,60 @@ class BarcodeBar(QFrame):
         h.addWidget(self.field, 3)
         h.addWidget(self.state, 3)
         h.addWidget(self.rule, 2)
+        # the board under the reader was taken already: the same code once more
+        self.again = QPushButton("Read again")
+        self.again.setToolTip("Take the code under the scanner once more - the same board "
+                              "inspected again (after its result was deleted, or a board "
+                              "cancelled)")
+        self.again.clicked.connect(self.readAgainRequested)
+        self.again.hide()
+        # Read the code: When Scan is pressed -- the reader reads only now
+        self.scan = QPushButton("Scan")
+        self.scan.setObjectName("primaryButton")
+        self.scan.setProperty("primary", True)
+        self.scan.setToolTip("Read the board's code now (F6)")
+        self.scan.clicked.connect(self.scanRequested)
+        self.scan.hide()
         h.addWidget(self.where)
+        h.addWidget(self.scan)
+        h.addWidget(self.again)
         h.addWidget(gear)
+        self.loop = QLabel("")
+        self.loop.setObjectName("secondary")
+        self.loop.setTextFormat(Qt.RichText)
+        self.loop.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        outer.addWidget(self.loop)
+        self._loop_key = None
         self.waiting("")
+
+    def show_loop(self, info):
+        """info: QuickBuild.scan_loop() -- the step the board is at, in the
+        loop Read code > Take jobs > Result > Next board, and what is awaited."""
+        key = (info.get("step"), info.get("text"), info.get("stage"), info.get("held"),
+               info.get("can_scan"), info.get("can_read_again"))
+        if key == self._loop_key:
+            return
+        self._loop_key = key
+        step = info.get("step", -1)
+        on = theme.color("accent")
+        tone = {"error": "critical_text", "held": "caution_text"}.get(info.get("stage"))
+        parts = []
+        for i, name in enumerate(self.STEPS):
+            if i == step:
+                parts.append("<b style='color:%s'>&#9679; %s</b>" % (on, name))
+            else:
+                parts.append("<span>%s</span>" % name)
+        text = (info.get("text") or "").replace("&", "&amp;").replace("<", "&lt;")
+        if tone:
+            text = "<span style='color:%s'>%s</span>" % (theme.color(tone), text)
+        self.loop.setText("&nbsp;&#8250;&nbsp; ".join(parts) + "&nbsp;&nbsp;&nbsp;&mdash;&nbsp; "
+                          + text)
+        self.loop.setToolTip(info.get("text") or "")
+        self.again.setVisible(bool(info.get("can_read_again")))
+        btn = info.get("button")
+        self.scan.setVisible(bool(btn))
+        self.scan.setEnabled(bool(info.get("can_scan")))
+        self.scan.setText("Scanning..." if info.get("stage") == "scanning" else "Scan")
 
     def camera_mode(self, on):
         """A job reads the part's code with the camera: scanning is off and
@@ -307,7 +445,7 @@ class BarcodeBar(QFrame):
         self._camera = on
         self.field.setEnabled(not on)
         self.field.setPlaceholderText("Read by the camera - no scan needed" if on else
-                                      "Scan the part's barcode")
+                                      "Read by the scanner")
         if on:
             self.field.clear()
             self._say("The camera reads the code", "idle")
@@ -342,11 +480,11 @@ class BarcodeBar(QFrame):
     def accepted(self, code, running=False):
         self._say("%s  -  %s" % (code, "inspecting" if running else "ready, press Run"),
                   "pass")
-        self.field.clear()
+        self.field.setText(code)
 
     def refused(self, code, why):
         self._say("Wrong barcode - %s" % why, "fail")
-        self.field.selectAll()
+        self.field.setText(code)
 
     def needed(self):
         self._say("Scan the barcode first", "warn")
@@ -362,8 +500,7 @@ class BarcodeBar(QFrame):
         self.where.setText("Pictures: %s" % os.path.basename(folder) if folder else "")
         self.where.setToolTip(folder or "")
         self.where.setVisible(bool(folder))
-        self.field.clear()
-        self.field.setFocus()
+        self.field.setText(code)
 
     def _open_folder(self):
         if self._folder:
@@ -384,7 +521,7 @@ class SerialScanner(QObject):
         self._idle.setSingleShot(True)
         self._idle.timeout.connect(self._flush)     # scanners that end with nothing
 
-    def open(self, name, baud=9600):
+    def open(self, name, baud=9600, parity="N"):
         self.close()
         try:
             from PySide6.QtSerialPort import QSerialPort
@@ -394,6 +531,8 @@ class SerialScanner(QObject):
         p = QSerialPort(self)
         p.setPortName(name)
         p.setBaudRate(int(baud))
+        p.setParity({"E": QSerialPort.EvenParity, "O": QSerialPort.OddParity}.get(
+            parity, QSerialPort.NoParity))
         if not p.open(QSerialPort.ReadOnly):
             self.error.emit("%s would not open: %s" % (name, p.errorString()))
             p.deleteLater()
@@ -432,6 +571,80 @@ class SerialScanner(QObject):
         code = rules.clean(raw.decode("latin-1", "replace"))
         if code:
             self.scanned.emit(code)
+
+
+class AutoScanner(QObject):
+    """The fixed reader the station triggers (hardware/auto_scanner.py), its
+    thread's calls brought to the window's thread as signals."""
+    scanned = Signal(str)
+    stateChanged = Signal(str, str)         # "finding" / "ok" / "error", words
+    found = Signal(list)                    # [port, baud, parity] in use
+    held = Signal(str)                      # a code the station took, read again
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.reader = None
+        self.state = ("idle", "off")
+        self._held = None                   # kept over a restart (settings changed)
+
+    @property
+    def port(self):
+        """The port in use, None while not connected."""
+        r = self.reader
+        return r.found[0] if r is not None and r.found and r._s is not None else None
+
+    def start(self, cfg, skip_ports=()):
+        self.stop()
+        from vision_station.hardware.auto_scanner import AutoReader
+
+        def state(s, text):
+            self.state = (s, text)
+            self.stateChanged.emit(s, text)
+            if s == "ok" and self.reader is not None and self.reader.found:
+                self.found.emit(list(self.reader.found))
+        self.reader = AutoReader(cfg, self.scanned.emit, state, skip_ports=skip_ports,
+                                 on_held=self.held.emit)
+        # a board finished before the settings changed is not read as new
+        self.reader.hold(self._held)
+        self.reader.start()
+
+    def stop(self):
+        r, self.reader = self.reader, None
+        if r is not None:
+            self._held = r.held
+            r.stop()
+        self.state = ("idle", "off")
+
+    def arm(self, on):
+        if self.reader is not None:
+            self.reader.arm(on)
+
+    @property
+    def armed(self):
+        return self.reader is not None and self.reader.armed
+
+    def hold(self, code, board=True):
+        """The station took this code for a board (one code, one board), or
+        answered a code that is not the board's (board=False)."""
+        if board:
+            self._held = code
+        if self.reader is not None:
+            self.reader.hold(code, board)
+
+    def release(self):
+        """Read again: the held code is taken once more."""
+        self._held = None
+        if self.reader is not None:
+            self.reader.release()
+
+    def held_code(self):
+        return self.reader.held if self.reader is not None else self._held
+
+    def describe(self):
+        s, text = self.state
+        return {"finding": "Auto reader: %s..." % text,
+                "ok": "Auto reader connected: %s" % text,
+                "error": "Auto reader: %s" % text}.get(s, "")
 
 
 class Spinner(QWidget):

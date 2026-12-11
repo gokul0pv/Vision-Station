@@ -23,7 +23,61 @@ def imread(path, flags=cv2.IMREAD_COLOR):
         return None
     if data.size == 0:
         return None
-    return cv2.imdecode(data, flags)
+    img = cv2.imdecode(data, flags)
+    if img is None and is_avif(data[:32].tobytes()):
+        img = _avif_decode(data.tobytes(), flags)
+    return img
+
+
+# ---------------------------------------------------------------- AVIF
+# Result pictures (Settings > Results): a 20 MP board picture is 24 MB as
+# PNG, 16.7 MB even as lossless WebP -- the camera's noise at 35 dB gain is
+# most of it and cannot be packed. AVIF at quality 55 is 0.9 MB, and differs
+# from the original less than a 1-pixel blur (the noise alone) does: SSIM
+# 0.957 against 0.959 (12-11, D:\Results). OpenCV's wheel has no AVIF; Pillow
+# has, and is used for it only.
+AVIF_QUALITY = 0x7A51            # imwrite params key: [AVIF_QUALITY, 0..100]
+
+
+def is_avif(head):
+    return len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in (b"avif", b"avis")
+
+
+def _avif_decode(data, flags=cv2.IMREAD_COLOR):
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(data))
+        if flags == cv2.IMREAD_GRAYSCALE:
+            return np.asarray(im.convert("L")).copy()
+        if flags == cv2.IMREAD_UNCHANGED and im.mode == "RGBA":
+            return cv2.cvtColor(np.asarray(im), cv2.COLOR_RGBA2BGRA)
+        return cv2.cvtColor(np.asarray(im.convert("RGB")), cv2.COLOR_RGB2BGR)
+    except Exception:
+        return None
+
+
+def _avif_encode(image, params, info=None):
+    import io
+    from PIL import Image
+    q = 55
+    p = list(params or [])
+    for i in range(0, len(p) - 1, 2):
+        if p[i] in (AVIF_QUALITY, getattr(cv2, "IMWRITE_AVIF_QUALITY", -1)):
+            q = int(p[i + 1])
+    if image.ndim == 2:
+        im = Image.fromarray(image)
+    else:
+        im = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+    kw = {"quality": max(0, min(100, q)), "speed": 8}
+    if info:
+        import json
+        ex = Image.Exif()
+        ex[0x010E] = (_KEY + b":").decode() + json.dumps(info, separators=(",", ":"))
+        kw["exif"] = ex.tobytes()
+    b = io.BytesIO()
+    im.save(b, "AVIF", **kw)
+    return b.getvalue()
 
 
 def imwrite(path, image, params=None, info=None):
@@ -31,15 +85,21 @@ def imwrite(path, image, params=None, info=None):
     small dict kept inside the file (PNG text chunk, JPEG comment) -- the
     light level a camera picture was taken at -- read back by read_info."""
     ext = os.path.splitext(path)[1] or ".png"
-    try:
-        ok, buf = cv2.imencode(ext, image, list(params or []))
-    except cv2.error:
-        return False
-    if not ok:
-        return False
-    data = buf.tobytes()
-    if info:
-        data = _with_info(data, info)
+    if ext.lower() == ".avif":
+        try:
+            data = _avif_encode(image, params, info)
+        except Exception:
+            return False
+    else:
+        try:
+            ok, buf = cv2.imencode(ext, image, list(params or []))
+        except cv2.error:
+            return False
+        if not ok:
+            return False
+        data = buf.tobytes()
+        if info:
+            data = _with_info(data, info)
     try:
         with open(path, "wb") as f:
             f.write(data)
@@ -85,6 +145,12 @@ def read_info(path):
     except (OSError, TypeError, ValueError):
         return {}
     try:
+        if is_avif(head[:32]):
+            from PIL import Image
+            with Image.open(path) as im:
+                v = str(im.getexif().get(0x010E) or "")
+            tag = (_KEY + b":").decode()
+            return dict(json.loads(v[len(tag):])) if v.startswith(tag) else {}
         if head[:8] == _PNG:
             i = 8
             while i + 8 <= len(head):
@@ -107,7 +173,7 @@ def read_info(path):
                 if kind == 0xDA:
                     break
                 i += 2 + n
-    except (ValueError, struct.error, UnicodeDecodeError):
+    except (ValueError, struct.error, UnicodeDecodeError, OSError, ImportError):
         pass
     return {}
 

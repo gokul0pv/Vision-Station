@@ -132,7 +132,7 @@ def _unique_name(obj, name):
 
 
 # ================================================================ image source
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")
 
 
 def images_in(folder):
@@ -695,6 +695,7 @@ class Station(QObject):
     codeRunDone = Signal(str, object)        # code read by the camera, {pid: result}
     runError = Signal(str, str)
     _start = Signal(int, object)
+    _grabbed = Signal(int, object)           # the camera thread's pictures
     _warm = Signal()
     warmedUp = Signal(float)
     # barcode-gated runs: an inspection asked for with no valid code waiting
@@ -707,6 +708,10 @@ class Station(QObject):
         super().__init__()
         self.store = ProjectStore(root)
         self.root = root
+        # identical training pictures made one file again (a copied projects
+        # folder had 40 GB of them, and the first run decoded each)
+        from vision_station.core import dedupe
+        dedupe.link_in_background(root)
         self.app_id = None
         self.jobs = []                       # [{"pid", "name"}]
         self.projects = {}
@@ -752,6 +757,7 @@ class Station(QObject):
         self._worker.failed.connect(self._on_failed)
         self._worker.finished.connect(self._on_finished)
         self._warm.connect(self._worker.warm_up)
+        self._grabbed.connect(self._after_grab, Qt.QueuedConnection)
         self._worker.warmed.connect(self.warmedUp)
         self._thread.start()
         self._pthread = QThread()
@@ -931,33 +937,88 @@ class Station(QObject):
         # in one part and dark in the rest. The grab waits for frames
         # exposed after it starts; the settle time is on top of that.
         cam = any(self.sources[pid].uses_camera() for pid in pids if pid in self.sources)
-        token = None
-        if cam:
-            self._light_runs = getattr(self, "_light_runs", 0) + 1
-            token = "run %d" % self._light_runs       # its own: a late release
-            self.light.hold(token)                    # never ends the next run's
-            self.light.settle()
         self._code_given = not gate and code is not None
+        if cam and self.grab_in_background:
+            # The camera's picture taken on a thread of its own: light on and
+            # settled, three fresh frames at 5 fps, a job's light level -- 0.7
+            # to 1 s a job, and the first run matched the light too. On the
+            # window's thread that froze Vision Station and the result app
+            # (nothing on screen moved, the scanner's code showed late). The
+            # run counts as started now; a grab that gives no picture ends it
+            # with runFinished and no result, as an inspection error does.
+            self._seq += 1
+            seq = self._seq
+            self._codes = {seq: code}
+            self.running = True
+            self._outstanding = {seq: set(pids)}
+            threading.Thread(target=self._grab_thread, args=(seq, pids, code),
+                             name="camera-grab", daemon=True).start()
+            return True
+        token = self._light_on() if cam else None
         try:
             work = self._grab_all(pids, code)
         finally:
-            if token is not None:
-                after = int(self.light.cfg.get("off_after_ms", 0) or 0)
-                if after > 0:
-                    QTimer.singleShot(after, lambda t=token: self.light.release(t))
-                else:
-                    self.light.release(token)
+            self._light_off(token)
         if work is None:
             return False
         self._seq += 1
         self._codes = {self._seq: code}
         self.running = True
-        self._outstanding = {self._seq: {w[0] for w in work}}
-        self._start.emit(self._seq, work)
+        self._begin(self._seq, work)
+        return True
+
+    grab_in_background = True
+
+    def _light_on(self):
+        self._light_runs = getattr(self, "_light_runs", 0) + 1
+        token = "run %d" % self._light_runs           # its own: a late release
+        self.light.hold(token)                        # never ends the next run's
+        self.light.settle()
+        return token
+
+    def _light_off(self, token):
+        """On the window's thread (QTimer)."""
+        if token is None:
+            return
+        after = int(self.light.cfg.get("off_after_ms", 0) or 0)
+        if after > 0:
+            QTimer.singleShot(after, lambda t=token: self.light.release(t))
+        else:
+            self.light.release(token)
+
+    def _begin(self, seq, work):
+        self._outstanding = {seq: {w[0] for w in work}}
+        self._start.emit(seq, work)
         limit = float(getattr(self, "run_limit_s", RUN_LIMIT_S) or 0)
         if limit > 0:
-            QTimer.singleShot(int(limit * 1000), lambda s=self._seq: self._overdue(s))
-        return True
+            QTimer.singleShot(int(limit * 1000), lambda s=seq: self._overdue(s))
+
+    def _grab_thread(self, seq, pids, code):
+        token, work = None, []
+        try:
+            token = self._light_on()
+            work = self._grab_work(pids, code)
+        except Exception as e:
+            print("[run] picture not taken: %s" % e)
+            work = []
+        self._grabbed.emit(seq, (token, work, code))
+
+    def _after_grab(self, seq, payload):
+        """Back on the window's thread with the run's pictures."""
+        token, work, code = payload
+        self._light_off(token)
+        if seq != self._seq or not self.running:
+            return                               # stopped / overtaken meanwhile
+        if work:
+            self._begin(seq, work)
+            return
+        self._grab_failed(code)
+        self.running = False
+        self._no_picture = True                  # runFinished: do not re-run at once
+        try:
+            self.runFinished.emit()
+        finally:
+            self._no_picture = False
 
     def _overdue(self, seq):
         """Watchdog: a run with no answer in time. Its unanswered jobs are
@@ -1022,6 +1083,22 @@ class Station(QObject):
     def _grab_all(self, pids, code):
         """(pid, project, image, tools) for every job that delivered a
         picture; None when none did."""
+        work = self._grab_work(pids, code)
+        if not work:
+            self._grab_failed(code)
+            return None
+        return work
+
+    def _grab_failed(self, code):
+        if code is not None and not getattr(self, "_code_given", False):
+            self.barcode.pending = code          # not used: still this part's code
+        if self.continuous:                      # keep trying: the camera may recover
+            QTimer.singleShot(200, lambda: self.continuous and
+                              self.run_once(getattr(self, "_cont_pids", None),
+                                            getattr(self, "_cont_gate", True)))
+
+    def _grab_work(self, pids, code):
+        """The pictures, any thread. runError said for a job with none."""
         work = []
         for pid in pids:
             p = self.projects.get(pid)
@@ -1045,14 +1122,6 @@ class Station(QObject):
             # reads a dictionary the window is in the middle of changing.
             snapshot = json.loads(json.dumps(p.spec))
             work.append((pid, p, img, p.build_tools(snapshot), code, dict(self.barcode.cfg)))
-        if not work:
-            if code is not None and not getattr(self, "_code_given", False):
-                self.barcode.pending = code      # not used: still this part's code
-            if self.continuous:              # keep trying: the camera may recover
-                QTimer.singleShot(200, lambda: self.continuous and
-                                  self.run_once(getattr(self, "_cont_pids", None),
-                                                getattr(self, "_cont_gate", True)))
-            return None
         return work
 
     def start_continuous(self, pids=None, gate=True):
@@ -2707,7 +2776,7 @@ class ImageSourceDialog(QDialog):
 
     def _add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Images", "",
-                                                "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                                                "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
         for p in paths:
             self.files.addItem(p)
         if paths:
@@ -4927,6 +4996,23 @@ class QuickBuild(QMainWindow):
         self.scanner = SerialScanner(self)
         self.scanner.scanned.connect(self.barcode_scanned)
         self.scanner.error.connect(lambda m: self.statusBar().showMessage("Scanner: " + m, 10000))
+        # a fixed reader the station triggers while it waits for a board
+        from vision_station.ui.barcode_panel import AutoScanner
+        self.autoScanner = AutoScanner(self)
+        self.autoScanner.scanned.connect(self._auto_scanned)
+        self.autoScanner.stateChanged.connect(self._auto_state)
+        self.autoScanner.found.connect(self._auto_found)
+        self.autoScanner.held.connect(self._auto_held)
+        self.barcodeBar.readAgainRequested.connect(self.read_again)
+        self.barcodeBar.scanRequested.connect(self.scan_now)
+        self._scan_until = 0.0              # Scan pressed: the reader reads until then
+        from PySide6.QtGui import QShortcut, QKeySequence
+        QShortcut(QKeySequence("F6"), self, activated=self.scan_now)
+        self._auto_key = None
+        self._held_seen = False             # the held code was read again since
+        self._busy_refused = None           # a code refused while a board is open (beeped)
+        self._scan_outcome = None           # what barcode_scanned did with the last code
+        self._folder_watch.timeout.connect(self._arm_auto_scanner)
         rp.addWidget(self.grid, 1)
         self.runSub = _RunViewFrame()
         self.runSub.setWidget(self.runPage)
@@ -5960,22 +6046,248 @@ class QuickBuild(QMainWindow):
         self.barcodeBar.set_rule(cfg)
         if hasattr(self, "aBarcode"):
             self.aBarcode.setChecked(on)
+        # the scanner on its COM port, both modes (keyboard typing is not used)
         self.scanner.close()
-        if on and cfg["source"] == "serial" and cfg["port"]:
-            if self.scanner.open(cfg["port"], cfg["baud"]):
-                self.statusBar().showMessage("Scanner on %s" % cfg["port"], 5000)
-        app = QApplication.instance()
-        if on and cfg["source"] == "keyboard":
-            if getattr(self, "_scan_keys", None) is None:
-                self._scan_keys = _ScanKeys(self)
-                app.installEventFilter(self._scan_keys)
-        elif getattr(self, "_scan_keys", None) is not None:
-            app.removeEventFilter(self._scan_keys)
+        self._apply_auto_scanner(cfg if on else None)
+        if getattr(self, "_scan_keys", None) is not None:
+            QApplication.instance().removeEventFilter(self._scan_keys)
             self._scan_keys = None
-        if on:
+        if on and not self._cycle_open() and self.autoScanner.held_code() is None:
             self.barcodeBar.waiting()
-            QTimer.singleShot(0, self.barcodeBar.field.setFocus)
+        self._arm_auto_scanner()
         return cfg
+
+    # ------------------------------------------------------------ auto reader
+    _AUTO_KEYS = ("mode", "auto_port", "auto_baud", "auto_parity", "auto_read_ms",
+                  "auto_gap_ms", "auto_on", "auto_off", "auto_noread")
+
+    def _apply_auto_scanner(self, cfg):
+        """The scanner's thread on its COM port, found by itself: Manual
+        listens, Auto triggers the reader too. None stops it. Restarted only
+        when its own settings change."""
+        if not cfg:
+            self._auto_key = None
+            self.autoScanner.stop()
+            return
+        key = tuple(str(cfg.get(k)) for k in self._AUTO_KEYS)
+        if key == self._auto_key and self.autoScanner.reader is not None:
+            self.autoScanner.reader.cfg.update(cfg)
+            return
+        self._auto_key = key
+        light = self.station.light
+
+        def skip():
+            # the light's port, whether or not the light is switched on in
+            # Settings, asked at every search: the scanner starts before the
+            # light's settings are read
+            port = (getattr(light, "cfg", None) or {}).get("port")
+            return [port] if port else []
+        self.autoScanner.start(cfg, skip_ports=skip)
+
+    def _auto_ready(self):
+        """The station waits for the next board: barcodes checked, nothing
+        running, no board open, no code waiting for Run."""
+        st = self.station
+        g = st.barcode
+        if not g.enabled or st.running or st.continuous or st.camera_reads_code():
+            return False
+        if self._cycle_open() or g.pending is not None:
+            return False
+        from vision_station.core import barcode as rules
+        if rules.on_button(g.cfg) and time.monotonic() >= self._scan_until:
+            return False                    # read only after Scan is pressed
+        return not getattr(self, "_closing", False)
+
+    def _arm_auto_scanner(self):
+        """Every 300 ms: the reader armed only while a board is wanted, and
+        the loop strip under the barcode bar brought up to date."""
+        if self._scan_until and time.monotonic() >= self._scan_until:
+            # Scan pressed, no valid code within its time
+            self._scan_until = 0.0
+            if not self._cycle_open():
+                self.barcodeBar._say("No code read - check the label is under the scanner "
+                                     "and press Scan again", "warn")
+                self.statusBar().showMessage("Scan: no barcode read", 6000)
+        if self.autoScanner.reader is not None:
+            self.autoScanner.arm(self._auto_ready())
+        if self.barcodeBar.isVisible():
+            self.barcodeBar.show_loop(self.scan_loop())
+
+    def scan_loop(self):
+        """Where the board loop is -- the same words in Vision Station's
+        barcode bar and the result app:
+
+            Read code -> Take jobs -> Result -> Next board
+
+        stage: off | camera | finding | error | wait | held | board | busy
+        step: the index in that loop (-1 none); can_read_again: the code
+        under the scanner was taken already and Read again would take it."""
+        from vision_station.core import barcode as rules
+        st, g = self.station, self.station.barcode
+        auto = rules.is_auto(g.cfg)
+        held = self.autoScanner.held_code()
+        out = {"stage": "off", "step": -1, "text": "", "held": held, "auto": auto,
+               "can_read_again": False}
+        if not g.enabled:
+            return out
+        if st.camera_reads_code():
+            return dict(out, stage="camera", text="the camera reads each part's code")
+        c = self.cycle
+        if c is not None and not c.done:
+            cur = c.current()
+            if c.busy or st.running:
+                how = "inspecting %s" % (self.job_name(c.capturing) if c.capturing else "")
+            elif cur is not None:
+                src = st.sources.get(cur["pid"])
+                how = ("waiting for %s's picture in its folder" % cur["name"]
+                       if src is not None and src.waiting() else
+                       "place it for %s, then Capture" % cur["name"])
+            else:
+                how = ""
+            return dict(out, stage="board", step=1, text="board %s: %d of %d taken - %s"
+                        % (c.code, c.taken, c.total, how.strip()))
+        if st.running or st.continuous:
+            return dict(out, stage="busy", step=2, text="inspecting")
+        sstate, stext = self.autoScanner.state
+        button = rules.on_button(g.cfg)
+        out["button"] = button
+        if sstate in ("finding", "error"):
+            return dict(out, stage=sstate, step=0,
+                        text="scanner: %s" % stext + ("..." if sstate == "finding" else ""))
+        if g.pending is not None:
+            return dict(out, stage="busy", step=1, text="%s ready - press Run" % g.pending)
+        last = self.last_cycle.code if self.last_cycle is not None else \
+            (g.last[0] if g.last else None)
+        if button:
+            # nothing is read until Scan; Scan also takes the same board again
+            left = self._scan_until - time.monotonic()
+            if left > 0:
+                return dict(out, stage="scanning", step=0, can_scan=False,
+                            text="scanning - %d s left" % max(1, int(left + 0.99)))
+            return dict(out, stage="wait", step=0, can_scan=True,
+                        text="put the board under the scanner and press Scan (F6)%s"
+                        % (" (last: %s)" % last if last else ""))
+        if held and self._held_seen:
+            # the board that was just taken (or cancelled) is still under the reader
+            code = rules.pick_code(held, g.cfg)[0] or held
+            done = self.last_cycle is not None and self.last_cycle.code == code
+            return dict(out, stage="held", step=3, can_read_again=True, text=(
+                "%s is %s - take the board away%s, or Read again to %s"
+                % (code, "done" if done or not self._cycles_on() else "cancelled",
+                   "" if auto else " and scan the next one",
+                   "inspect it again" if done or not self._cycles_on() else "start it again")))
+        if auto:
+            text = "reading - put the next board under the scanner"
+        else:
+            text = "scan the next board's code"
+        if last:
+            text += " (last: %s)" % last
+        return dict(out, stage="wait", step=0, text=text)
+
+    def _auto_scanned(self, code):
+        """A code from the scanner's port (its thread). Manual: as scanned.
+        Auto: only while the station waits for a board. A code the station
+        answered is held: not taken again until the board leaves the
+        reader, another code is read, or Read again (one code, one board)."""
+        from vision_station.core import barcode as rules
+        cfg = self.station.barcode.cfg
+        auto = rules.is_auto(cfg)
+        # a label with two codes: the one the rule wants (a reader in
+        # multi-code mode sends both in one line)
+        pick, why = rules.pick_code(code, cfg)
+        if auto:
+            if not self._auto_ready():
+                return                      # read just as a board started: read again later
+            if pick is None:
+                # the other code on the label, or another part: not an NG --
+                # held, so the reader neither floods the bar nor beeps on
+                self.autoScanner.hold(code, board=False)
+                self.barcodeBar._say("Read %s - not this board's code (%s), reading again"
+                                     % (code, rules.describe(cfg)), "warn")
+                return
+            self.autoScanner.arm(False)
+            self._scan_until = 0.0          # Scan answered
+        outcome = self.barcode_scanned(pick if pick is not None else code, scanner=True)
+        if self._scan_outcome == "taken":
+            self.autoScanner.hold(code)
+            self._held_seen = False
+        elif self._scan_outcome == "refused":
+            self.autoScanner.hold(code, board=False)   # not beeped at again
+        return outcome
+
+    def _auto_held(self, code):
+        """A code the station took is read again (the board still under the
+        reader, a scanner repeating itself): nothing happens, and the strip
+        says why and offers Read again."""
+        self._held_seen = True
+        self._arm_auto_scanner()
+
+    def scan_now(self):
+        """Scan (Read the code: When Scan is pressed): the reader reads for
+        a few seconds. The code under it is taken even when it is the board
+        just inspected -- Scan is the operator asking for it."""
+        from vision_station.core import barcode as rules
+        g = self.station.barcode
+        if not rules.on_button(g.cfg):
+            return False
+        if self._cycle_open():
+            self.statusBar().showMessage("Board %s is not finished - Scan reads the next "
+                                         "board once it is" % self.cycle.code, 6000)
+            return False
+        if self.station.running or self.station.continuous:
+            self.statusBar().showMessage("Still inspecting - press Scan when it is done", 4000)
+            return False
+        if self.autoScanner.state[0] in ("finding", "error"):
+            self.statusBar().showMessage(self.autoScanner.describe() or "No scanner", 8000)
+            return False
+        self.autoScanner.release()
+        self._held_seen = False
+        self._scan_until = time.monotonic() + max(2, int(g.cfg.get("auto_scan_s") or 10))
+        self.barcodeBar._say("Scanning...", "idle")
+        self._arm_auto_scanner()
+        return True
+
+    def read_again(self):
+        """Read again: the code under the scanner is taken once more -- the
+        same board after its result was deleted, or a cancelled board."""
+        if self._cycle_open() or self.station.running:
+            return False
+        held = self.autoScanner.held_code()
+        self.autoScanner.release()
+        self._held_seen = False
+        from vision_station.core import barcode as rules
+        auto = rules.is_auto(self.station.barcode.cfg)
+        self.barcodeBar.waiting("%s - reading again" % held if held and auto else
+                                "Scan the board again" if not auto else "Reading again")
+        self.statusBar().showMessage(
+            "Read again: the next read of %s is taken as a new board" % (held or "the code"),
+            6000)
+        self._arm_auto_scanner()
+        return True
+
+    def _auto_state(self, state, text):
+        msg = self.autoScanner.describe()
+        if msg:
+            self.statusBar().showMessage(msg, 8000 if state != "error" else 15000)
+        dlg = getattr(self, "_barcode_dialog", None)
+        for form in (getattr(dlg, "form", None),
+                     getattr(getattr(getattr(self, "_settings_dialog", None), "barcodePage",
+                                     None), "form", None)):
+            if form is not None:
+                try:
+                    form.show_auto_state(msg)
+                except RuntimeError:        # its window is gone
+                    pass
+
+    def _auto_found(self, found):
+        """Remembered so the next start tries it first."""
+        from vision_station.core import barcode as rules
+        qs = self._settings()
+        cfg = rules.load(qs)
+        if list(cfg.get("auto_found") or []) != list(found):
+            cfg["auto_found"] = list(found)
+            rules.save(qs, cfg)
+            self.station.barcode.cfg["auto_found"] = list(found)
 
     def barcode_settings(self):
         from vision_station.core import barcode as rules
@@ -5984,14 +6296,18 @@ class QuickBuild(QMainWindow):
         qs = self._settings()
         dlg = BarcodeDialog(self, rules.load(qs), self.apply_barcode,
                             load_result_settings(qs).get("folder", ""))
+        dlg.form.show_auto_state(self.autoScanner.describe())
         dlg.show()
         self._barcode_dialog = dlg
         if hasattr(self, "aBarcode"):
             self.aBarcode.setChecked(self.station.barcode.enabled)   # the dialog decides
         return dlg
 
-    def barcode_scanned(self, raw):
-        """A code from the bar, the keyboard scanner or the serial one."""
+    def barcode_scanned(self, raw, scanner=False):
+        """A code from the bar or the scanner's port. self._scan_outcome says
+        what became of it: taken | refused (the rule) | busy (a board is
+        open) | off."""
+        self._scan_outcome = "off"
         gate = self.station.barcode
         if not gate.enabled:
             return False
@@ -6004,23 +6320,39 @@ class QuickBuild(QMainWindow):
         from vision_station.core import barcode as rules
         if self._cycle_open():
             # this board is not finished: its next job waits, not a new board
+            self._scan_outcome = "busy"
             c = self.cycle
+            code = rules.clean(raw)
+            if code == c.code:
+                return False                 # the open board's own code again: nothing to say
             cur = c.current()
             why = "board %s is not finished - %d of %d pictures taken%s" % (
                 c.code, c.taken, c.total, (", %s next" % cur["name"]) if cur else "")
-            self.barcodeBar.refused(rules.clean(raw), why)
-            QApplication.beep()
-            self.statusBar().showMessage("Barcode %s not taken: %s" % (rules.clean(raw), why),
-                                         8000)
+            self.barcodeBar.refused(code, why)
+            if self._busy_refused != code:
+                # once per code: a scanner sending it over and over does not
+                # beep on and on
+                self._busy_refused = code
+                QApplication.beep()
+            self.statusBar().showMessage("Barcode %s not taken: %s" % (code, why), 8000)
             return False
+        self._busy_refused = None
         ok, code, why = gate.scan(raw)
         if not ok:
+            self._scan_outcome = "refused"
             self.barcodeBar.refused(code, why)
             QApplication.beep()
             self.statusBar().showMessage("Wrong barcode %s: %s" % (code, why), 8000)
             return False
+        self._scan_outcome = "taken"
+        if not scanner:
+            # typed or sent by the result app: the scanner's own code is not
+            # held against the next board
+            self.autoScanner.release()
+            self._held_seen = False
         busy = self.station.running
-        auto = gate.cfg.get("auto_run", True)
+        # a fixed reader reads only when a board is wanted: its code starts it
+        auto = gate.cfg.get("auto_run", True) or rules.is_auto(gate.cfg)
         if self._cycles_on():
             gate.take()                      # the board's cycle carries its code
             return self.start_board(code, auto)
@@ -6182,7 +6514,12 @@ class QuickBuild(QMainWindow):
             return False
         self.cycle, self.last_cycle = None, None
         self.boardPanel.cancelled(c.code)
-        self.barcodeBar.waiting("Board %s cancelled - scan the next board" % c.code)
+        # its code stays held: a board left under the reader does not start
+        # again by itself -- Read again starts it
+        self.barcodeBar.waiting("Board %s cancelled - take it away for the next board, or "
+                                "Read again to start it again" % c.code)
+        self._held_seen = self.autoScanner.held_code() is not None
+        self._arm_auto_scanner()
         return True
 
     def _finish_board(self):
@@ -6242,6 +6579,9 @@ class QuickBuild(QMainWindow):
         from vision_station.core import xml_report
         cfg = getattr(self, "xml_cfg", None) or {}
         self.last_xml = []
+        # what became of this board's XML, for the result app's flow strip:
+        # state "written" | "failed" | "off"
+        self.xml_status = {"code": cycle.code, "state": "off", "paths": [], "error": ""}
         if not cfg.get("enabled"):
             return []
         app = next((a["name"] for a in self.station.applications()
@@ -6260,6 +6600,8 @@ class QuickBuild(QMainWindow):
                 cycle.code, "ACCEPT" if verdict == "PASS" else "REJECT"), 8000)
         self._purge_xml()
         self.last_xml = paths
+        self.xml_status = {"code": cycle.code, "state": "written" if paths else "failed",
+                           "paths": list(paths), "error": "; ".join(errors or [])}
         return paths
 
     def _barcode_needed(self):
@@ -6279,8 +6621,10 @@ class QuickBuild(QMainWindow):
         if c is not None:
             self._show_cycle()
         gate = self.station.barcode
-        if gate.enabled and gate.pending and gate.cfg.get("auto_run", True):
+        if gate.enabled and gate.pending and gate.cfg.get("auto_run", True)                 and not getattr(self.station, "_no_picture", False):
             # a code scanned during the last inspection: its part is next
+            # (not the code of a run whose camera gave no picture: that is
+            # retried by the operator, not over and over by itself)
             QTimer.singleShot(0, self.run_once)
         if not self.station.continuous:
             self.aRunCont.setChecked(False)
@@ -6432,7 +6776,7 @@ class QuickBuild(QMainWindow):
 
     def _ask_image(self, title):
         path, _ = QFileDialog.getOpenFileName(self, title, "",
-                                              "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                                              "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
         return path or None
 
     def _read_reference(self, image_path, title):
@@ -7185,6 +7529,10 @@ class QuickBuild(QMainWindow):
             # made see-through (or not) when built: built again if that changes
             dlg.setProperty("_vsGlassBuilt", glass.live())
             self._settings_dialog = self._settings_kept = dlg
+        try:
+            dlg.barcodePage.form.show_auto_state(self.autoScanner.describe())
+        except (AttributeError, RuntimeError):
+            pass
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
@@ -7675,6 +8023,8 @@ class QuickBuild(QMainWindow):
             ed.close()
         if self.line is not None:
             self.line.stop()
+        self.autoScanner.stop()
+        self.scanner.close()
         self.station.shutdown()
         super().closeEvent(e)
 
