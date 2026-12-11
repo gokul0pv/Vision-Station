@@ -577,8 +577,11 @@ def _readings(lines, norm):
 def _unsure_note(unsure, min_conf):
     """Why nothing was accepted, when something was seen."""
     best = max(unsure, key=lambda ln: ln["confidence"])
-    return ("text read with confidence %.2f, below the minimum %.2f: '%s'"
-            % (best["confidence"], min_conf, best["text"][:40]))
+    # rounded down to 3 places: "%.2f" showed 0.987 as "0.99, below the
+    # minimum 0.99" -- the right text, and a reason that read as no reason
+    conf = int(best["confidence"] * 1000) / 1000.0
+    return ("text read with confidence %.3f, below the minimum %.3f: '%s'"
+            % (conf, min_conf, best["text"][:40]))
 
 
 def _common_turn(lines):

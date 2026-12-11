@@ -220,3 +220,11 @@ def test_only_the_last_two_unpacked_packages_are_kept(tmp_path, monkeypatch):
     left = sorted(os.listdir(base))
     assert left == ["p0", "p2", "p3"], left
     assert len(gone) == 1
+
+
+def test_unsure_text_reason_never_reads_as_equal_to_the_minimum():
+    """R15 read right but NG: "confidence 0.99, below the minimum 0.99" --
+    0.987 was rounded up. The reason now shows the real shortfall."""
+    from vision_station.tools.text import _unsure_note
+    msg = _unsure_note([{"confidence": 0.9876, "text": "R15"}], 0.99)
+    assert "0.987" in msg and "0.990" in msg and "'R15'" in msg
