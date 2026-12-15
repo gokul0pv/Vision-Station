@@ -1,0 +1,22 @@
+{
+	"folders": [
+		{
+			"path": ".."
+		},
+		{
+			"path": "../../Gokul/Scalar to Vector"
+		},
+		{
+			"path": "../../Gokul/kltcg-studio"
+		},
+		{
+			"path": "../../Gokul/Jig Programs"
+		},
+		{
+			"path": "../../Gokul/smart-torque-meter"
+		}
+	],
+	"settings": {
+		"python-envs.defaultEnvManager": "ms-python.python:venv"
+	}
+}

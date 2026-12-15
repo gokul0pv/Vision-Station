@@ -42,6 +42,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -353,9 +354,11 @@ def tile_starts(n, src, offset=0):
     return sorted(set(st))
 
 
-def write_tiles(img, boxes, zoom, out_img, out_lab, stem, rng, keep_empty=0.08):
+def write_tiles(img, boxes, zoom, out_img, out_lab, stem, rng, keep_empty=0.08, pool=None):
     """Tiles of img at the network's size, with YOLO labels. Returns how
-    many were written."""
+    many were written. With a thread pool the PNGs are written side by side
+    (one 1280 px PNG takes ~0.15 s; a teaching run writes thousands)."""
+    pending = []
     if zoom != 1.0:
         img = cv2.resize(img, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_AREA)
         boxes = [(c, x * zoom, y * zoom, w * zoom, h * zoom) for c, x, y, w, h in boxes]
@@ -394,11 +397,18 @@ def write_tiles(img, boxes, zoom, out_img, out_lab, stem, rng, keep_empty=0.08):
             name = "%s_%d_%d" % (stem, x0, y0)
             # lossless: taught on JPEG tiles, the network saw the camera's raw
             # picture differently -- a part 0.93 in a JPEG copy, 0.00 raw
-            cv2.imwrite(os.path.join(out_img, name + ".png"), tile,
-                        [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+            args = (os.path.join(out_img, name + ".png"), tile,
+                    [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+            if pool is None:
+                cv2.imwrite(*args)
+            else:
+                pending.append(pool.submit(cv2.imwrite, *args))
             with open(os.path.join(out_lab, name + ".txt"), "w") as f:
                 f.write("\n".join(lines))
             n += 1
+    for fut in pending:
+        if not fut.result():
+            raise OSError("Could not write a training picture to %s" % out_img)
     return n
 
 
@@ -1070,30 +1080,46 @@ class Session:
         n = {"train": 0, "val": 0}
         sources = [(self.project.reference, None, "ref")] + [(None, p, "pic%02d" % i)
                                                             for i, p in enumerate(usable)]
-        total = len(sources) * (1 + SYNTH_PER)
+        # the held-back picture has no copies
+        total = (len(sources) - 1) * (1 + SYNTH_PER) + 1
         done = 0
-        for k, (img, path, stem) in enumerate(sources):
-            self._check()
-            if img is None:
-                img = imio.imread(path)
-            M = None if path is None else fixtures[path]
-            bad = self.fail_on.get(os.path.basename(path), set()) if path else set()
-            here = [it for it in items if it["id"] not in bad]
-            boxes = boxes_in(here, M)
-            # the last real picture is held back to measure the training by
-            split = "val" if k == len(sources) - 1 else "train"
-            n[split] += write_tiles(img, boxes, zoom, os.path.join(ds, "images", split),
-                                    os.path.join(ds, "labels", split), stem, rng)
-            done += 1
-            for j in range(SYNTH_PER if split == "train" else 0):
+        t0 = time.time()
+
+        def tick(k):
+            el = time.time() - t0
+            self._stage("prepare", done / float(total), "picture %d of %d, %d tiles" % (
+                k + 1, len(sources), n["train"] + n["val"]))
+            if done:
+                self._set(eta_s=el / done * (total - done))
+
+        pool = ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4) // 2)))
+        try:
+            for k, (img, path, stem) in enumerate(sources):
                 self._check()
-                v, A = variant(img, rng, pose_list[(k * SYNTH_PER + j) % len(pose_list)])
-                vb = move_boxes(boxes, A, img.shape[1], img.shape[0])
-                n["train"] += write_tiles(v, vb, zoom, os.path.join(ds, "images", "train"),
-                                          os.path.join(ds, "labels", "train"),
-                                          "%s_v%d" % (stem, j), rng)
+                tick(k)
+                if img is None:
+                    img = imio.imread(path)
+                M = None if path is None else fixtures[path]
+                bad = self.fail_on.get(os.path.basename(path), set()) if path else set()
+                here = [it for it in items if it["id"] not in bad]
+                boxes = boxes_in(here, M)
+                # the last real picture is held back to measure the training by
+                split = "val" if k == len(sources) - 1 else "train"
+                n[split] += write_tiles(img, boxes, zoom, os.path.join(ds, "images", split),
+                                        os.path.join(ds, "labels", split), stem, rng, pool=pool)
                 done += 1
-                self._stage("prepare", done / float(total))
+                for j in range(SYNTH_PER if split == "train" else 0):
+                    self._check()
+                    v, A = variant(img, rng, pose_list[(k * SYNTH_PER + j) % len(pose_list)])
+                    vb = move_boxes(boxes, A, img.shape[1], img.shape[0])
+                    n["train"] += write_tiles(v, vb, zoom, os.path.join(ds, "images", "train"),
+                                              os.path.join(ds, "labels", "train"),
+                                              "%s_v%d" % (stem, j), rng, pool=pool)
+                    done += 1
+                    tick(k)
+        finally:
+            pool.shutdown(wait=True)
+        self._set(eta_s=None)
         if n["train"] == 0 or n["val"] == 0:
             raise ValueError("No training pictures could be made from the checks' regions.")
         data = os.path.join(ds, "data.yaml")
