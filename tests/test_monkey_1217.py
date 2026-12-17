@@ -193,7 +193,12 @@ class World:
 
     def a_add_job(self):
         if len(self.jobs()) < 4:
-            self.qb.add_job("Side %d" % self.rng.randrange(99), self.ref)
+            pid = self.qb.add_job("Side %d" % self.rng.randrange(99), self.ref)
+            p = self.qb.station.projects.get(pid) if pid else None
+            if p is not None:                   # a camera job, as on the line
+                V.write_recipe_keys(p.path, {"image_source": {
+                    "mode": "camera", "paths": [], "folder": "", "camera": 0}})
+                self.qb.open_application(self.qb.station.app_id)
 
     def a_remove_job(self):
         if len(self.jobs()) > 1:
@@ -322,7 +327,14 @@ def test_random_cross_use(qb, monkeypatch, tmp_path, seed):
         for _ in range(STEPS):
             w.step()
             assert not errors, "raised %s:\n%s" % (" > ".join(w.log[-6:]), errors[0])
-        print("seed %d: %s" % (seed, w.did))
+        # a short walk can miss a tool by chance: walk on until it has used each
+        extra = 0
+        while not (w.did["picture"] and w.did["live"] and w.did["finder"]
+                   and w.did["runs"]) and extra < 2 * STEPS:
+            w.step()
+            extra += 1
+            assert not errors, "raised %s: %s" % (" > ".join(w.log[-6:]), errors[0])
+        print("seed %d: %s (+%d steps)" % (seed, w.did, extra))
         # the random walk really used the tools, not only clicked past them
         assert w.did["picture"] and w.did["live"] and w.did["finder"] and w.did["runs"], w.did
     finally:

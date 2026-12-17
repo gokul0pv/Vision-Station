@@ -1021,7 +1021,8 @@ def test_operator_mode_runs_but_does_not_edit(qb):
     assert qb._toolbox_add("histogram") is None
     assert not qb.toolboxDock.isVisible()
     locked = {a.text() for a in qb._locked}
-    for name in ("Export Job File (Python)...", "Add Job...", "Save All", "Open Application..."):
+    for name in ("Export Job File (Python)...", "Jobs...   (add, rename, delete)", "Save All",
+                 "Open Application..."):
         assert name in locked, "%s is still available to operators" % name
     assert qb.aRunOnce.isEnabled() and qb.aRunCont.isEnabled(), "operators cannot run"
     _run(qb)

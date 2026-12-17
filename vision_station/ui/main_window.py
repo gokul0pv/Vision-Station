@@ -48,7 +48,7 @@ os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget,
                                QListWidgetItem,
@@ -3189,9 +3189,11 @@ class JobEditor(QMainWindow):
         # 12-17: every job of the project, to switch to -- Build opened the
         # first job, and with the jobs list put away there was no way to
         # reach the others
-        self.jobPick = QComboBox()
+        from vision_station.ui.jobs_popup import JobPicker
+        self.jobPick = JobPicker(self)           # opens the jobs popup: switch, rename, delete, add
         self.jobPick.setObjectName("jobPicker")
-        self.jobPick.setToolTip("The job being edited - choose another job of this project")
+        self.jobPick.setToolTip("The job being edited - click for every job of this project: "
+                                "open, rename, delete or add one")
         self.jobPick.setMinimumContentsLength(12)
         self.jobPick.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.jobPick.activated.connect(self._job_picked)
@@ -3257,10 +3259,6 @@ class JobEditor(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         bar.addWidget(spacer)
-        ren = make_action(bar, "Rename job...", lambda: self.qb.rename_job(self.pid), None,
-                          "Give this job another name", register_key=False, icon='rename')
-        bar.widgetForAction(ren).setToolButtonStyle(Qt.ToolButtonIconOnly)
-        bar.widgetForAction(ren).setAccessibleName("Rename job")
         clear = make_action(bar, "Clear Results", self.reset_job, None,
                             "Clear this job's last results from the editor", icon='reset')
         bar.widgetForAction(clear).setToolButtonStyle(Qt.ToolButtonIconOnly)
@@ -5951,8 +5949,7 @@ class QuickBuild(QMainWindow):
         f.addAction(icons.icon("output"), "Result Output...", lambda: self.show_settings("results"))
         f.addAction(icons.icon("gear"), "Settings...", lambda: self.show_settings())
         f.addSeparator()
-        f.addAction(icons.icon("job"), "Add Job...", self.add_job)
-        f.addAction(icons.icon("rename"), "Rename Job...   (F2)", lambda: self.rename_job())
+        f.addAction(icons.icon("job"), "Jobs...   (add, rename, delete)", lambda: self.jobs_popup())
         f.addAction(icons.icon("rename"), "Rename Project...", lambda: self.rename_project())
         f.addAction(icons.icon("grid_results"), "Configure Posted Items...", self.configure_posted)
         f.addSeparator()
@@ -6084,8 +6081,7 @@ class QuickBuild(QMainWindow):
         m.addAction(icons.icon("open"), "Open project...", self.choose_application)
         m.addAction(icons.icon("save"), "Save all", self.save_all)
         m.addSeparator()
-        m.addAction(icons.icon("job"), "Add a job to this project...   (Ctrl+J)", self.add_job)
-        m.addAction(icons.icon("rename"), "Rename job...   (F2)", lambda: self.rename_job())
+        m.addAction(icons.icon("job"), "Jobs...   (add, rename, delete)", lambda: self.jobs_popup())
         m.addAction(icons.icon("rename"), "Rename project...", lambda: self.rename_project())
         m.addAction(icons.icon("counts"), "Reset counts", self.reset_counts)
         m.addSeparator()
@@ -8540,6 +8536,25 @@ class QuickBuild(QMainWindow):
         self.dirty.clear()
         self.open_application(self.station.app_id)
         return "%s/%s" % (self.station.app_id, sid)
+
+    def jobs_popup(self, pos=None):
+        """Every job of the project in one popup: open, rename (pencil),
+        delete (bin), add (ui/jobs_popup.py)."""
+        if self._locked_out():
+            return None
+        from vision_station.ui.jobs_popup import JobsPopup
+        cur = None                     # the job in front, if any -- never asked
+        sub = self.mdi.activeSubWindow() if hasattr(self, "mdi") else None
+        if sub is not None and isinstance(sub.widget(), JobEditor):
+            cur = sub.widget().pid
+        elif getattr(self, "jobs", None) is not None and self.jobs.currentItem() is not None:
+            cur = self.jobs.currentItem().data(0, Qt.UserRole)
+        p = JobsPopup(self, current=cur)
+        self._jobs_popup = p
+        if pos is None:
+            bar = self.menuBar() if self.menuBar().isVisible() else self
+            pos = bar.mapToGlobal(QPoint(12, bar.height() if bar is not self else 60))
+        return p.show_at(pos)
 
     def rename_job(self, pid=None, name=None):
         """A job's name -- the folder and its results stay as they are.

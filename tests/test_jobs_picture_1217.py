@@ -13,6 +13,8 @@ from test_board_cycle import GOOD, qapp, qb  # noqa: F401
 from test_job_exposure import Thread, base, ticking
 
 from vision_station.core import picture_colour as PC
+from vision_station.ui import main_window as V  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 
 # ---------------------------------------------------------------- the colour
@@ -261,3 +263,68 @@ def test_build_reaches_every_job(qb):
     assert other.jobPick.currentData() == back
     qb.rename_job(back, "Back side")
     assert other.jobPick.itemText(1) == "Back side"
+
+
+# ------------------------------------------------------------------ 12-17 the jobs popup
+def _popup_project(qb):
+    qb.new_application("Board", GOOD)
+    qb.add_job("Back", GOOD)
+    return [j["pid"] for j in qb.station.jobs]
+
+
+def test_the_job_dropdown_opens_the_jobs_popup_with_pencil_and_bin(qb, monkeypatch):
+    from vision_station.ui.jobs_popup import JobsPopup
+    a, b = _popup_project(qb)
+    ed = qb.open_job_editor(a)
+    ed.jobPick.showPopup()
+    pop = ed.jobPick.popup_widget
+    assert isinstance(pop, JobsPopup) and pop.isVisible()
+    assert set(pop.buttons) == {a, b}
+    name, ren, rm = pop.buttons[b]
+    assert name.text().startswith("Back") and ren.isEnabled() and rm.isEnabled()
+    # rename in place
+    ren.click()
+    edit = pop.buttons[b][0]
+    edit.setText("Rear")
+    edit.returnPressed.emit()
+    assert qb.job_name(b) == "Rear"
+    import time
+    t0 = time.time()
+    while time.time() - t0 < 0.5 and ed.jobPick.itemText(ed.jobPick.findData(b)) != "Rear":
+        QApplication.processEvents()
+    assert ed.jobPick.itemText(ed.jobPick.findData(b)) == "Rear"
+    # a click on a name opens that job
+    pop.buttons[b][0].click()
+    QApplication.processEvents()
+    assert qb._job_editors.get(b) is not None and not pop.isVisible()
+
+
+def test_delete_from_the_popup_and_the_last_job_stays(qb, monkeypatch):
+    a, b = _popup_project(qb)
+    pop = qb.jobs_popup()
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *x, **k: QMessageBox.Yes))
+    assert pop.delete(b)
+    assert [j["pid"] for j in qb.station.jobs] == [a]
+    pop = qb.jobs_popup()
+    assert not pop.buttons[a][2].isEnabled(), "the only job could be deleted"
+    pop.close()
+
+
+def test_add_from_the_popup_opens_the_new_job(qb, monkeypatch):
+    a, b = _popup_project(qb)
+    ed = qb.open_job_editor(a)
+    monkeypatch.setattr(V.QuickBuild, "add_job", lambda self, *x, **k: b)
+    ed.jobPick.showPopup()
+    ed.jobPick.popup_widget.addBtn.click()
+    QApplication.processEvents()
+    assert qb._job_editors.get(b) is not None
+
+
+def test_file_menu_has_one_jobs_entry(qb):
+    _popup_project(qb)
+    texts = [a.text() for m in qb._menus for a in m.actions()]
+    assert any(t.startswith("Jobs...") for t in texts)
+    assert "Add Job..." not in texts and not any(t.startswith("Rename Job") for t in texts)
+    assert qb.enter_operator_mode("Op")
+    assert qb.jobs_popup() is None
+    assert qb.exit_operator_mode()
