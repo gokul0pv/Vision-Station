@@ -21,7 +21,7 @@ Item {
         color: "transparent"
         radius: 5
         border.width: 3
-        border.color: Qt.rgba(0.898, 0.282, 0.302, 0.25)
+        border.color: T.failEdgeSoft
     }
     // The tag is never wider than its box: tags of boxes side by side
     // covered each other. A box too narrow for a readable tag shows none
@@ -45,7 +45,7 @@ Item {
             width: Math.min(implicitWidth, tag.width - 14)
             elide: Text.ElideRight
             text: box.label
-            color: "#FFFFFF"
+            color: T.onState
             font.family: T.font; font.pixelSize: 12; font.weight: Font.DemiBold
         }
         Text {
@@ -56,7 +56,7 @@ Item {
             width: Math.max(0, Math.min(implicitWidth, tag.width - 14 - nameText.width - 6))
             elide: Text.ElideRight
             text: box.value
-            color: Qt.rgba(1, 1, 1, 0.82)
+            color: T.onStateSoft
             font.family: T.font; font.pixelSize: 12
         }
     }

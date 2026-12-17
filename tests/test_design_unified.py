@@ -96,3 +96,36 @@ def test_user_result_colours_still_reach_pictures():
         assert design.STATUS["pass"] == "#2FD46B"
     finally:
         annotate.set_look()
+
+
+# ---------------------------------------------------------------- Task 3: Run View
+QML_DIR = os.path.join(HERE, "vision_station", "ui", "inspect", "qml")
+
+
+def test_run_view_colours_come_from_design():
+    from vision_station.ui.inspect import view
+    d, l = view.tokens(True), view.tokens(False)
+    assert d["bg"] == design.DARK["bg"] and d["s1"] == design.DARK["layer"]
+    assert l["s1"] == design.LIGHT["layer"] and l["text"] == design.LIGHT["text"]
+    assert d["fail"] == design.STATUS["fail"] and d["pass"] == design.STATUS["pass"]
+    assert d["accent"] == design.DARK["accent"] and d["onAccent"] == design.DARK["on_accent"]
+    assert (d["radius"], d["radiusSmall"], d["strip"]) == (8, 5, 4)
+    assert not hasattr(view, "_DARK") and not hasattr(view, "_LIGHT")
+
+
+def test_qml_has_no_colour_literals():
+    for name in sorted(os.listdir(QML_DIR)):
+        if name.endswith(".qml"):
+            with open(os.path.join(QML_DIR, name), encoding="utf-8") as f:
+                text = f.read()
+            found = re.findall(r'"#[0-9A-Fa-f]{3,8}"', text) + re.findall(r"Qt\.rgba\(\s*[0-9.]", text)
+            assert not found, (name, found)
+
+
+def test_run_view_cards_carry_the_strip():
+    """The verdict card and each side of the board show the state as a
+    T.strip-wide bar on the left, as the widget cards do."""
+    for name in ("DecisionColumn.qml", "SideSegment.qml"):
+        with open(os.path.join(QML_DIR, name), encoding="utf-8") as f:
+            text = f.read()
+        assert 'objectName: "stateStrip"' in text and "width: T.strip" in text, name

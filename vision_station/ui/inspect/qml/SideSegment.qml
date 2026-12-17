@@ -11,18 +11,29 @@ Rectangle {
     property string sub: ""
     property bool compact: false
 
-    radius: 9
+    radius: T.radius
     clip: true
-    color: sideState === "fail" ? Qt.rgba(0.898, 0.282, 0.302, 0.08)
-         : sideState === "now" ? Qt.rgba(0.239, 0.545, 0.992, 0.09)
-         : sideState === "turn" ? Qt.rgba(0.941, 0.639, 0.227, 0.10)
+    color: sideState === "fail" ? T.failSoft
+         : sideState === "now" ? T.nowSoft
+         : sideState === "turn" ? T.turnSoft
          : T.s2
     border.width: 1
-    border.color: sideState === "fail" ? Qt.rgba(0.898, 0.282, 0.302, 0.55)
+    border.color: sideState === "fail" ? T.failEdge
                 : sideState === "now" ? T.accent
                 : sideState === "turn" ? T.warn
                 : T.line
     Behavior on color { ColorAnimation { duration: 200 } }
+
+    // the state strip, as on every card that carries a result (design.py)
+    Rectangle {
+        objectName: "stateStrip"
+        anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+        width: T.strip
+        visible: seg.sideState !== "wait"
+        color: seg.sideState === "pass" ? T.pass
+             : seg.sideState === "fail" ? T.fail
+             : seg.sideState === "now" ? T.accent : T.warn
+    }
 
     Rectangle {
         id: num
@@ -36,8 +47,8 @@ Rectangle {
         Text {
             anchors.centerIn: parent
             text: seg.number
-            color: seg.sideState === "turn" ? "#1A1200"
-                 : seg.sideState === "wait" ? T.text2 : "#FFFFFF"
+            color: seg.sideState === "turn" ? T.onWarn
+                 : seg.sideState === "wait" ? T.text2 : T.onState
             font.family: T.font; font.pixelSize: 13; font.weight: Font.Bold
         }
     }

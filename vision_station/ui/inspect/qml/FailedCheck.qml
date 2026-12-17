@@ -15,7 +15,7 @@ Rectangle {
     signal picked()
 
     height: Math.max((compact ? 66 : 88) + 20, info.implicitHeight + 24)
-    radius: 10
+    radius: T.radius
     color: area.containsMouse ? T.s3 : T.s2
     border.color: T.line
 

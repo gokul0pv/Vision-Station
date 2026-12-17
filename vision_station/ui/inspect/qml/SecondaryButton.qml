@@ -9,7 +9,7 @@ Rectangle {
     signal clicked()
 
     height: 40
-    radius: 8
+    radius: T.radiusSmall
     color: area.pressed ? T.s3 : area.containsMouse ? T.s2 : "transparent"
     border.color: T.line2
 

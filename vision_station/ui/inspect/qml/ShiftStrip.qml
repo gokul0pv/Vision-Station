@@ -5,7 +5,7 @@ import QtQuick
 Rectangle {
     id: strip
     property bool showDeviceLabels: true
-    color: T.dark ? "#0C0E10" : T.s1
+    color: T.dark ? T.bg : T.s1
 
     Rectangle { anchors { left: parent.left; right: parent.right; top: parent.top } height: 1; color: T.line }
 

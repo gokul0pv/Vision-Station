@@ -17,12 +17,22 @@ Rectangle {
         objectName: "verdictBlock"
         anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 1 }
         height: content.implicitHeight + (col.compact ? 32 : 42)
-        color: col.st === "accept" ? T.pass
-             : col.st === "reject" ? T.fail
+        color: col.st === "accept" ? T.passBg
+             : col.st === "reject" ? T.failBg
              : col.st === "inspecting" ? T.busyBg
              : (col.st === "turn" || col.st === "error") ? T.turnBg
              : T.s2
         Behavior on color { ColorAnimation { duration: 180 } }
+        // the state strip, as on every card that carries a result (design.py)
+        Rectangle {
+            objectName: "stateStrip"
+            anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+            width: T.strip
+            visible: col.st !== "ready"
+            color: col.st === "accept" ? T.pass
+                 : col.st === "reject" ? T.fail
+                 : col.st === "inspecting" ? T.accent : T.warn
+        }
         Rectangle {
             visible: !col.solid
             anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
@@ -43,8 +53,8 @@ Rectangle {
                     : col.st === "inspecting" ? "Inspecting side " + (station.activeIndex + 1) + " of " + station.sideCount
                     : col.st === "error" ? "Not inspected"
                     : "Side " + (station.activeIndex + 1) + " of " + station.sideCount
-                color: col.st === "inspecting" ? "#9DB8E6"
-                     : (col.st === "turn" || col.st === "error") ? (T.dark ? "#D9A75E" : T.warnInk)
+                color: col.st === "inspecting" ? T.busyInk
+                     : (col.st === "turn" || col.st === "error") ? T.turnInk
                      : T.muted
                 font.family: T.font; font.pixelSize: 13; font.weight: Font.DemiBold
             }
@@ -56,7 +66,8 @@ Rectangle {
                 // never cut off: a long title shrinks to the column's width
                 fontSizeMode: Text.HorizontalFit
                 minimumPixelSize: col.compact ? 24 : 30
-                color: col.solid ? T.onState
+                color: col.st === "accept" ? T.passInk
+                     : col.st === "reject" ? T.failInk
                      : col.st === "inspecting" ? T.busyText
                      : (col.st === "turn" || col.st === "error") ? T.warnInk
                      : T.text
@@ -74,16 +85,16 @@ Rectangle {
                 width: parent.width
                 text: station.subtitle
                 wrapMode: Text.WordWrap
-                color: col.solid ? Qt.rgba(1, 1, 1, 0.88)
-                     : col.st === "inspecting" ? (T.dark ? "#BCD0F2" : T.busyText)
-                     : (col.st === "turn" || col.st === "error") ? (T.dark ? "#F3D7A8" : T.text2)
+                color: col.solid ? T.text2
+                     : col.st === "inspecting" ? T.busyText
+                     : (col.st === "turn" || col.st === "error") ? T.turnText
                      : T.text2
                 font.family: T.font; font.pixelSize: 15
             }
             Rectangle {
                 visible: col.st === "inspecting"
                 width: parent.width; height: 6; radius: 3
-                color: Qt.rgba(1, 1, 1, T.dark ? 0.12 : 0.6)
+                color: T.track
                 clip: true
                 Rectangle {
                     id: pfill
@@ -104,7 +115,7 @@ Rectangle {
             anchors { right: parent.right; top: parent.top; rightMargin: col.pad - 2; topMargin: col.compact ? 16 : 22 }
             horizontalAlignment: Text.AlignRight
             text: station.metaText
-            color: Qt.rgba(1, 1, 1, 0.8)
+            color: T.text2
             font.family: T.font; font.pixelSize: 13; lineHeight: 1.3
         }
     }

@@ -126,9 +126,9 @@ Rectangle {
             width: 180; height: view.height
             gradient: Gradient {
                 orientation: Gradient.Horizontal
-                GradientStop { position: 0.0; color: Qt.rgba(0.239, 0.545, 0.992, 0.0) }
-                GradientStop { position: 0.85; color: Qt.rgba(0.239, 0.545, 0.992, 0.20) }
-                GradientStop { position: 1.0; color: Qt.rgba(0.553, 0.733, 1.0, 0.85) }
+                GradientStop { position: 0.0; color: T.sweep0 }
+                GradientStop { position: 0.85; color: T.sweep1 }
+                GradientStop { position: 1.0; color: T.sweep2 }
             }
             XAnimator on x {
                 id: sweepAnim
@@ -142,8 +142,8 @@ Rectangle {
         Rectangle {
             visible: stage.active && station.state === "turn" && view.width >= 260 && view.height >= 130
             anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 22 }
-            radius: 10
-            color: T.dark ? Qt.rgba(0.067, 0.075, 0.086, 0.92) : Qt.rgba(1, 1, 1, 0.94)
+            radius: T.radius
+            color: T.veil
             border.color: T.line2
             height: 44
             width: hintRow.implicitWidth + 32
@@ -166,7 +166,7 @@ Rectangle {
             spacing: 6
             Rectangle {
                 radius: 7; height: 30; width: jumpRow.implicitWidth + 18
-                color: T.dark ? Qt.rgba(0.067, 0.075, 0.086, 0.85) : Qt.rgba(1, 1, 1, 0.9)
+                color: T.veilSoft
                 border.color: T.line2
                 Row {
                     id: jumpRow
