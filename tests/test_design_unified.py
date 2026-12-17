@@ -129,3 +129,46 @@ def test_run_view_cards_carry_the_strip():
         with open(os.path.join(QML_DIR, name), encoding="utf-8") as f:
             text = f.read()
         assert 'objectName: "stateStrip"' in text and "width: T.strip" in text, name
+
+
+# ---------------------------------------------------------------- Task 4: Vision Result
+WEB = os.path.join(HERE, "vision_station", "results_app", "web")
+_NEUTRAL = re.compile(r"rgba\(\s*(0\s*,\s*0\s*,\s*0|255\s*,\s*255\s*,\s*255)\s*,")
+
+
+def test_web_page_has_no_colour_literals():
+    """Every colour of the page comes from design.web_tokens: no hex, and no
+    rgba() with a hue (black and white veils and shadows are neutral)."""
+    with open(os.path.join(WEB, "app.css"), encoding="utf-8") as f:
+        css = f.read()
+    assert re.findall(r"#[0-9A-Fa-f]{3,8}\b", css) == []
+    hued = [m.group(0) for m in re.finditer(r"rgba\([^)]*\)", css) if not _NEUTRAL.match(m.group(0))]
+    assert hued == [], hued
+
+
+def test_web_tokens_are_the_palette():
+    d, l = design.web_tokens(True), design.web_tokens(False)
+    assert d["--bg"] == design.DARK["bg"] and l["--bg"] == design.LIGHT["bg"]
+    assert d["--layer"] == design.DARK["layer"] and d["--accent"] == design.DARK["accent"]
+    assert d["--pass"] == design.STATUS["pass"] and d["--fail-ink"] == design.DARK["critical_text"]
+    assert (d["--r"], d["--r-small"], d["--strip"]) == ("8px", "5px", "4px")
+    assert set(d) == set(l)
+
+
+def test_state_carries_the_current_tokens_after_a_switch():
+    import json
+    app = _qapp()
+    from vision_station.ui import theme
+    from vision_station.results_app.app import ResultWindow
+    w = ResultWindow(None)
+    try:
+        theme.apply(app, "dark")
+        assert json.loads(w.bridge.state())["tokens"]["--bg"] == design.DARK["bg"]
+        theme.apply(app, "light")
+        s = json.loads(w.bridge.state())
+        assert s["theme"] == "light" and s["tokens"]["--bg"] == design.LIGHT["bg"]
+        assert w.view.page().backgroundColor().name().upper() == design.LIGHT["bg"]
+    finally:
+        w.close()
+        w.deleteLater()
+        app.processEvents()

@@ -553,11 +553,12 @@ class Bridge(QObject):
     @Slot(result=str)
     def state(self):
         host = self.window.host
+        look = self.window.look()
         if host is None:
-            return json.dumps({"app": None, "error": self.window.open_error,
-                               "time": time.strftime("%H:%M:%S")})
+            return json.dumps(dict(look, app=None, error=self.window.open_error,
+                                   time=time.strftime("%H:%M:%S")))
         try:
-            txt = json.dumps(host.state(), default=str)
+            txt = json.dumps(dict(host.state(), **look), default=str)
             self._last_good = txt
             return txt
         except Exception as e:
@@ -628,11 +629,8 @@ class ResultWindow(QMainWindow):
         # light until its first poll set the theme -- the window flashed
         # white for half a second at every start
         dark = self._dark()
-        bg = QColor("#0d1117" if dark else "#e9edf3")
-        self.view.page().setBackgroundColor(bg)
-        pal = self.palette()
-        pal.setColor(QPalette.Window, bg)
-        self.setPalette(pal)
+        self._bg_dark = None
+        self.sync_background(dark)
         self.setCentralWidget(self.view)
         self.channel = QWebChannel(self.view.page())
         self.bridge = Bridge(self)
@@ -641,8 +639,32 @@ class ResultWindow(QMainWindow):
         if package:
             self.load(package)
         url = QUrl.fromLocalFile(os.path.join(WEB, "index.html"))
-        url.setQuery("theme=" + ("dark" if dark else "light"))
+        from vision_station.ui import design
+        url.setQuery("theme=%s&bg=%s" % ("dark" if dark else "light",
+                                          design.web_tokens(dark)["--bg"].lstrip("#")))
         self.view.setUrl(url)
+
+    def sync_background(self, dark):
+        """The web view's and the window's own colour: the page's
+        background from design.py (Line console), changed with the theme --
+        the view painted the old colour under the page after a switch."""
+        if dark == self._bg_dark:
+            return
+        self._bg_dark = dark
+        from vision_station.ui import design
+        bg = QColor(design.web_tokens(dark)["--bg"])
+        self.view.page().setBackgroundColor(bg)
+        pal = self.palette()
+        pal.setColor(QPalette.Window, bg)
+        self.setPalette(pal)
+
+    def look(self):
+        """Theme, colours and typeface for the page (design.py)."""
+        from vision_station.ui import design
+        dark = self._dark()
+        self.sync_background(dark)
+        return {"theme": "dark" if dark else "light", "tokens": design.web_tokens(dark),
+                "fonts": design.font_files()}
 
     @staticmethod
     def _dark():

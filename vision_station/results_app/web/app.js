@@ -13,6 +13,18 @@ let vs = null;               // the bridge
 let S = null;                // the last state
 const drawn = {};            // part -> what it was drawn from
 
+// the bundled Inter (assets/fonts), loaded once from the file URLs the
+// bridge gives: the page cannot name the application's folder itself
+let fontsLoaded = false;
+function loadFonts(files) {
+  if (fontsLoaded || !window.FontFace) return;
+  fontsLoaded = true;
+  for (const [weight, url] of Object.entries(files)) {
+    const face = new FontFace("Inter", "url(" + JSON.stringify(url) + ")", { weight: weight });
+    face.load().then((f) => document.fonts.add(f)).catch(() => {});
+  }
+}
+
 function changed(part, data) {
   const key = JSON.stringify(data);
   if (drawn[part] === key) return false;
@@ -46,6 +58,13 @@ function render(s) {
   // Settings > General > Appearance: light or dark, as the station's
   const th = s.theme === "dark" ? "dark" : "light";
   if (document.documentElement.dataset.theme !== th) document.documentElement.dataset.theme = th;
+  // the station's design (ui/design.py web_tokens): every colour, corner
+  // and typeface of this page; changed with Settings > Appearance
+  if (s.tokens && changed("tokens", s.tokens)) {
+    const root = document.documentElement.style;
+    for (const [k, v] of Object.entries(s.tokens)) root.setProperty(k, v);
+  }
+  if (s.fonts) loadFonts(s.fonts);
   $("clock").textContent = s.time || "";
   const on = !!s.app;
   $("welcome").classList.toggle("on", !on);

@@ -9,6 +9,11 @@
   // the page used to start light and turn dark at its first poll
   document.documentElement.dataset.theme =
     new URLSearchParams(location.search).get("theme") === "dark" ? "dark" : "light";
+  // and the page's colour (design.py), until the first state brings the rest
+  (function () {
+    var bg = new URLSearchParams(location.search).get("bg");
+    if (/^[0-9A-Fa-f]{6}$/.test(bg || "")) document.documentElement.style.setProperty("--bg", "#" + bg);
+  })();
 </script>
 <link rel="stylesheet" href="app.css">
 <script src="qrc:///qtwebchannel/qwebchannel.js"></script>

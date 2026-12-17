@@ -236,7 +236,8 @@ def test_the_window_opens_in_its_theme_not_white(qapp, settings_ini, monkeypatch
     w = ResultWindow(None)
     try:
         bg = w.view.page().backgroundColor().name().lower()
-        assert bg == ("#0d1117" if dark else "#e9edf3"), bg
+        from vision_station.ui import design
+        assert bg == (design.DARK if dark else design.LIGHT)["bg"].lower(), bg
         q = QUrlQuery(w.view.url())
         assert q.queryItemValue("theme") == ("dark" if dark else "light")
     finally:

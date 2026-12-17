@@ -129,6 +129,38 @@ DARK = {
 }
 
 
+def web_tokens(dark):
+    """The palette as CSS custom properties, for the Vision Result page
+    (results_app/web): the page holds no colour of its own."""
+    P = DARK if dark else LIGHT
+    return {
+        "--bg": P["bg"], "--layer": P["layer"], "--layer-alt": P["layer_alt"],
+        "--flyout": P["flyout"], "--control": P["control"], "--control-hover": P["control_hover"],
+        "--line": P["stroke"], "--line-strong": P["stroke_strong"],
+        "--text": P["text"], "--mute": P["text2"], "--faint": P["text3"],
+        "--accent": P["accent"], "--on-accent": P["on_accent"], "--accent-text": P["accent_text"],
+        "--busy": P["accent"], "--pass": STATUS["pass"], "--fail": STATUS["fail"],
+        "--warn": STATUS["warn"], "--idle": STATUS["idle"],
+        "--pass-ink": P["success_text"], "--fail-ink": P["critical_text"],
+        "--warn-ink": P["caution_text"], "--stage": P["canvas"], "--ink": P["ink"],
+        "--r": "%dpx" % METRICS["r_card"], "--r-small": "%dpx" % METRICS["r_control"],
+        "--strip": P["strip"],
+        "--on-state": DARK["on_accent"],    # words on a pass/fail/warn fill
+        "--font": ", ".join("'%s'" % f for f in FONTS) + ", sans-serif",
+        "--mono": ", ".join("'%s'" % f for f in MONO_FONTS) + ", monospace",
+    }
+
+
+def font_files():
+    """{css weight: file URL} of the bundled typeface, for the web page."""
+    out = {}
+    for weight, name in ((400, "Regular"), (500, "Medium"), (600, "SemiBold"), (700, "Bold")):
+        path = os.path.join(FONT_DIR, "Inter-%s.ttf" % name)
+        if os.path.isfile(path):
+            out[str(weight)] = "file:///" + path.replace("\\", "/")
+    return out
+
+
 def contrast(fg, bg):
     """WCAG contrast ratio of two '#RRGGBB' colours (1.0 to 21.0)."""
     def lum(h):
