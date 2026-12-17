@@ -55,14 +55,16 @@ def tokens(dark=True):
     family = family or design.FONTS[0]
     tint = 0.18 if dark else 0.12
     return {
-        "bg": P["bg"], "s1": P["layer"], "s2": P["flyout"], "s3": P["stroke"],
+        "bg": P["bg"], "s1": P["layer"],
+        # raised surfaces that stand off the white column in light mode too
+        "s2": P["flyout"] if dark else P["layer_alt"], "s3": P["divider"],
         "line": P["stroke"], "line2": P["stroke_strong"],
         "text": P["text"], "text2": P["text2"], "muted": P["text3"],
         "passInk": P["success_text"], "failInk": P["critical_text"],
         "warnInk": P["caution_text"], "accentInk": P["accent_text"],
         "stage": P["canvas"],
         "pass": st["pass"], "fail": st["fail"], "warn": st["warn"], "accent": P["accent"],
-        "onAccent": P["on_accent"], "onState": "#FFFFFF",       # words on a pass/fail fill
+        "onAccent": P["on_accent"], "onState": design.DARK["on_accent"],    # dark ink on the bright pass/fail/warn fills
         "onWarn": design.DARK["on_accent"],
         # "inspecting" and "turn the board": the accent's and the caution's tints
         "busyBg": _mix(P["layer"], P["accent"], tint), "busyLine": _mix(P["layer"], P["accent"], 0.35),
@@ -73,7 +75,7 @@ def tokens(dark=True):
         "passBg": _mix(P["layer"], st["pass"], tint), "failBg": _mix(P["layer"], st["fail"], tint),
         "failSoft": _a(st["fail"], 0.08), "failEdge": _a(st["fail"], 0.55),
         "failEdgeSoft": _a(st["fail"], 0.25), "nowSoft": _a(P["accent"], 0.09),
-        "turnSoft": _a(st["warn"], 0.10), "onStateSoft": _a("#FFFFFF", 0.85),
+        "turnSoft": _a(st["warn"], 0.10), "onStateSoft": _a(design.DARK["on_accent"], 0.80),
         "track": _a("#FFFFFF", 0.12) if dark else _a(P["text"], 0.10),
         "keyBg": _a(P["on_accent"], 0.18),
         "veil": _a(P["bg"], 0.92) if dark else _a("#FFFFFF", 0.94),

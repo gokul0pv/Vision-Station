@@ -630,6 +630,8 @@ class ResultWindow(QMainWindow):
         # white for half a second at every start
         dark = self._dark()
         self._bg_dark = None
+        self._theme_checked = 0.0       # last look at the station's Appearance setting
+        self._seen_theme = None         # the setting as last read
         self.sync_background(dark)
         self.setCentralWidget(self.view)
         self.channel = QWebChannel(self.view.page())
@@ -652,19 +654,56 @@ class ResultWindow(QMainWindow):
             return
         self._bg_dark = dark
         from vision_station.ui import design
-        bg = QColor(design.web_tokens(dark)["--bg"])
+        tokens = design.web_tokens(dark)
+        bg = QColor(tokens["--bg"])
         self.view.page().setBackgroundColor(bg)
         pal = self.palette()
         pal.setColor(QPalette.Window, bg)
         self.setPalette(pal)
+        # every colour on :root before the page's own scripts run: until the
+        # first poll the text painted black on the dark page
+        from PySide6.QtWebEngineCore import QWebEngineScript
+        scripts = self.view.page().scripts()
+        for old in scripts.find("vs-tokens"):
+            scripts.remove(old)
+        js = QWebEngineScript()
+        js.setName("vs-tokens")
+        js.setInjectionPoint(QWebEngineScript.DocumentCreation)
+        js.setWorldId(QWebEngineScript.MainWorld)
+        js.setSourceCode("(function(t){var r=document.documentElement.style;"
+                         "for(var k in t)r.setProperty(k,t[k]);})(%s);" % json.dumps(tokens))
+        scripts.insert(js)
 
     def look(self):
         """Theme, colours and typeface for the page (design.py)."""
         from vision_station.ui import design
+        self._follow_station_theme()
         dark = self._dark()
         self.sync_background(dark)
         return {"theme": "dark" if dark else "light", "tokens": design.web_tokens(dark),
                 "fonts": design.font_files()}
+
+    def _follow_station_theme(self):
+        """Settings > Appearance is Vision Station's (another process):
+        read again at most once a second and applied here when it changed.
+        Before, Vision Result kept the theme it started with until restarted."""
+        now = time.monotonic()
+        if now - self._theme_checked < 1.0:
+            return
+        self._theme_checked = now
+        try:
+            from vision_station.ui import main_window
+            qs = main_window._app_settings()
+            qs.sync()
+            mode = str(qs.value("theme", "system") or "system")
+        except Exception:
+            return
+        if self._seen_theme is None:           # applied at start (main)
+            self._seen_theme = mode
+            return
+        if mode != self._seen_theme:
+            self._seen_theme = mode
+            main_window.apply_theme(QApplication.instance(), mode, qs)
 
     @staticmethod
     def _dark():

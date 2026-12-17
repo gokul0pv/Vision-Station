@@ -202,3 +202,79 @@ def test_the_classic_window_draws_icons_in_the_theme_ink():
         assert "#DCE3EA" not in f.read()
     from vision_station.ui import classic_window, theme
     assert classic_window.theme is theme, "theme.color() in the classic window would raise NameError"
+
+
+# ---------------------------------------------------------------- final review fixes
+def test_words_on_state_fills_are_readable():
+    """Numbers on a side's pass/fail circle and fault tags: dark ink on the
+    bright state colours (white was 1.95:1 on pass)."""
+    from vision_station.ui.inspect import view
+    for dark in (True, False):
+        t = view.tokens(dark)
+        for fill in ("pass", "fail", "warn"):
+            assert design.contrast(t["onState"], t[fill]) >= 4.5, (dark, fill)
+        assert design.contrast(t["onAccent"], t["accent"]) >= 4.5, dark
+    with open(os.path.join(QML_DIR, "SideSegment.qml"), encoding="utf-8") as f:
+        seg = f.read()
+    assert 'seg.sideState === "now" ? T.onAccent' in seg
+
+
+def test_light_run_view_cards_stand_off_the_column():
+    from vision_station.ui.inspect import view
+    for dark in (True, False):
+        t = view.tokens(dark)
+        assert t["s2"] != t["s1"] and t["s3"] != t["line"], dark
+
+
+def test_side_strip_stays_inside_the_rounded_corners():
+    with open(os.path.join(QML_DIR, "SideSegment.qml"), encoding="utf-8") as f:
+        seg = f.read()
+    block = seg[seg.index('objectName: "stateStrip"'):]
+    block = block[:block.index("\n    }")]
+    assert "radius: T.strip / 2" in block and "topMargin: seg.radius" in block, block
+
+
+def test_result_page_has_its_colours_before_the_first_poll():
+    """The page's colours are injected before its scripts run: until the
+    first state arrived, text painted black on the dark page."""
+    app = _qapp()
+    from vision_station.ui import theme
+    from vision_station.results_app.app import ResultWindow
+    theme.apply(app, "dark")
+    w = ResultWindow(None)
+    try:
+        scripts = w.view.page().scripts().find("vs-tokens")
+        assert scripts, "no token script"
+        src = scripts[0].sourceCode()
+        assert design.DARK["text"] in src and design.DARK["layer"] in src
+    finally:
+        w.close()
+        w.deleteLater()
+        app.processEvents()
+
+
+def test_vision_result_follows_the_station_appearance_setting(tmp_path, monkeypatch):
+    """Settings > Appearance changed in Vision Station (another process):
+    Vision Result follows on its next poll, without a restart."""
+    import json
+    from PySide6.QtCore import QSettings
+    app = _qapp()
+    from vision_station.ui import main_window, theme
+    from vision_station.results_app import app as result_app
+    ini = str(tmp_path / "station.ini")
+    monkeypatch.setattr(main_window, "_app_settings", lambda: QSettings(ini, QSettings.IniFormat))
+    QSettings(ini, QSettings.IniFormat).setValue("theme", "light")
+    theme.apply(app, "light")
+    w = result_app.ResultWindow(None)
+    try:
+        assert json.loads(w.bridge.state())["theme"] == "light"
+        qs = QSettings(ini, QSettings.IniFormat)
+        qs.setValue("theme", "dark")
+        qs.sync()
+        w._theme_checked = 0.0                 # the next poll checks again
+        s = json.loads(w.bridge.state())
+        assert s["theme"] == "dark" and s["tokens"]["--bg"] == design.DARK["bg"]
+    finally:
+        w.close()
+        w.deleteLater()
+        app.processEvents()

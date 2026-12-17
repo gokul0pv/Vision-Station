@@ -27,7 +27,10 @@ Rectangle {
     // the state strip, as on every card that carries a result (design.py)
     Rectangle {
         objectName: "stateStrip"
-        anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+        // inset by the corner radius: a square bar stuck out of the rounded corners
+        anchors { left: parent.left; top: parent.top; bottom: parent.bottom
+                  leftMargin: 1; topMargin: seg.radius; bottomMargin: seg.radius }
+        radius: T.strip / 2
         width: T.strip
         visible: seg.sideState !== "wait"
         color: seg.sideState === "pass" ? T.pass
@@ -48,6 +51,7 @@ Rectangle {
             anchors.centerIn: parent
             text: seg.number
             color: seg.sideState === "turn" ? T.onWarn
+                 : seg.sideState === "now" ? T.onAccent
                  : seg.sideState === "wait" ? T.text2 : T.onState
             font.family: T.font; font.pixelSize: 13; font.weight: Font.Bold
         }
