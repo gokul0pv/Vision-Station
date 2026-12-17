@@ -50,6 +50,7 @@ from vision_station.core import imio
 from vision_station.core.schema import GROUPS, LABELS, SCHEMA, defaults
 
 from vision_station import paths
+from vision_station.ui import theme
 
 HERE = paths.APP_DIR        # projects/ is here (beside the .exe when packaged)
 
@@ -1074,7 +1075,7 @@ class MainWindow(QMainWindow):
             for act in bar.actions():
                 name = self.CLASSIC_ICONS.get(act.text())
                 if name:
-                    act.setIcon(icons.icon(name, ink="#DCE3EA"))   # light ink on the dark theme
+                    act.setIcon(icons.icon(name, ink=theme.color("ink")))   # the theme's ink (design.py)
 
     def _build_status(self):
         sb = QStatusBar()
@@ -3397,7 +3398,7 @@ class MainWindow(QMainWindow):
             self.runTimer.start(0)
         else:
             self.aCont.setText("Run continuous")
-            self.aCont.setIcon(icons.icon("run_continuous", ink="#DCE3EA"))
+            self.aCont.setIcon(icons.icon("run_continuous", ink=theme.color("ink")))
             self.runTimer.stop()
         self._sync_run_buttons()
 

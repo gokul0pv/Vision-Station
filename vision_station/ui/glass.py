@@ -190,12 +190,20 @@ def remake(w):
 # use) at five-sixths: the blur still shows, the theme keeps its colour. Without it the frost took the colour of whatever was
 # behind -- a dark theme went mid-grey over a light desktop, and the colours
 # matched neither light nor dark.
-TINT = {"dark": (32, 32, 32, 215), "light": (243, 243, 243, 215)}
+TINT_ALPHA = 215          # the palette's page colour over the frost (design.py)
+
+
+def tint():
+    """The theme's page colour (design.py bg) at TINT_ALPHA: the frost takes
+    the Line console's slate, not a neutral grey."""
+    from vision_station.ui import theme
+    c = QColor(theme.color("bg"))
+    c.setAlpha(TINT_ALPHA)
+    return c
 
 
 def _veil():
-    from vision_station.ui import theme
-    return QColor(*TINT["dark" if theme.is_dark() else "light"])
+    return tint()
 
 
 def css_color(text):
@@ -385,10 +393,11 @@ def set_enabled(on, app=None):
 FLUENT = {
     "dark": {
         "layer": "rgba(255,255,255,0.05)",          # CardBackgroundFillColorDefault
-        "layer_alt": "rgba(58,58,58,0.30)",          # LayerFillColorDefault
-        "flyout": "rgba(44,44,44,0.70)",             # over the system's acrylic
-        "tooltip": "rgba(44,44,44,0.80)",
-        "float": "rgba(44,44,44,0.82)",
+        # palette colours (design.py) at Fluent's alphas: see tokens()
+        "layer_alt": ("layer", "0.30"),              # LayerFillColorDefault
+        "flyout": ("flyout", "0.70"),                # over the system's acrylic
+        "tooltip": ("flyout", "0.80"),
+        "float": ("flyout", "0.82"),
         "stroke": "rgba(255,255,255,0.08)",          # CardStroke / ControlStroke
         "stroke_strong": "rgba(255,255,255,0.12)",
         "divider": "rgba(255,255,255,0.08)",         # DividerStrokeColorDefault
@@ -401,10 +410,10 @@ FLUENT = {
     },
     "light": {
         "layer": "rgba(255,255,255,0.70)",
-        "layer_alt": "rgba(255,255,255,0.50)",
-        "flyout": "rgba(252,252,252,0.75)",
-        "tooltip": "rgba(252,252,252,0.85)",
-        "float": "rgba(252,252,252,0.88)",
+        "layer_alt": ("layer", "0.50"),
+        "flyout": ("flyout", "0.75"),
+        "tooltip": ("flyout", "0.85"),
+        "float": ("flyout", "0.88"),
         "stroke": "rgba(0,0,0,0.06)",
         "stroke_strong": "rgba(0,0,0,0.10)",
         "divider": "rgba(0,0,0,0.08)",
@@ -423,7 +432,13 @@ def tokens(t, dark):
     stylesheet gets these -- code that paints keeps the solid colours."""
     g = dict(t)
     f = FLUENT["dark" if dark else "light"]
-    g.update({k: v for k, v in f.items() if k != "edge_low"})
+    for k, v in f.items():
+        if k == "edge_low":
+            continue
+        if isinstance(v, tuple):              # (palette key, alpha)
+            h = t[v[0]].lstrip("#")
+            v = "rgba(%d,%d,%d,%s)" % (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), v[1])
+        g[k] = v
     g.update({"bg": "transparent", "bg_alt": "transparent", "sidebar": "transparent"})
     return g
 

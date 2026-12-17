@@ -172,3 +172,33 @@ def test_state_carries_the_current_tokens_after_a_switch():
         w.close()
         w.deleteLater()
         app.processEvents()
+
+
+# ---------------------------------------------------------------- Task 5: glass, classic
+def _rgba(hex_colour, alpha):
+    h = hex_colour.lstrip("#")
+    return "rgba(%d,%d,%d,%s)" % (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
+
+
+def test_glass_tint_follows_the_palette():
+    app = _qapp()
+    from vision_station.ui import glass, theme
+    for mode, P in (("dark", design.DARK), ("light", design.LIGHT)):
+        theme.apply(app, mode)
+        c = glass.tint()
+        assert c.name().upper() == P["bg"] and c.alpha() == 215, (mode, c.name())
+
+
+def test_frosted_surfaces_take_the_palette_colours():
+    from vision_station.ui import glass
+    g = glass.tokens(design.DARK, True)
+    assert g["flyout"] == _rgba(design.DARK["flyout"], "0.70")
+    assert g["float"] == _rgba(design.DARK["flyout"], "0.82")
+    assert g["layer_alt"] == _rgba(design.DARK["layer"], "0.30")
+
+
+def test_the_classic_window_draws_icons_in_the_theme_ink():
+    with open(os.path.join(HERE, "vision_station", "ui", "classic_window.py"), encoding="utf-8") as f:
+        assert "#DCE3EA" not in f.read()
+    from vision_station.ui import classic_window, theme
+    assert classic_window.theme is theme, "theme.color() in the classic window would raise NameError"
