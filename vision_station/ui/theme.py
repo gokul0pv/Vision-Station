@@ -140,8 +140,9 @@ def apply(app=None, mode_name="system", glass=None):
     try:
         from vision_station.ui import icons
         icons.set_ink(t["ink"], t["accent"] if mode_name == "light" else t["accent_text"])
-    except Exception:
-        pass
+        icons.refresh_all()              # every window's icons, Settings and dialogs included
+    except Exception as e:
+        print("[theme] icons not redrawn: %s" % e)
     if _state["filter"] is None:
         _state["filter"] = _WindowPolish(app)
         app.installEventFilter(_state["filter"])

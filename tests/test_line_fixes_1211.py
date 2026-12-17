@@ -228,3 +228,19 @@ def test_unsure_text_reason_never_reads_as_equal_to_the_minimum():
     from vision_station.tools.text import _unsure_note
     msg = _unsure_note([{"confidence": 0.9876, "text": "R15"}], 0.99)
     assert "0.987" in msg and "0.990" in msg and "'R15'" in msg
+
+
+def test_an_old_yolo_teachings_weights_are_removed_but_its_model_kept(tmp_path):
+    """2026-12-15 project size: advanced/model.pt (YOLO, ~40 MB) is read by
+    nothing since Vision on Rust trains; the model it made (.onnx) still runs."""
+    from vision_station.core import dedupe
+    adv = tmp_path / "job" / "sides" / "a" / "advanced"
+    adv.mkdir(parents=True)
+    (adv / "model.pt").write_bytes(b"pt" * 100)
+    (adv / "model.onnx").write_bytes(b"onnx")
+    lone = tmp_path / "other" / "advanced"
+    lone.mkdir(parents=True)
+    (lone / "model.pt").write_bytes(b"pt")          # no model beside it: left alone
+    dedupe.link_duplicates(str(tmp_path))
+    assert not (adv / "model.pt").exists() and (adv / "model.onnx").exists()
+    assert (lone / "model.pt").exists()

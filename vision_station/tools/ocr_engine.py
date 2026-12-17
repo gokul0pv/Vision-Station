@@ -628,10 +628,12 @@ def _reading_order(lines):
 
 
 # ------------------------------------------------------------------ public
-def read(image, detail="auto"):
+def read(image, detail="auto", rescue=True):
     """Every line of text in `image` (BGR or grey):
     [{'text', 'confidence', 'poly' (4 corners), 'box' [x, y, w, h], ...}],
-    in reading order. Coordinates are those of `image`."""
+    in reading order. Coordinates are those of `image`. rescue=False: no
+    second attempts at faint print when nothing was read (a part with no
+    marking, of many, cost three more passes)."""
     if image is None or image.size == 0:
         return []
     img = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image
@@ -656,7 +658,7 @@ def read(image, detail="auto"):
                     if len(closer) >= len(boxes):
                         boxes = closer
             lines = _read_lines(m, _STATE["dict"], img, boxes)
-            if not any(l["confidence"] >= 0.5 for l in lines) and \
+            if rescue and not any(l["confidence"] >= 0.5 for l in lines) and \
                     img.shape[0] * img.shape[1] <= 4_000_000:
                 rescued = _rescue(m, img)
                 if rescued:

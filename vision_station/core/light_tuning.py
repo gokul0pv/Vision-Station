@@ -26,6 +26,12 @@ import cv2
 import numpy as np
 
 LEVELS = (32, 64, 96, 128, 176, 224, 255)
+# 12-16: then in steps of FINE_STEP around the best coarse level, FINE_SPAN
+# either side -- 32 apart, the level chosen could be 15 off the clearest.
+# Six more pictures, not the 50 a sweep in fives would take with the AI.
+FINE_STEP = 5
+FINE_SPAN = 15
+FINE_TRIES = 2 * FINE_SPAN // FINE_STEP
 AI_SIZE = 2400              # long side the AI looks at
 TOLERANCE = 0.03            # scores this close to the best count as as good
 HEADROOM = 230              # prefer levels at most this, to leave room to grow
@@ -104,7 +110,7 @@ def ai_stats(img):
     return out
 
 
-def score(rows):
+def score(rows, key="level"):
     """Each row's score 0..1: every measure as a share of the best of the
     tries, weighted, less what burnt-out white and crushed black cost. A
     measure the AI could not give (not installed, nothing found anywhere)
@@ -113,16 +119,16 @@ def score(rows):
     # gradually with the light, and one picture's luck must not pick the
     # level: on a test scene the AI's part count went 58, 29, 47, 26 over
     # four neighbouring levels.
-    rows.sort(key=lambda r: r["level"])
-    for key in WEIGHTS:
-        raw = [r.get(key) for r in rows]
+    rows.sort(key=lambda r: r[key])
+    for m in WEIGHTS:
+        raw = [r.get(m) for r in rows]
         for i, r in enumerate(rows):
             if raw[i] is None:
-                r[key + "_s"] = None
+                r[m + "_s"] = None
                 continue
             near = [(w, raw[j]) for w, j in ((0.25, i - 1), (0.5, i), (0.25, i + 1))
                     if 0 <= j < len(rows) and raw[j] is not None]
-            r[key + "_s"] = sum(w * v for w, v in near) / sum(w for w, _v in near)
+            r[m + "_s"] = sum(w * v for w, v in near) / sum(w for w, _v in near)
 
     def best(key):
         vals = [r[key + "_s"] for r in rows if r.get(key + "_s") is not None]
@@ -159,16 +165,28 @@ def choose(rows):
     return max(roomy or good, key=lambda r: r["level"])
 
 
-def find_best_level(set_level, grab, levels=LEVELS, use_ai=True, progress=None, stop=None):
-    """Try each level, judge each picture, and leave the light at the best.
-    set_level(v) changes the light; grab() returns a picture exposed after
-    it. Returns {"level", "rows", "ai", "seconds"}; rows hold each try's
-    measures and score. RuntimeError when no picture came."""
+def fine_levels(best, tried, step=FINE_STEP, span=FINE_SPAN):
+    """The levels in steps of `step` within `span` of `best`, not tried yet."""
+    out = []
+    for d in range(-span, span + 1, step):
+        lv = int(best) + d
+        if d and 1 <= lv <= 255 and lv not in tried:
+            out.append(lv)
+    return out
+
+
+def find_best_level(set_level, grab, levels=LEVELS, use_ai=True, progress=None, stop=None,
+                    fine=True):
+    """Try each level, judge each picture, then the levels in fives around
+    the best of them (fine), and leave the light at the best. set_level(v)
+    changes the light; grab() returns a picture exposed after it. Returns
+    {"level", "rows", "ai", "seconds"}; rows hold each try's measures and
+    score. RuntimeError when no picture came."""
     t0 = time.perf_counter()
     rows = []
-    for i, lv in enumerate(levels):
-        if stop is not None and stop():
-            break
+    total = len(levels) + (FINE_TRIES if fine else 0)
+
+    def take(lv):
         set_level(lv)
         img = grab()
         if img is None:
@@ -180,15 +198,110 @@ def find_best_level(set_level, grab, levels=LEVELS, use_ai=True, progress=None, 
             row.update(parts=None, text=None, parts_found=0)
         rows.append(row)
         if progress is not None:
-            progress(i + 1, len(levels), row)
+            progress(len(rows), total, row)
+
+    for lv in levels:
+        if stop is not None and stop():
+            break
+        take(lv)
     if not rows:
         raise RuntimeError("stopped before any picture was taken")
+    if fine and len(rows) == len(levels):
+        coarse = choose(score(list(rows)))
+        for lv in fine_levels(coarse["level"], {r["level"] for r in rows}):
+            if stop is not None and stop():
+                break
+            take(lv)
     score(rows)
     best = choose(rows)
     set_level(best["level"])
     ai = any(r.get("parts") for r in rows) or any(r.get("text") for r in rows)
     return {"level": best["level"], "rows": rows, "ai": bool(use_ai and ai),
             "best": best, "seconds": time.perf_counter() - t0}
+
+
+# The camera's exposure, tried at the light level chosen (12-16): the light
+# alone runs out -- full power still too dark, or its lowest useful level
+# already burning out shiny parts. Tried as factors of the camera's setting;
+# kept only when clearly better, so a job does not change the exposure for
+# nothing (every change costs the run a few frames).
+EXPOSURE_FACTORS = (0.5, 0.7, 1.4, 2.0)
+EXPOSURE_MS = (0.1, 80.0)       # the longest: motion and the run's time
+EXPOSURE_GAIN = 0.05            # better by this much of the best score to change
+
+
+def find_best_exposure(result, set_exposure, grab, base_ms, factors=EXPOSURE_FACTORS,
+                       use_ai=True, progress=None, stop=None, done=0, total=None):
+    """After find_best_level: the camera's exposure tried at the level found,
+    each picture judged alongside the light's. Leaves the camera at the
+    exposure chosen; the result gains "exposure_ms" (base_ms when kept) and
+    the tries. set_exposure(ms) changes it, grab() gives a picture exposed
+    after the change."""
+    base_ms = float(base_ms)
+    level = result["level"]
+    rows = [dict(r, exposure_ms=base_ms, drive=r["level"] * 1.0) for r in result["rows"]]
+    tries = []
+    lo, hi = EXPOSURE_MS
+    seen = {round(base_ms, 3)}
+    todo = []
+    for f in factors:
+        ms = round(min(hi, max(lo, base_ms * f)), 3)
+        if ms not in seen:
+            seen.add(ms)
+            todo.append(ms)
+    t0 = time.perf_counter()
+    for i, ms in enumerate(todo):
+        if stop is not None and stop():
+            break
+        set_exposure(ms)
+        img = grab()
+        if img is None:
+            raise RuntimeError("the camera gave no picture")
+        row = dict(picture_stats(img), level=int(level), exposure_ms=ms,
+                   drive=level * ms / base_ms)
+        if use_ai:
+            row.update(ai_stats(img))
+        else:
+            row.update(parts=None, text=None, parts_found=0)
+        tries.append(row)
+        if progress is not None:
+            progress(done + i + 1, total or done + len(todo), row)
+    out = dict(result, exposure_ms=base_ms,
+               seconds=result.get("seconds", 0.0) + time.perf_counter() - t0)
+    if tries:
+        both = score(rows + tries, key="drive")
+        top = max(r["score"] for r in both)
+        light_rows = [r for r in both if r["exposure_ms"] == base_ms]
+        kept = choose(light_rows) if light_rows else None
+        best = max(tries, key=lambda r: r["score"])
+        if kept is None or best["score"] > kept["score"] + EXPOSURE_GAIN * max(top, 1e-6):
+            out.update(exposure_ms=best["exposure_ms"], best=best)
+        elif kept is not None:
+            out.update(best=dict(kept))
+        out["rows"] = both
+        out["exposure_rows"] = tries
+    set_exposure(out["exposure_ms"])
+    return out
+
+
+def top_settings(result, n=5):
+    """The n best (level, exposure) tried, each once: the one chosen first,
+    then by score -- the pictures offered to choose the reference from."""
+    best = result.get("best") or {}
+    base = result.get("exposure_ms")
+
+    def key(r):
+        return int(r["level"]), round(float(r.get("exposure_ms") or base or 0.0), 3)
+    out, seen = [], set()
+    rows = sorted(result.get("rows") or [], key=lambda r: -float(r.get("score", 0.0)))
+    for r in ([best] if best else []) + rows:
+        if not r or "level" not in r or key(r) in seen:
+            continue
+        seen.add(key(r))
+        out.append(dict(r, exposure_ms=key(r)[1] or None))
+        if len(out) >= n:
+            break
+    return out
 
 
 def describe(result):
@@ -202,5 +315,10 @@ def describe(result):
             bits.append("%d characters read" % int(b["text"]))
     if b["clip"] > CLIP_LIMIT:
         bits.append("%.1f %% burnt out" % (100 * b["clip"]))
-    return "Light level %d: the clearest picture of %d tried (%s), in %.0f s." % (
-        result["level"], len(result["rows"]), ", ".join(bits), result["seconds"])
+    what = "Light level %d" % result["level"]
+    if result.get("exposure_rows"):
+        what += ", exposure %g ms" % result["exposure_ms"]
+    if result.get("chosen_by") == "person":
+        return "%s: the picture you chose (%s)." % (what, ", ".join(bits))
+    return "%s: the clearest picture of %d tried (%s), in %.0f s." % (
+        what, len(result["rows"]), ", ".join(bits), result["seconds"])

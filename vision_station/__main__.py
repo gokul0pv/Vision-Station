@@ -121,8 +121,55 @@ def check_camera():
             pass
 
 
+def engine_selftest():
+    """--engine-selftest: an engine process started from this program and
+    asked which modules it holds; "engine ok" when it holds no window code.
+    Written to logs/engine-selftest.txt too (the exe has no console)."""
+    import time
+    from vision_station import paths
+    from vision_station.engine import host
+    lines, ok = [], False
+    try:
+        proc, conn = host.spawn(workers=1)
+        conn.send(("modules",))
+        names = []
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            if conn.poll(0.5):
+                m = conn.recv()
+                if m[0] == "modules":
+                    names = m[1]
+                    break
+        window = [n for n in names if n.startswith(("vision_station.ui", "vision_station.hardware",
+                                                     "PySide6.QtWidgets"))] 
+        conn.send(("stop",))
+        proc.join(20)
+        ok = bool(names) and not window and proc.exitcode == 0
+        lines.append("engine process exit code: %s" % proc.exitcode)
+        lines.append("window modules in engine: %s" % (", ".join(window) or "none"))
+    except Exception as e:
+        lines.append("engine not started: %s" % e)
+    lines.append("engine ok" if ok else "engine FAILED")
+    text = "\n".join(lines)
+    print(text)
+    try:
+        os.makedirs(paths.LOGS, exist_ok=True)
+        with open(os.path.join(paths.LOGS, "engine-selftest.txt"), "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+    except OSError:
+        pass
+    return 0 if ok else 1
+
+
 def main(argv=None):
+    import multiprocessing
+    multiprocessing.freeze_support()     # an engine process starts here, not a window
     argv = list(sys.argv if argv is None else argv)
+    if "--engine-selftest" in argv[1:]:
+        return engine_selftest()
+    if "--quick-probe" in argv[1:]:            # ui/inspect/backend.py asks in a child process
+        from vision_station.ui.inspect import backend
+        return backend.run_probe()
     try:
         # GPU or CPU from this PC (processor and graphics card), unless set by hand
         from vision_station.core import system_profile

@@ -256,12 +256,18 @@ class GlassStation:
                 "tools": [_tool_out(t) for t in res["tools"]]}
 
     def set_continuous(self, on):
-        self.continuous = bool(on)
-        if self.continuous:
-            threading.Thread(target=self._loop, daemon=True).start()
+        # One loop: every "on" started another thread -- Start pressed twice,
+        # or Stop then Start during a run, left loops racing for the camera.
+        on = bool(on)
+        if on and self.continuous:
+            return
+        self.continuous = on
+        if on:
+            self._loop_gen = getattr(self, "_loop_gen", 0) + 1
+            threading.Thread(target=self._loop, args=(self._loop_gen,), daemon=True).start()
 
-    def _loop(self):
-        while self.continuous:
+    def _loop(self, gen=None):
+        while self.continuous and (gen is None or gen == getattr(self, "_loop_gen", None)):
             r = self.run_once()
             if r.get("busy") or r.get("need_barcode"):
                 time.sleep(0.25)

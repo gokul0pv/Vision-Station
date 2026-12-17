@@ -5,8 +5,10 @@ region to select it, shift-click to add, drag a marquee on empty space to select
 several, then drag them together. Alt-drag duplicates. Arrow keys nudge, shift for
 ten pixels. Edges snap to other regions and to the image centre with pink guides.
 
-Panning: hold space and drag, press H for the hand tool, or middle-drag. Left-drag
-on empty canvas draws a marquee, matching how XD and Figma behave.
+Panning: the pointer is also the hand. Hold the left button on the picture
+(anywhere that is not a region) and drag; the hand cursor shows while it is
+held. Space-drag and middle-drag pan everywhere, over regions too. Shift- or
+Ctrl-drag on empty canvas draws a marquee to select several regions.
 """
 
 import math
@@ -16,8 +18,9 @@ import numpy as np
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QImage, QPainter,
                            QPainterPath, QPen, QPixmap, QPolygonF)
-from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
-                               QGraphicsRectItem, QGraphicsScene, QGraphicsView, QWidget)
+from PySide6.QtWidgets import (QApplication, QGraphicsItem, QGraphicsPixmapItem,
+                               QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
+                               QGraphicsView, QWidget)
 
 # Result colours come from core/annotate.py, so the screen, saved result
 # pictures and a line PC's pictures agree: blue OK, red NG, orange warnings.
@@ -155,6 +158,7 @@ def _show_enabled(item, enabled):
     item.setToolTip("" if enabled else "%s - not run (switched off)" % item.tool_id)
 
 
+SYNC_PIXELS = 4_000_000   # larger pictures are reduced on the preview threads (ui/previews.py)
 MANY_SELECTED = 3      # more boxes selected than this: no name and size on each
 
 
@@ -1206,6 +1210,7 @@ class ImageCanvas(QGraphicsView):
     lockChanged = Signal(str, bool)     # a region was locked or unlocked
     modeChanged = Signal(str)           # select | hand | draw_* chosen from the keyboard
     escaped = Signal()                  # Esc with nothing being drawn
+    deleteNothing = Signal()            # Delete with no region selected
     arranged = Signal(str)              # align / distribute / match size / rotate, by name
 
     def __init__(self):
@@ -1273,6 +1278,8 @@ class ImageCanvas(QGraphicsView):
         # and what failed, which is what anyone is actually looking for.
         self.label_policy = "smart"     # "smart" | "all" | "none"
         self._pan = None
+        self._left_pan = False       # the pointer held down on the picture: panning
+        self._pan_from = QPointF()
         self._space = False
         self._suppress_band = False
         self._img = None
@@ -1398,14 +1405,37 @@ class ImageCanvas(QGraphicsView):
                     self._fitting = False
             return
         self._shown_src = img
+        self._detail_pending = None
         if scale < 1.0:
             sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
-            small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
-            scale = sw / float(w)
+            if w * h > SYNC_PIXELS:
+                # Reduced on the preview threads (25-40 ms for 20 MP held the
+                # window for every result shown); meanwhile a coarse sample
+                # of the pixels, about 1 ms, holds its place.
+                from PySide6.QtCore import QSize
+                from vision_station.ui import previews
+                pc = previews.cache()
+                if not getattr(self, "_detail_hooked", False):
+                    pc.ready.connect(self._detail_ready)
+                    self._detail_hooked = True
+                key = "canvas/%d/%d/%d" % (id(self), id(img), hash(print_))
+                sharp = pc.request(key, img, QSize(sw, sh), 1.0)
+                if sharp is not None and not sharp.isNull():
+                    small, scale = None, sharp.width() / float(w)
+                    pm = QPixmap.fromImage(sharp)
+                else:
+                    self._detail_pending = key
+                    k = max(2, int(math.ceil(2.0 / scale)))
+                    small = np.ascontiguousarray(img[::k, ::k])
+                    scale = small.shape[1] / float(w)
+            else:
+                small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
+                scale = sw / float(w)
         else:
             scale, small = 1.0, img
+        if small is not None:
+            pm = ndarray_to_qpixmap(small)
 
-        pm = ndarray_to_qpixmap(small)
         self.pix.setPixmap(pm)
         self.pix.setScale(1.0 / scale if scale else 1.0)
         self._pix_scale = scale
@@ -1417,6 +1447,20 @@ class ImageCanvas(QGraphicsView):
                 self.fit()
             finally:
                 self._fitting = False
+
+    _detail_pending = None
+
+    def _detail_ready(self, key, image):
+        """The sharp picture from the preview threads: it replaces the
+        coarse one, if it is still the frame being shown."""
+        if key != self._detail_pending or self._img is None or image.isNull():
+            return
+        self._detail_pending = None
+        w = self._img.shape[1]
+        scale = image.width() / float(w)
+        self.pix.setPixmap(QPixmap.fromImage(image))
+        self.pix.setScale(1.0 / scale if scale else 1.0)
+        self._pix_scale = scale
 
     def refresh_detail(self):
         """Redraw the backing pixmap at the detail the current zoom needs:
@@ -2211,6 +2255,12 @@ class ImageCanvas(QGraphicsView):
                 self.deleteRequested.emit(ids)
                 e.accept()
                 return
+            if not ids:
+                # a drawn area waiting for its check is no region: the
+                # window removes it (12-16: it could not be deleted at all)
+                self.deleteNothing.emit()
+                e.accept()
+                return
         ctrl = bool(e.modifiers() & Qt.ControlModifier)
         if ctrl and k in (Qt.Key_A, Qt.Key_D, Qt.Key_0, Qt.Key_1, Qt.Key_2, Qt.Key_Equal,
                           Qt.Key_Plus, Qt.Key_Minus) and self.layer == "tools":
@@ -2240,7 +2290,8 @@ class ImageCanvas(QGraphicsView):
             e.accept()
             return
         if k in (Qt.Key_V, Qt.Key_H) and not ctrl:
-            self.set_mode("select" if k == Qt.Key_V else "hand")
+            # one pointer that also pans: H, the old hand key, picks it too
+            self.set_mode("select")
             self.modeChanged.emit(self.mode)
         elif self.draw_keys and k in (Qt.Key_R, Qt.Key_E, Qt.Key_P) and not ctrl:
             self.set_mode({Qt.Key_R: "draw_rect", Qt.Key_E: "draw_ellipse",
@@ -2365,7 +2416,39 @@ class ImageCanvas(QGraphicsView):
                 self._start_ants()
                 e.accept()
                 return
+        # The pointer is the hand as well. A left press on a region, or on
+        # anything else that takes clicks (a found part, a handle), goes to it
+        # exactly as before. Held down on the picture or empty canvas, the
+        # pointer becomes the hand and drags the picture. The scene never
+        # sees that press, so panning keeps the selection; a click without a
+        # drag clears it, as a click on empty canvas always did. Shift or Ctrl
+        # keeps the marquee.
+        if (e.button() == Qt.LeftButton and self.mode == "select" and not self._space
+                and not (e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier))
+                and not self._takes_press(e.position().toPoint())):
+            self._left_pan = True
+            self._pan = e.position()
+            self._pan_from = QPointF(e.position())
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+            e.accept()
+            return
         super().mousePressEvent(e)
+
+    def _takes_press(self, pos):
+        """Whether a left press at this viewport point belongs to an item:
+        one that can be selected or moved, or that has its own press handler
+        (the Find parts marks). The picture and result graphics do not."""
+        for it in self.items(pos):
+            if not (it.isVisible() and it.isEnabled()
+                    and it.acceptedMouseButtons() & Qt.LeftButton):
+                continue
+            if it.flags() & (QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemIsMovable):
+                return True
+            for k in type(it).__mro__:
+                if (not k.__module__.startswith(("PySide6", "shiboken", "builtins"))
+                        and "mousePressEvent" in vars(k)):
+                    return True
+        return False
 
     def mouseMoveEvent(self, e):
         self._last_mouse = QPointF(e.position())
@@ -2426,11 +2509,28 @@ class ImageCanvas(QGraphicsView):
             return
         if e.button() == Qt.MiddleButton:
             self._pan = None
-            self.viewport().setCursor(Qt.OpenHandCursor if self.mode == "hand" else Qt.ArrowCursor)
+            self._rest_cursor()
+            e.accept()
+            return
+        if e.button() == Qt.LeftButton and self._left_pan:
+            self._left_pan = False
+            self._pan = None
+            moved = (e.position() - self._pan_from).manhattanLength()
+            if moved < QApplication.startDragDistance():
+                self.sc.clearSelection()        # a click on the picture
+            self._rest_cursor()
             e.accept()
             return
         super().mouseReleaseEvent(e)
         self.clear_guides()
+
+    def _rest_cursor(self):
+        if self.mode.startswith("draw_"):
+            self.viewport().setCursor(Qt.CrossCursor)
+        elif self.mode == "hand" or self._space:
+            self.viewport().setCursor(Qt.OpenHandCursor)
+        else:
+            self.viewport().setCursor(Qt.ArrowCursor)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)

@@ -945,13 +945,19 @@ def find_parts_turned(image, rect=None, angle=0.0, sensitivity=0.5, any_angle=Fa
     """What Find parts shows: the network's parts (_find_parts_net), then
     more of each kind it found and the parts library's kinds, found by
     their look (core/part_library.py). The extra finds are kept with the
-    candidates (raw["_extra"]): moving the sensitivity does not search again."""
+    candidates (raw["_extra"]), by the network's parts they were found from:
+    moving the sensitivity searches again only when the network's parts
+    changed (12-16: they were worked out once, at the first sensitivity --
+    raised, the network found more parts but none of their copies)."""
     r = _find_parts_net(image, rect, angle, sensitivity, any_angle, progress, raw)
     if not extra:
         return r
     from vision_station.core import part_library
     cand = r["candidates"] if isinstance(r.get("candidates"), dict) else {0.0: r["candidates"]}
-    found = cand.get("_extra") if isinstance(raw, dict) else None
+    store = cand.get("_extra") if isinstance(raw, dict) else None
+    store = store if isinstance(store, dict) else {}
+    key = extras_key(r["parts"])
+    found = store.get(key)
     if found is None:
         t0 = time.perf_counter()
         try:
@@ -961,11 +967,26 @@ def find_parts_turned(image, rect=None, angle=0.0, sensitivity=0.5, any_angle=Fa
             print("[part library] %s" % e)
             found = []
         r["ms"] += (time.perf_counter() - t0) * 1000.0
-    cand["_extra"] = found
+    if key not in store and len(store) >= 12:
+        store.pop(next(iter(store)))          # the oldest: a few sensitivities kept
+    store[key] = found
+    cand["_extra"] = store
     r["candidates"] = cand
     r = part_library.merge(r, [f for f in found if not _covered(f, r["parts"])])
     r["extra"] = len([p for p in r["parts"] if p.get("how")])
     return r
+
+
+def extras_key(parts):
+    """The network's parts, as the key of the copies found from them."""
+    return tuple(sorted((tuple(int(v) for v in p["box"]), int(p.get("type", 0)),
+                         round(float(p.get("angle", 0.0) or 0.0), 1)) for p in parts))
+
+
+def extras_known(raw, parts):
+    """True when the copies of these network parts were already looked for."""
+    store = raw.get("_extra") if isinstance(raw, dict) else None
+    return isinstance(store, dict) and extras_key(parts) in store
 
 
 def _covered(f, parts):
@@ -1336,6 +1357,48 @@ def text_tools(items, kind, existing_ids, image_size=None, base="text", min_conf
 
 
 # ---------------------------------------------------------------- one select: parts, text, damage
+TEXT_MIN_SIDE = 20        # px: a part smaller than this carries no readable marking
+TEXT_RESCUE_SIDE = 30     # px: from this size, faint print is tried again
+
+
+def read_part_text(image, parts, progress=None, cancelled=None, threads=8):
+    """The markings on each part, read from the part's own crop (upright to
+    it, a quarter of its size round it) -- [{"box", "text", "score",
+    "angle"}] in picture coordinates. Read over the whole area instead, the
+    reader saw a 20 MP board's small print at 1:1 and lost it: an inductor
+    row's sideways "R15" read 2 of 8 in 26 s; part by part, 8 of 8 in 6 s."""
+    from concurrent.futures import ThreadPoolExecutor
+    from vision_station.tools import ocr_engine
+    todo = [p for p in parts if min(p["box"][2], p["box"][3]) >= TEXT_MIN_SIDE]
+    done = [0]
+
+    def one(p):
+        if cancelled and cancelled():
+            return []
+        x, y, w, h = p["box"]
+        m = int(0.25 * max(w, h)) + 4
+        crop, back = turned_area(image, [x - m, y - m, w + 2 * m, h + 2 * m],
+                                 p.get("angle", 0.0))
+        out = []
+        for ln in ocr_engine.read(crop, rescue=min(w, h) >= TEXT_RESCUE_SIDE) or []:
+            text = str(ln.get("text") or "").strip()
+            bx, by, bw, bh = ln["box"]
+            cx, cy = bx + bw / 2.0, by + bh / 2.0
+            # on the part, not the board round it
+            if not text or not (m / 2.0 <= cx <= crop.shape[1] - m / 2.0 and
+                                m / 2.0 <= cy <= crop.shape[0] - m / 2.0):
+                continue
+            out.append(back({"box": [int(v) for v in ln["box"]], "text": text,
+                             "score": round(float(ln.get("confidence") or 0.0), 3),
+                             "type": 0}))
+        done[0] += 1
+        if progress:
+            progress(done[0], len(todo))
+        return out
+    with ThreadPoolExecutor(max(1, threads)) as ex:
+        return [ln for got in ex.map(one, todo) for ln in got]
+
+
 def attach_text(parts, lines):
     """Each text line goes to the smallest part whose box holds its centre:
     part["text_lines"] = [line, ...] (markings printed on the part). Lines

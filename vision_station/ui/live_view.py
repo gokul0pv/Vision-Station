@@ -136,7 +136,7 @@ class LiveCameraWindow(QWidget):
         head.setContentsMargins(16, 10, 14, 10)
         head.setSpacing(10)
         camIcon = QLabel()
-        camIcon.setPixmap(icons.icon("image_source").pixmap(QSize(22, 22)))
+        icons.set_label(camIcon, "image_source", 22)
         names = QVBoxLayout()
         names.setSpacing(0)
         cap = QLabel("LIVE CAMERA")
@@ -384,7 +384,10 @@ class LiveCameraWindow(QWidget):
             self.lightState.setText("")
             self.lightNote.setText("Not controlled by Vision Station - Settings > Light")
             return
-        lit = lt.is_on is True
+        # switched by hand against the rule, is_on is None until the next
+        # change: the switch showed Off and flipped itself back
+        lit = (getattr(lt, "lit", None) if getattr(lt, "lit", None) is not None
+               else lt.is_on) is True
         port = str(lt.cfg.get("port") or "")
         self.lightState.setText(("On" if lit else "Off") + ("  \u00b7  " + port if port else ""))
         self.lightNote.setText(lt.error or "")
@@ -542,8 +545,24 @@ class LiveCameraWindow(QWidget):
                 self.display.canvas.viewport().update()
                 self.status.setText(cam.last_error or "The camera did not start.")
             return
+        if not cam.is_alive():
+            # stopped after it ran (unplugged): the last frame stayed up as
+            # if live, with nothing said
+            self.timer.stop()
+            self.status.setText(cam.last_error or "The camera stopped.")
+            return
         if not self._settings_loaded:
-            self._load_settings()
+            # A camera pulled out raises here: left running, the timer
+            # retried every 60 ms and logged the same error hundreds of times.
+            try:
+                self._load_settings()
+            except Exception as e:
+                self.timer.stop()
+                self._release()
+                self.display.canvas.placeholder = "No picture"
+                self.display.canvas.viewport().update()
+                self.status.setText("The camera stopped answering: %s" % e)
+                return
         seq = getattr(cam.thread, "_seq", None) if hasattr(cam, "thread") else None
         if seq is not None and seq == self._last_seq:
             return

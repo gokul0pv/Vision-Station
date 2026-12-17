@@ -80,6 +80,14 @@ def link_duplicates(root, stop=None):
                 except OSError:
                     pass
                 continue
+            if f == "model.pt" and os.path.basename(d) == "advanced" and                     os.path.isfile(os.path.join(d, "model.onnx")):
+                # an earlier YOLO teaching's weights (~40 MB): nothing reads
+                # them now -- the job runs model.onnx, a re-teach starts fresh
+                try:
+                    os.remove(os.path.join(d, f))
+                except OSError:
+                    pass
+                continue
             if not f.lower().endswith(PICTURE_EXT):
                 continue
             p = os.path.join(d, f)

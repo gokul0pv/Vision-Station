@@ -45,6 +45,16 @@ MODES = [("inspect", "Parts + their text + damage  →  all three checks per par
          ("parts", "Parts  →  Part present checks"),
          ("ocv", "Text  →  Verify text checks (OCV)"),
          ("ocr", "Text  →  Read text checks (OCR)")]
+# two tools on the toolbar: Find parts (AI) and Find text (AI), each its own modes
+# two tools on the toolbar, each its own modes: Find parts (AI) -- by default
+# every part found and the text on it read in one go (Part present + Verify
+# text + damage checks per part), or parts alone -- and Find text (AI)
+KINDS = {"parts": ("inspect", "parts"), "text": ("ocv", "ocr")}
+TITLES = {"parts": "Find parts (AI)", "text": "Find text (AI)"}
+
+
+def kind_of(mode):
+    return next((k for k, modes in KINDS.items() if mode in modes), "parts")
 
 
 def type_colour(t):
@@ -274,10 +284,11 @@ class EditableBox(QGraphicsRectItem):
 class PartFinderPanel(QDialog):
     """editor: the JobEditor (its display's canvas, add/undo plumbing)."""
 
-    def __init__(self, editor):
+    def __init__(self, editor, kind="parts"):
         super().__init__(editor, Qt.Tool)
         self.ed = editor
-        self.setWindowTitle("Find parts and text")
+        self.kind = None
+        self.setWindowTitle(TITLES.get(kind, TITLES["parts"]))
         self.setObjectName("partFinder")
         self.resize(460, 680)
         self.image = editor.project().reference
@@ -301,8 +312,6 @@ class PartFinderPanel(QDialog):
         intro.setObjectName("hint")
 
         self.modeBox = QComboBox()
-        for key, text in MODES:
-            self.modeBox.addItem(text, key)
         self.modeBox.setToolTip("What to find in the area, and which check each kept box "
                                 "becomes")
 
@@ -471,7 +480,7 @@ class PartFinderPanel(QDialog):
         # the boxes' turning zones are screen-sized: their outline changes
         # with every zoom
         self.canvas.zoomChanged.connect(self._zoomed)
-        self.set_mode("parts")
+        self.set_kind(kind)
 
         if self.image is None:
             self.findBtn.setEnabled(False)
@@ -483,10 +492,29 @@ class PartFinderPanel(QDialog):
     def text_mode(self):
         return self.mode in ("ocv", "ocr")
 
+    def set_kind(self, kind):
+        """Find parts (AI) or Find text (AI): the modes this tool offers."""
+        kind = kind if kind in KINDS else "parts"
+        if kind == self.kind:
+            return
+        self.kind = kind
+        self.setWindowTitle(TITLES[kind])
+        self.modeBox.blockSignals(True)
+        self.modeBox.clear()
+        for key, text in MODES:
+            if key in KINDS[kind]:
+                self.modeBox.addItem(text, key)
+        self.modeBox.blockSignals(False)
+        self.set_mode(KINDS[kind][0])
+
     def set_mode(self, mode):
         """Parts, or text read into Verify text / Read text checks. What was
         found in the other mode is cleared -- it was for other checks."""
         mode = mode if mode in dict(MODES) else "parts"
+        if self.kind is not None and kind_of(mode) != self.kind:
+            self.set_kind(kind_of(mode))
+            if mode == self.mode:
+                return
         changed = mode != self.mode
         if changed:
             self._invalidate_search()
@@ -539,8 +567,7 @@ class PartFinderPanel(QDialog):
         self.areaRotation.setEnabled(bool(self.area))
         self._sync_area_angle()
         if self._area_item is not None:
-            if self._area_item.scene() is not None:
-                self.canvas.sc.removeItem(self._area_item)
+            self._detach(self._area_item)
             self._area_item = None
         if self.area:
             it = EditableBox(self.area, on_change=self._area_moved, z=44, angle=self.area_angle)
@@ -595,7 +622,9 @@ class PartFinderPanel(QDialog):
             return crop, None, back
         return self.image, self.area, (lambda p: p)
 
-    def find(self, wait=False, example=None):
+    def find(self, wait=False, example=None, raw=None):
+        """Search (raw None), or -- raw given -- the last search filtered at
+        the sensitivity now, the copies of any new parts looked for."""
         if self.image is None or self._job is not None:
             return
         self.findBtn.setEnabled(False)
@@ -613,7 +642,10 @@ class PartFinderPanel(QDialog):
         if example is not None:
             self.status.setText("Finding copies at all angles...")
         sens = self.sens.value() / 100.0
-        job = {"done": False, "result": None, "error": None, "progress": (0, 0), "text": text}
+        job = {"done": False, "result": None, "error": None, "progress": (0, 0), "text": text,
+               "refilter": raw is not None}
+        if raw is not None:
+            self.status.setText("Looking for more of the parts found...")
 
         job["similar"] = example is not None
 
@@ -635,15 +667,19 @@ class PartFinderPanel(QDialog):
                     # copies): a turned copy of the area alone showed the
                     # network turned parts, and it found none
                     r = pf.find_parts_turned(full, full_area, angle, sens, any_angle,
-                                             progress=progress,
+                                             progress=progress, raw=raw,
                                              cancelled=lambda: job.get("cancelled", False))
-                    if inspect:
-                        t = pf.find_text(img, area)
-                        r["text_lines"] = [back(p) for p in t["parts"]]
-                        r["ms"] += t["ms"]
+                    if inspect and raw is None and not job.get("cancelled"):
+                        # each part's marking read on the part itself (the
+                        # whole area's reading lost small print: 2 of 8 "R15")
+                        t0 = time.perf_counter()
+                        r["text_lines"] = pf.read_part_text(
+                            full, r["parts"], progress=progress,
+                            cancelled=lambda: job.get("cancelled", False))
+                        r["ms"] += (time.perf_counter() - t0) * 1000.0
                     job["result"] = r
             except Exception as e:
-                job["error"] = e
+                job["error"] = str(e)  # don't retain the worker traceback and images
             job["done"] = True
 
         self._job = job
@@ -685,8 +721,9 @@ class PartFinderPanel(QDialog):
             self._show_similar(r)
             return
         self.raw = r.get("candidates")
-        self.text_lines = r.get("text_lines") or []
-        self.thresholds = {}                    # new types: thresholds start afresh
+        if not job.get("refilter"):
+            self.text_lines = r.get("text_lines") or []
+            self.thresholds = {}                # new types: thresholds start afresh
         self._show(r)
 
     def _sens_changed(self, v):
@@ -697,10 +734,20 @@ class PartFinderPanel(QDialog):
     def _apply_filter(self):
         if self.raw is None or self.image is None or self.text_mode:
             return
-        r = pf.find_parts_turned(self.image, self.area, self.area_angle,
-                                 self.sens.value() / 100.0, self.anyAngle.isChecked(),
-                                 raw=self.raw)
-        self._show(r)
+        if self._job is not None:
+            self._refilter.start(150)           # after the search running now
+            return
+        sens = self.sens.value() / 100.0
+        net = pf.find_parts_turned(self.image, self.area, self.area_angle, sens,
+                                   self.anyAngle.isChecked(), raw=self.raw, extra=False)
+        if pf.extras_known(self.raw, net["parts"]):
+            r = pf.find_parts_turned(self.image, self.area, self.area_angle, sens,
+                                     self.anyAngle.isChecked(), raw=self.raw)
+            self._show(r)
+            return
+        # new parts at this sensitivity: their copies are looked for in the
+        # background (12-16: they never were -- raising it did not help)
+        self.find(raw=self.raw)
 
     def _show(self, r):
         self.parts = list(r["parts"])
@@ -726,13 +773,17 @@ class PartFinderPanel(QDialog):
                     r["device"]) if self.parts else "No text found in the area.")
         else:
             marks = sum(1 for p in self.parts if p.get("text_lines"))
+            # tiny parts the network does not see at all (SuperFuzz's 22 x 34 px
+            # row: none at any useful sensitivity) are found by their look
             self.status.setText("%d parts of %d types in %.1f s (%s)%s. Click a box to drop it; "
-                                "drag it to move or resize; click a type's row to drop all of them."
+                                "drag it to move or resize; click a type's row to drop all of them. "
+                                "A part missed: %s round one finds all its copies."
                                 % (len(self.parts), r["types"], r["ms"] / 1000.0, r["device"],
                                    (("; %d found by their look" % r["extra"])
                                     if r.get("extra") else "") +
                                    (("; %d carry a marking to verify" % marks)
-                                    if self.mode == "inspect" else "")))
+                                    if self.mode == "inspect" else ""),
+                                   self.likeBtn.text().rstrip(".")))
 
     def find_like(self, roi):
         if self.image is None or not roi or self.text_mode:
@@ -831,10 +882,18 @@ class PartFinderPanel(QDialog):
             self._style(k)
         self._update_add()
 
+    @staticmethod
+    def _detach(it):
+        # Drop Python callbacks holding the dialog before releasing the
+        # scene's ownership. The scene may already have cleared the box.
+        import shiboken6
+        it.on_click = it.on_change = None
+        if shiboken6.isValid(it) and it.scene() is not None:
+            it.scene().removeItem(it)
+
     def _clear_items(self):
         for it in self.items:
-            if it.scene() is not None:
-                self.canvas.sc.removeItem(it)
+            self._detach(it)
         self.items = []
 
     def _fill(self):
@@ -1099,19 +1158,41 @@ class PartFinderPanel(QDialog):
             if it.scene() is not None:
                 it.prepareGeometryChange()
 
+    def done(self, result):
+        # Escape calls reject()/done() directly, bypassing closeEvent.
+        self._release()
+        super().done(result)
+
     def closeEvent(self, e):
+        self._release()
+        super().closeEvent(e)
+
+    def _release(self):
+        if getattr(self, "_released", False):
+            return
+        self._released = True
         self._invalidate_search()
+        self._job = None
+        self._refilter.stop()
         try:
             self.canvas.zoomChanged.disconnect(self._zoomed)
         except (RuntimeError, TypeError):
             pass
         self._timer.stop()
         self._clear_items()
-        if self._area_item is not None and self._area_item.scene() is not None:
-            self.canvas.sc.removeItem(self._area_item)
+        if self._area_item is not None:
+            self._detach(self._area_item)
         self._area_item = None
         if getattr(self.ed, "_draw_hook", None) is not None:
             self.ed._draw_hook = None
+            # Draw area pressed and nothing drawn: back to the pointer. Left
+            # drawing, the next drag after the finder closed made a stray
+            # area no check owned (12-16)
+            try:
+                disp = self.ed.display
+                if disp.canvas.mode.startswith("draw"):
+                    disp._after_draw()
+            except (AttributeError, RuntimeError):
+                pass
         if getattr(self.ed, "_part_finder", None) is self:
             self.ed._part_finder = None
-        super().closeEvent(e)

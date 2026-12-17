@@ -6,6 +6,9 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Windows built by tests keep the widget run page unless a test asks for the
+# Qt Quick Inspect view (tests/test_inspect_embed.py sets VS_INSPECT_QUICK=1)
+os.environ.setdefault("VS_INSPECT_QUICK", "0")
 
 
 @pytest.fixture(autouse=True)
@@ -23,3 +26,26 @@ def _no_real_scanner(monkeypatch):
     from vision_station.ui import barcode_panel
     monkeypatch.setattr(barcode_panel.AutoScanner, "start",
                         lambda self, cfg, skip_ports=(): None)
+
+
+@pytest.fixture(autouse=True)
+def _reference_picker_takes_the_first(monkeypatch):
+    """The AI reference image's picker (one of five pictures) takes the AI's
+    choice in tests; tests of the picker itself drive the dialog."""
+    from PySide6.QtWidgets import QDialog
+    from vision_station.ui import main_window
+    monkeypatch.setattr(main_window.ReferencePickerDialog, "exec",
+                        lambda self: QDialog.Accepted)
+
+
+def pytest_addoption(parser):
+    parser.addoption("--engine", action="store", default="thread", choices=("thread", "process"),
+                     help="where the station inspects: its own thread (fast tests) or the "
+                          "engine process (vision_station/engine)")
+
+
+@pytest.fixture(autouse=True)
+def _engine_mode(request, monkeypatch):
+    """VS_ENGINE for every station a test makes; a test may set its own."""
+    monkeypatch.setenv("VS_ENGINE", request.config.getoption("--engine"))
+    yield

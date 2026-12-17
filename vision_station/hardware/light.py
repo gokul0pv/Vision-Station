@@ -27,8 +27,11 @@ The policy (Light below), chosen by the user:
                                   picture (a job whose image source is the
                                   camera), for a whole continuous run, and
                                   while Live Camera is open for aiming
-    the application closes        back to how it was found: its brightness,
-                                  light on
+    the application closes        its brightness back as found; the light
+                                  left on or off as the application had it
+                                  (on_close "keep", 12-16: a light switched
+                                  off came on at every close). on_close "on":
+                                  switched on, the controller's own state
 
 Measured with the acA5472-5gc: the frame after 'on' is fully lit; the frame
 being exposed at the moment of switching is half lit. A Run waits for three
@@ -36,6 +39,7 @@ fresh frames after it starts, so switching on just before the grab is enough.
 """
 import atexit
 import os
+import sys
 import threading
 import time
 from functools import reduce
@@ -43,6 +47,7 @@ from functools import reduce
 # The application's light (the last Light made): pictures saved from the
 # camera are tagged with the level it gave them (level_now).
 _APP = None
+_LOGGED_START = False          # log_start() written for this process
 
 
 def level_now():
@@ -68,6 +73,17 @@ def log(msg):
     except Exception:
         pass
 
+def log_start():
+    """The program and build that takes the light, once per start: which
+    exe was running is then in the log beside what it did."""
+    try:
+        from vision_station import paths
+        log("start %s, build %s, PID %d" % (os.path.basename(sys.executable),
+                                             paths.build_stamp(), os.getpid()))
+    except Exception:
+        pass
+
+
 BAUD = 9600
 CHANNELS_MAX = 4
 
@@ -78,6 +94,7 @@ DEFAULTS = {
     "set_brightness": False,   # False: leave the brightness set on the controller
     "brightness": [255, 255, 255, 255],
     "always_on": True,
+    "on_close": "keep",        # "keep": on/off as left; "on": switched on at close
     # timing: the light switched on this long before a Run's picture is
     # taken, and kept on this long after it
     "on_before_ms": 150,
@@ -116,20 +133,51 @@ def measure(img):
     out is any colour channel at white: one colour can saturate while the
     grey is only
     0.59 of white, and a grey test never saw it."""
-    import cv2
-    import numpy as np
     if img is None or getattr(img, "size", 0) == 0:
         return None
-    small = img[::4, ::4]
-    g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
-    hot = small.max(axis=2) if small.ndim == 3 else small
+    return _measure_now(img)
+
+
+def _measure_now(img):
+    # The same numbers as numpy's max over the colours of a strided view,
+    # three times faster (25 -> 8 ms for 20 MP, on the window's thread every
+    # part): the sample made contiguous once, the brightest colour by OpenCV.
+    import cv2
+    import numpy as np
+    small = np.ascontiguousarray(img[::4, ::4])
+    if small.ndim == 3:
+        g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        b, gg, r = cv2.split(small)[:3]
+        hot = cv2.max(cv2.max(b, gg), r)
+    else:
+        g = hot = small
     return float(g.mean()) / 255.0, float(np.count_nonzero(hot >= CLIP_GREY)) / hot.size
+
+
+_REF_MEASURES = {}      # id(teach picture) -> (weak ref to it, measure)
+
+
+def _measure_reference(reference):
+    """The teach picture's measure, once: it does not change between parts,
+    and target_of and clip_limit each measured it again for every part."""
+    import weakref
+    got = _REF_MEASURES.get(id(reference))
+    if got is not None and got[0]() is reference:
+        return got[1]
+    m = measure(reference)
+    if len(_REF_MEASURES) > 16:
+        _REF_MEASURES.clear()
+    try:
+        _REF_MEASURES[id(reference)] = (weakref.ref(reference), m)
+    except TypeError:                     # not weak-referable: measured each time
+        pass
+    return m
 
 
 def target_of(cfg, reference=None):
     """The mean grey to aim for: the teach picture's, or the fixed one."""
     if cfg.get("target", "reference") == "reference" and reference is not None:
-        m = measure(reference)
+        m = _measure_reference(reference)
         if m is not None:
             return m[0]
     return max(0.02, min(0.95, float(cfg.get("target_percent", 45)) / 100.0))
@@ -142,7 +190,7 @@ def clip_limit(cfg, reference=None):
     setting."""
     base = float(cfg.get("max_clipped", 0.5)) / 100.0
     if cfg.get("target", "reference") == "reference" and reference is not None:
-        m = measure(reference)
+        m = _measure_reference(reference)
         if m is not None:
             return max(base, m[1] * 1.25 + 0.002)
     return base
@@ -371,6 +419,9 @@ class Light:
         self.ctl = None
         self.holders = set()
         self.is_on = None             # what was last sent: True, False, None = not yet
+        # on/off as the application last meant it, switched by hand included
+        # (Settings' Light on/off, Live Camera's switch); what a close keeps
+        self.lit = None
         self.on_since = 0.0           # time.perf_counter() when it was last switched on
         self.sent_level = None        # the brightness last sent
         self.error = ""
@@ -469,6 +520,10 @@ class Light:
         self.error = ""
         if self.sent_level is None and now:
             self.sent_level = int(now.get(1, next(iter(now.values()))))
+        global _LOGGED_START
+        if not _LOGGED_START:
+            _LOGGED_START = True
+            log_start()
         log("connected on %s, brightness %s" % (self.cfg.get("port"), now))
         return True
 
@@ -549,6 +604,7 @@ class Light:
                 self._retry_later()
                 self._notify()
                 return
+        self.lit = want                   # meant, even if lost: the close re-sends it
         try:
             for ch in self.channels():
                 (self.ctl.on if want else self.ctl.off)(ch)
@@ -691,16 +747,27 @@ class Light:
             self.cfg["job_levels"] = jl
         self._saved()
 
-    def tune(self, grab, progress=None, stop=None, use_ai=True):
+    def tune(self, grab, progress=None, stop=None, use_ai=True, set_exposure=None,
+             base_ms=None):
         """The clearest light level for a teach picture, from the camera
         (core/light_tuning.py), the light held on meanwhile and left at the
-        level chosen. Returns find_best_level's result."""
+        level chosen. With set_exposure and base_ms, the camera's exposure is
+        then tried at that level too (find_best_exposure) and the result
+        carries "exposure_ms". Returns find_best_level's result."""
         from vision_station.core import light_tuning
         self.hold("teach")
         try:
             self.settle()
-            return light_tuning.find_best_level(self.send_level, grab, use_ai=use_ai,
-                                                progress=progress, stop=stop)
+            got = light_tuning.find_best_level(self.send_level, grab, use_ai=use_ai,
+                                               progress=progress, stop=stop)
+            if set_exposure is not None and base_ms and not (stop is not None and stop()):
+                n = len(light_tuning.LEVELS) + light_tuning.FINE_TRIES
+                got = light_tuning.find_best_exposure(
+                    got, set_exposure, grab, base_ms, use_ai=use_ai, progress=progress,
+                    stop=stop, done=n, total=n + len(light_tuning.EXPOSURE_FACTORS))
+                log("teach: level %d, exposure %g ms (camera's %g ms)" % (
+                    got["level"], got["exposure_ms"], base_ms))
+            return got
         finally:
             self.release("teach")
 
@@ -732,7 +799,7 @@ class Light:
             return None
         m = measure(picture)
         if m is None:
-            return none
+            return None
         target = target_of(self.cfg, reference)
         own = pid is not None and (taught is not None or
                                    pid in (self.cfg.get("job_levels") or {}))
@@ -770,6 +837,8 @@ class Light:
             for ch in self.channels():
                 (self.ctl.on if on else self.ctl.off)(ch)
             self.is_on = None if on != self.wanted() else on
+            self.lit = bool(on)
+            log("%s by hand, brightness %s" % ("on" if on else "off", self.sent_level))
 
     def read(self):
         """{channel: brightness} as the controller has it now."""
@@ -780,16 +849,24 @@ class Light:
 
     # -- the end ---------------------------------------------------------------
     def shutdown(self):
-        """The controller back as it was found: its own brightness, light
-        on -- its state whenever the application is not running. Safe to call
-        twice; also run when Python exits."""
+        """The controller handed back: its own brightness as it was found,
+        and the light on or off as the application left it (on_close
+        "keep") -- or switched on (on_close "on"). Safe to call twice; also
+        run when Python exits.
+
+        12-16: the close always switched the light on, a light the operator
+        had switched off in Vision Station included."""
         with self._lock:
+            if self._closed and self.ctl is None:
+                return                        # handed back already
             self._closed = True
             t, self._retry_timer = self._retry_timer, None
             if t is not None:
                 t.cancel()
+            switch_on = self.cfg.get("on_close", "keep") == "on"
+            restore = self._changed_brightness or getattr(self, "_home_from_saved", False)
             ctl = self.ctl
-            if ctl is None and self.enabled and self.found:
+            if ctl is None and self.enabled and self.found and (switch_on or restore):
                 try:
                     ctl = LightController(self.cfg["port"], self._opener).open()
                 except LightError:
@@ -797,15 +874,27 @@ class Light:
             if ctl is None:
                 return
             handed = False
+            lit = self.lit
             try:
-                if self._changed_brightness or getattr(self, "_home_from_saved", False):
+                if restore:
                     for ch, v in self.found.items():
                         ctl.set_brightness(ch, v)
-                for ch in self.channels():
-                    ctl.on(ch)
+                if switch_on:
+                    for ch in self.channels():
+                        ctl.on(ch)
+                    lit = True
+                elif lit is False:
+                    # a brightness sent while off leaves it off (measured);
+                    # sent once more in case an earlier off was lost
+                    for ch in self.channels():
+                        ctl.off(ch)
                 handed = True
+                log("closed: light %s, brightness %s" % (
+                    {True: "left on", False: "left off", None: "as it was"}[lit],
+                    dict(self.found) if restore else "unchanged"))
             except LightError as e:
                 print("[light] not handed back: %s" % e)
+                log("ERROR at close, not handed back: %s" % e)
             finally:
                 if handed:
                     self.cfg["in_use"] = False      # handed back: nothing owed
@@ -818,6 +907,7 @@ class Light:
                 ctl.close()
                 self.ctl = None
                 self.is_on = None
+                self.lit = None
                 self.sent_level = None
                 self._changed_brightness = False
 

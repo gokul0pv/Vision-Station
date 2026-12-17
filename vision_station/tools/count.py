@@ -31,7 +31,29 @@ def upright(img, roi, angle=0.0, margin=0):
     # output pixel (u, v) samples the picture at centre + R(angle) (u - sw/2, v - sh/2)
     M = np.float32([[ca, -sa, cx - ca * sw / 2.0 + sa * sh / 2.0],
                     [sa, ca, cy - sa * sw / 2.0 - ca * sh / 2.0]])
-    return cv2.warpAffine(_gray(img), M, (sw, sh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+    # Only the part of the picture the turned window covers is made grey:
+    # the whole 20 MP picture was converted for every region (679 times in
+    # one job's first run, 1.8 s). The window's corners, a pixel wider for
+    # the interpolation; where it reaches past the picture, the picture's
+    # own edge is repeated, as before.
+    H, W = img.shape[:2]
+    us = np.float32([0, sw, 0, sw])
+    vs = np.float32([0, 0, sh, sh])
+    px = M[0, 0] * us + M[0, 1] * vs + M[0, 2]
+    py = M[1, 0] * us + M[1, 1] * vs + M[1, 2]
+    x0 = max(0, int(math.floor(float(px.min()))) - 2)
+    y0 = max(0, int(math.floor(float(py.min()))) - 2)
+    x1 = min(W, int(math.ceil(float(px.max()))) + 3)
+    y1 = min(H, int(math.ceil(float(py.max()))) + 3)
+    if x1 - x0 < 2 or y1 - y0 < 2 or (x0 == 0 and y0 == 0 and x1 == W and y1 == H):
+        return cv2.warpAffine(_gray(img), M, (sw, sh),
+                              flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                              borderMode=cv2.BORDER_REPLICATE)
+    Mc = M.copy()
+    Mc[0, 2] -= x0
+    Mc[1, 2] -= y0
+    return cv2.warpAffine(_gray(img[y0:y1, x0:x1]), Mc, (sw, sh),
+                          flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                           borderMode=cv2.BORDER_REPLICATE)
 
 
@@ -240,6 +262,24 @@ def _picture(path):
         return got
 
 
+_DECODER = None
+_DECODER_GUARD = threading.Lock()
+
+
+def _decode_all(paths):
+    """Every picture not yet decoded, decoded side by side (decoding lets
+    the other threads run): one after another, a job's 16 example pictures
+    took 4.2 s of its first part."""
+    global _DECODER
+    if len(paths) < 2:
+        return
+    with _DECODER_GUARD:
+        if _DECODER is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _DECODER = ThreadPoolExecutor(8, thread_name_prefix="example-decode")
+    list(_DECODER.map(_picture, paths))
+
+
 def release_pictures():
     """The decoded pictures let go (after a run): the patches stay cached."""
     with _PICTURE_LOCKS_GUARD:
@@ -322,6 +362,7 @@ def training_examples(folder, tool_id, roi, tpl, angle=0.0):
     th, tw = tpl.shape[:2]
     margin = int(max(30, 0.5 * max(w, h)))
     out = []
+    _decode_all([f for _l, f, _m in files][:_PICTURES_MAX])   # no more than it keeps
     for label, f, _m in files:
         img, th_img = _picture(f)
         if img is None:

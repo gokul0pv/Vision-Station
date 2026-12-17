@@ -146,7 +146,8 @@ def test_the_controller_is_handed_back_as_found():
     lt = _light(dev, always_on=False, set_brightness=True, brightness=[200, 0, 0, 0])
     assert dev.level[1] == 200 and not dev.on[1]
     lt.shutdown()
-    assert dev.level[1] == 9 and dev.on[1], "not back to its own brightness, light on"
+    # 12-16: its own brightness back; the light left off as the application had it
+    assert dev.level[1] == 9 and not dev.on[1], "not back to its own brightness"
     assert dev.closed
     lt.shutdown()                                        # twice is harmless
 
@@ -325,9 +326,11 @@ def test_a_run_lights_the_camera_picture_only(qb, qapp, monkeypatch):
     qb.station.wait(60)
     assert not dev.on[1], "on after Stop"
 
-    qb.station.shutdown = lambda: None                    # closed by the fixture
+    # Station.shutdown stays real: the fixture's close calls it to join the
+    # inspection and preview threads; stubbed out, Qt aborted the process
+    # after every test had passed (exit 0xC0000409).
     qb.station.light.shutdown()
-    assert dev.on[1], "not handed back on when the application closes"
+    assert not dev.on[1], "12-16: off between pictures, then switched on by the close"
 
 
 def test_the_light_page_round_trips_and_switches(qb, qapp):
@@ -392,11 +395,12 @@ def test_the_light_waits_before_and_stays_on_after_the_picture(qb, qapp, monkeyp
     qb.apply_light(dict(lt.cfg, on_before_ms=0, off_after_ms=150), save=False)
     seen = []
     monkeypatch.setattr(src, "grab", lambda: (seen.append(dev.on[1]), ref.copy())[1])
-    qb.station.run_once(gate=False)
+    assert qb.station.run_once(gate=False)
     qb.station.wait(60)
-    qb.station.run_once(gate=False)
+    assert qb.station.run_once(gate=False)
+    # the picture is taken on the camera's thread, after run_once returns
+    qb.station.wait(60)
     assert seen == [True, True]
-    qb.station.wait(60)
 
 
 def test_settle_waits_only_for_what_is_left():
@@ -543,7 +547,12 @@ def test_find_best_level_tries_each_level_and_leaves_the_best(monkeypatch):
     lt = _light(dev, always_on=False, on_before_ms=0)
     seen = []
     result = lt.tune(scene.grab, progress=lambda i, n, row: seen.append(row["level"]))
-    assert seen == list(T.LEVELS)
+    assert seen[:len(T.LEVELS)] == list(T.LEVELS)
+    # 12-16: then in steps of 5 around the best coarse level, not 32 apart
+    coarse = T.choose(T.score([r for r in result["rows"] if r["level"] in T.LEVELS]))
+    fine = seen[len(T.LEVELS):]
+    assert fine and all(abs(lv - coarse["level"]) <= T.FINE_SPAN and lv % 5 == coarse["level"] % 5
+                        for lv in fine), (coarse["level"], fine)
     assert 64 <= result["level"] <= 176 and dev.level[1] == result["level"] and result["ai"]
     assert not dev.on[1], "the light stayed on after tuning"
     assert "Light level %d" % result["level"] in T.describe(result)
@@ -598,7 +607,10 @@ def test_teaching_with_the_best_light(qb, qapp, monkeypatch):
     assert got is not None and got["level"] is not None
     assert all(on for on, _lv in lit), "a picture was taken with the light off"
     level = ed._last_best_light["level"]
-    assert lit[-1] == (True, level), "the teach picture was not taken at the chosen level"
+    # 12-16: the best five taken again to choose from, the AI's choice first
+    from vision_station.ui.main_window import PICK_PICTURES
+    assert lit[-PICK_PICTURES] == (True, level),         "the teach picture was not taken at the chosen level"
+    assert (got["image"] == np.uint8(min(255, level))).all(), "not the chosen picture"
     p = qb.station.projects[pid]
     assert p.spec["light_level"] == level
     with open(p.path, encoding="utf-8") as f:
@@ -820,3 +832,77 @@ def test_the_scanner_never_probes_the_lights_port():
     light["port"] = "COM7"                   # the light's settings read after the scanner started
     c = r.candidates()
     assert c and all(p != "COM7" for p, _b, _q in c), c
+
+
+# ---------------------------------------------------------------- 12-16 close
+def test_closing_leaves_a_light_switched_off_off():
+    """12-16: the operator switched the light off in Vision Station, closed
+    it, and the light came on -- the close always handed the controller back
+    'light on'. Now the light stays as the application left it."""
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=True, set_brightness=True, brightness=[120, 0, 0, 0])
+    assert dev.lit()
+    lt.test(False)                                       # Settings > Light: Light off
+    assert not dev.on[1]
+    lt.shutdown()
+    assert not dev.on[1], "the close switched the light back on"
+    assert dev.level[1] == 9, "the controller's own brightness was not put back"
+
+
+def test_closing_between_pictures_leaves_the_light_off():
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=False)
+    lt.hold("run 1")
+    lt.release("run 1")
+    assert not dev.on[1]
+    lt.shutdown()
+    assert not dev.on[1], "off between pictures, on after the close"
+
+
+def test_closing_with_the_light_on_leaves_it_on():
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=True)
+    lt.shutdown()
+    assert dev.on[1]
+
+
+def test_the_old_hand_back_switches_it_on_when_chosen():
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=False, on_close="on")
+    assert not dev.on[1]
+    lt.shutdown()
+    assert dev.on[1]
+
+
+def test_a_light_switched_on_by_hand_shows_on():
+    """Live Camera's switch: on by hand with 'only while taking pictures'
+    showed Off (is_on None) and the switch flipped itself back."""
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=False)
+    lt.test(True)
+    assert dev.on[1] and lt.lit is True
+    lt.test(False)
+    assert not dev.on[1] and lt.lit is False
+
+
+def test_the_close_is_logged(tmp_path, monkeypatch):
+    got = []
+    monkeypatch.setattr(L, "log", got.append)
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=False)
+    lt.shutdown()
+    assert any("closed" in m for m in got), got
+
+
+def test_the_light_page_keeps_what_the_close_does(qb, qapp):
+    from vision_station.hardware import light
+    dev = FakeController(level=0)
+    qb.station.light._opener = opener_for(dev)
+    qb.apply_light({"enabled": True, "port": "COM7", "always_on": False, "on_close": "on"})
+    dlg = qb.show_settings("light")
+    page = dlg.lightPage
+    assert page.closeOn.isChecked()
+    page.closeKeep.setChecked(True)
+    dlg._ok()
+    assert light.load(qb._settings())["on_close"] == "keep"
+    assert qb.station.light.cfg["on_close"] == "keep"

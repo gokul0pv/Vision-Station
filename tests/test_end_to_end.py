@@ -233,11 +233,16 @@ def test_a03_a_new_application_from_the_ai_reference_image(world, qapp):
     pid = _job(qb)
     p = qb.station.projects[pid]
     assert p.spec["image_source"]["mode"] == "camera"
-    assert p.spec["light_level"] in light_tuning.LEVELS
     tried = [lv for _on, lv in line.grabs]
+    assert p.spec["light_level"] in tried
     assert all(lv in tried for lv in light_tuning.LEVELS), "a level was not tried: %s" % tried
-    assert len(line.grabs) <= len(light_tuning.LEVELS) + 4, "too many pictures: %s" % tried
-    assert line.grabs[-1] == (True, p.spec["light_level"]), "not taken at the level chosen"
+    from vision_station.ui.main_window import PICK_PICTURES
+    assert len(line.grabs) <= len(light_tuning.LEVELS) + light_tuning.FINE_TRIES +         PICK_PICTURES + 4, "too many pictures: %s" % tried
+    # 12-16: the best five taken again for the person to choose from, the
+    # AI's choice first (the test's picker takes it)
+    picks = line.grabs[-PICK_PICTURES:]
+    assert picks[0] == (True, p.spec["light_level"]), "not taken at the level chosen"
+    assert len(set(picks)) == PICK_PICTURES, "the five pictures were not five settings"
     assert all(on for on, _lv in line.grabs), "a picture was taken in the dark"
     assert not line.dev.on[1], "the light was left on"
     assert qb.station.sources[pid].mode == "camera"
@@ -390,7 +395,8 @@ def test_z02_barcode_from_settings_only_checks_the_scan_and_nothing_more(world, 
 def test_z03_the_light_handed_back_when_control_is_switched_off(world, qapp):
     qb, line = world["qb"], world["line"]
     qb.apply_light(dict(qb.station.light.cfg, enabled=False))
-    assert line.dev.on[1] and line.dev.level[1] == 9, "not handed back as found"
+    # 12-16: its own brightness back, the light left off as the application had it
+    assert not line.dev.on[1] and line.dev.level[1] == 9, "not handed back as found"
 
 
 def test_z04_closed_and_started_again(world, qapp):
@@ -401,7 +407,7 @@ def test_z04_closed_and_started_again(world, qapp):
     qb.dirty.clear()
     qb.close()
     world["qb"] = None
-    assert line.dev.on[1] and line.dev.level[1] == 9, "closing did not hand the light back"
+    assert not line.dev.on[1] and line.dev.level[1] == 9, "closing did not hand the light back"
     qb = _start(world)
     assert {a["id"] for a in qb.station.applications()} >= {"line_a"}
     qb.open_application("line_a")
@@ -609,10 +615,16 @@ def test_a_white_light_the_sensor_shows_green_gives_a_colour_picture(world, fres
     """The camera left with its colour gains at 1 shows the white light as
     green. The AI reference image balances white under the lit light and
     takes a true colour picture -- never black and white."""
-    from vision_station.ui.settings_dialog import load_camera_settings
+    from vision_station.ui.settings_dialog import load_camera_settings, save_camera_settings
     line = world["line"]
     line.sensor = True
     line.gains = [1.0, 1.0, 1.0]
+    # a camera with no colour kept yet (12-16: kept gains are put back, not
+    # measured again on the board)
+    cs = load_camera_settings(fresh._settings(), 0)
+    if cs is not None:
+        cs.balance_red = cs.balance_blue = 0.0
+        save_camera_settings(fresh._settings(), 0, cs)
     try:
         app = fresh.new_application("Colour line", source="camera")
         assert app

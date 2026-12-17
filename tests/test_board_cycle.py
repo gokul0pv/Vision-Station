@@ -493,3 +493,67 @@ def test_scan_button_reads_only_when_pressed(qb, tmp_path, monkeypatch):
     qb._scan_until = _t.monotonic() - 0.1
     qb._arm_auto_scanner()
     assert not qb._auto_ready() and "No code read" in qb.barcodeBar.state.text()
+
+
+def _two_sides_no_barcode(qb, tmp_path, one_by_one=True, one_camera=True):
+    """A front and a back. one_camera: both taken by the same camera (each
+    job's camera puts its picture in its own job folder); else each job has
+    its own picture file and they can be inspected together."""
+    from vision_station.core import imio
+    qb.new_application("Board", GOOD)      # its first job: the front
+    qb.add_job("Back", GOOD)
+    qb.station.result_images.configure({"folder": str(tmp_path / "pictures"), "which": "all",
+                                        "annotated": True})
+    qb.apply_barcode({"enabled": False, "prefix": "FIC", "length": 11, "auto_run": True,
+                      "one_job_at_a_time": one_by_one})
+    qb.apply_xml({"enabled": True, "pickup_folder": str(tmp_path / "pickup"),
+                  "archive_folder": str(tmp_path / "archive"), "keep_days": 90})
+    cam = _Camera(imio.imread(GOOD))
+    for i, pid in enumerate(qb.station.sources, 1):
+        src = qb.station.sources[pid]
+        if one_camera:
+            f = tmp_path / ("Side %d" % i)
+            f.mkdir()
+            src.use_folder(str(f), consume=True, camera_feed=True)
+            src.camera_factory = lambda _i: cam
+        else:
+            src.use_files([GOOD])
+    return [j["pid"] for j in qb.station.jobs]
+
+
+def test_without_barcode_run_takes_front_then_back(qb, tmp_path):
+    """One camera, a job per side: Run took the front and the back at once
+    when barcodes were off. Run now takes one side; the next Run the other."""
+    pids = _two_sides_no_barcode(qb, tmp_path)
+    assert len(pids) == 2
+    qb.run_once()
+    _settle(qb)
+    assert set(qb.station.last) == {pids[0]}, "front and back were taken together"
+    c = qb.cycle
+    assert c is not None and c.taken == 1 and c.current()["pid"] == pids[1]
+    assert qb.boardPanel.isVisible()
+    assert "Job 2 of 2" in qb.boardPanel.next.text()
+    qb.run_once()
+    _settle(qb)
+    assert set(qb.station.last) == {pids[0], pids[1]}
+    assert qb.cycle is None and qb.last_cycle.done and qb.last_cycle.verdict() == "PASS"
+    assert not glob.glob(str(tmp_path / "pickup" / "*.xml")), "XML with no serial"
+    qb.run_once()                                # the next board starts at the front
+    _settle(qb)
+    assert qb.cycle is not None and qb.cycle.taken == 1
+
+
+def test_without_barcode_jobs_with_their_own_pictures_run_together(qb, tmp_path):
+    """Jobs that do not share a camera (files, job folders, a camera each)
+    are inspected together by one Run, as before."""
+    pids = _two_sides_no_barcode(qb, tmp_path, one_camera=False)
+    qb.run_once()
+    _settle(qb)
+    assert set(qb.station.last) == set(pids) and qb.cycle is None
+
+
+def test_without_barcode_one_job_at_a_time_off_runs_every_job(qb, tmp_path):
+    pids = _two_sides_no_barcode(qb, tmp_path, one_by_one=False)
+    qb.run_once()
+    _settle(qb)
+    assert set(qb.station.last) == set(pids) and qb.cycle is None

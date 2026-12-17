@@ -19,7 +19,9 @@ import time
 
 class BoardCycle:
     def __init__(self, code, jobs):
-        """jobs: [{"pid", "name"}] in the order the pictures are taken."""
+        """jobs: [{"pid", "name"}] in the order the pictures are taken.
+        code: the board's barcode; None when barcodes are off and Run starts
+        the board (one camera, a job per side: one side per Run)."""
         self.code = code
         self.jobs = [dict(j) for j in jobs]
         self.index = 0                 # the job waiting for its picture
@@ -33,6 +35,11 @@ class BoardCycle:
     @property
     def total(self):
         return len(self.jobs)
+
+    @property
+    def label(self):
+        """The board's name on screen: its code, or 'without barcode'."""
+        return self.code if self.code else "without barcode"
 
     @property
     def taken(self):

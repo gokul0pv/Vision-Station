@@ -269,6 +269,14 @@ def test_the_display_draws_every_pixel_at_100_percent(qapp):
     assert c._pix_scale == 1.0, "100%% zoom drew a reduced copy (%.2f)" % c._pix_scale
     c.fit()
     assert c._pix_scale < 0.6, "zooming back out kept a full-size pixmap (%.2f)" % c._pix_scale
+    # a 20 MP frame is reduced on the preview threads (ui/previews.py); a
+    # coarse sample stands in for the few ms until the averaged one lands
+    import time
+    t0 = time.perf_counter()
+    while c._detail_pending is not None and time.perf_counter() - t0 < 5:
+        qapp.processEvents()
+        time.sleep(0.005)
+    assert c._detail_pending is None, "the averaged picture never came"
     # reduced by averaging, not sampling: a 1-pixel checker becomes mid-grey,
     # where sampling picks whole rows of black or white (aliasing)
     pm = c.pix.pixmap().toImage()
@@ -643,7 +651,18 @@ def test_text_found_in_an_area_becomes_verify_text_checks(qapp, tmp_path):
     try:
         qb, ed = _editor(tmp_path)
         before = len(ed._tools())
+        # two separate tools: Find parts (AI) offers parts only, Find text (AI) text only
         panel = ed.find_parts()
+        modes = lambda: [panel.modeBox.itemData(i) for i in range(panel.modeBox.count())]
+        assert panel.windowTitle() == "Find parts (AI)" and "ocv" not in modes()
+        assert panel.mode == "inspect"
+        assert ed.find_text() is panel
+        assert panel.windowTitle() == "Find text (AI)" and modes() == ["ocv", "ocr"]
+        assert panel.mode == "ocv"
+        # Find parts (AI): parts with their text by default, or parts alone
+        assert ed.find_parts() is panel and panel.mode == "inspect"
+        assert panel.windowTitle() == "Find parts (AI)" and modes() == ["inspect", "parts"]
+        assert ed.find_text() is panel and panel.mode == "ocv"
         panel.set_mode("ocv")
         assert panel.findBtn.text() == "Find text"
         assert not panel.areaRotation.isEnabled()
@@ -703,6 +722,7 @@ def test_a_found_part_box_can_be_moved_before_it_becomes_a_check(qapp, tmp_path,
     try:
         qb, ed = _editor(tmp_path)
         panel = ed.find_parts()
+        panel.set_mode("parts")              # parts alone (the default reads their text too)
         panel.find(wait=True)
         QApplication.processEvents()
         assert panel.parts, "nothing found on the demo"

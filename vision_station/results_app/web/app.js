@@ -37,6 +37,11 @@ function poll() {
 }
 
 function render(s) {
+  if (S && S.app && (!s.app || S.app.session !== s.app.session)) {
+    clearPicture();
+    for (const k of Object.keys(drawn)) delete drawn[k];
+    lastToast = 0;
+  }
   S = s;
   // Settings > General > Appearance: light or dark, as the station's
   const th = s.theme === "dark" ? "dark" : "light";
@@ -106,17 +111,83 @@ function drawFlow(s) {
 // A new result is shown all at once: its picture, its outlines, its checks
 // and its verdict appear together when the picture has loaded. The checks
 // and outlines used to arrive first, over the previous picture.
-let picKey = "";            // the picture asked for
-let shownKey = "";          // the picture on screen, with its result
+let shownKey = "";
+let displayedImage = null;
+let pending = null;
+
+function clearPicture() {
+  pending = displayedImage = null;
+  shownKey = detailKey = "";
+  resetZoom();
+  $("frame").style.display = "none";
+  $("picture").removeAttribute("src");
+  $("overlay").replaceChildren();
+  $("empty").style.display = "block";
+  $("checks").replaceChildren();
+  $("viewTitle").textContent = "-";
+  $("viewSub").textContent = "";
+  $("scanline").classList.remove("on");
+  drawn.viewhead = drawn.checks = drawn.overlay = "";
+}
+
+// Keep the current pixels, size and overlays together until the replacement
+// can be painted. This also applies to the large JPEG fetched on zoom.
+async function decoded(url) {
+  const next = new Image();
+  next.id = "picture";
+  next.alt = "";
+  next.src = url;
+  await next.decode();
+  return next;
+}
+
+function requestPicture(show) {
+  const im = show.image;
+  const request = pending = { key: im.key, tries: 0 };
+  const retry = () => {
+    if (pending !== request) return;
+    if (++request.tries === 8) {
+      $("viewSub").textContent = displayedImage
+        ? "Picture delayed ? showing previous result" : "Waiting for picture?";
+    }
+    setTimeout(ask, request.tries < 8 ? 60 : 750);
+  };
+  const put = async (url) => {
+    if (pending !== request) return;
+    if (!url) return retry();
+    let next;
+    try { next = await decoded(url); } catch { return retry(); }
+    if (pending !== request) return;
+    pending = null;
+    next.style.opacity = im.live ? 1 : .55;
+    $("picture").replaceWith(next);
+    displayedImage = im;
+    shownKey = im.key;
+    resetZoom();
+    drawn.viewhead = "";
+    render(S);
+  };
+  function ask() {
+    if (pending !== request) return;
+    if (window.DEMO) put(im.url); else vs.picture(show.pid, im.key, put);
+  }
+  ask();
+}
+
 function drawView(show, s) {
-  const img = $("picture"), frame = $("frame");
-  if (!show) { $("viewTitle").textContent = "-"; return; }
+  const im = show && show.image;
+  if (!im && (displayedImage || pending || !show)) clearPicture();
+  if (!show) return;
   const job = s.jobs.find((j) => j.pid === show.pid) || {};
   const busy = job.state === "busy" || (s.running && !s.barcode.cycles);
-  const im = show.image;
   const ready = !im || shownKey === im.key;
   $("scanline").classList.toggle("on", !!busy || !ready);
-  if (ready && changed("viewhead", [show.name, show.verdict, show.ms, job.state, s.board && s.board.code, s.jobs.length, busy])) {
+  if (!ready) {
+    if (!pending || pending.key !== im.key) requestPicture(show);
+    return;
+  }
+  if (pending) { pending = null; drawn.viewhead = ""; }
+  if (changed("viewhead", [show.pid, show.name, show.verdict, show.ms, job.state, s.board && s.board.code, s.jobs.length, busy])) {
     const idx = s.jobs.findIndex((j) => j.pid === show.pid) + 1;
     const v = show.verdict ? `<span class="v-${show.verdict === "PASS" ? "pass" : "fail"}">${show.verdict === "PASS" ? "PASS" : "FAIL"}</span>` : "";
     $("viewTitle").innerHTML = `<b>${esc(show.name)}</b> · job ${idx} of ${s.jobs.length} ${v ? "· " + v : ""}`;
@@ -124,40 +195,16 @@ function drawView(show, s) {
       busy ? "inspecting…" : show.ms != null ? fmtMs(show.ms) : "waiting for its picture";
   }
   $("empty").style.display = im ? "none" : "block";
-  frame.style.display = im ? "block" : "none";
-  if (!im) { $("checks").innerHTML = ""; drawn.checks = ""; drawn.overlay = ""; return; }
-  if (im.key !== picKey) {
-    picKey = im.key;
-    const want = im.key, pid = show.pid, live = im.live;
-    const put = (url) => {
-      if (want !== picKey) return;                // a newer result is on its way
-      if (!url) { shownKey = want; return; }
-      const reveal = () => {
-        if (want !== picKey) return;
-        img.onload = null;
-        shownKey = want;
-        detailKey = "";
-        img.style.opacity = live ? 1 : .55;
-        // the picture changes in place: no fade, no re-tinted background
-        // (both flashed the whole page at every result)
-        if (Z.k !== 1) resetZoom();
-        if (S) render(S);                         // its outlines, checks and verdict now
-      };
-      img.onload = reveal;
-      img.src = url;
-      if (img.complete && img.naturalWidth) reveal();
-    };
-    if (window.DEMO) put(im.url); else vs.picture(pid, put);
-  }
+  $("frame").style.display = im ? "block" : "none";
+  if (!im) return;
   fit();
-  if (!ready) return;
   if (changed("overlay", [im.key, show.tools])) drawOverlay(show, im);
   if (changed("checks", [show.pid, im.key, show.tools && show.tools.map((t) => [t.id, t.status, t.text])])) drawChecks(show.tools || []);
 }
 
 function fit() {
   const st = $("stage"), fr = $("frame");
-  const im = S && S.show && S.show.image;
+  const im = displayedImage;
   if (!im) return;
   const k = Math.min(st.clientWidth / im.w, st.clientHeight / im.h);
   const w = Math.floor(im.w * k) + "px", h = Math.floor(im.h * k) + "px";
@@ -183,7 +230,7 @@ function applyZoom() {
   $("stage").classList.toggle("zoomed", Z.k > 1);
   $("zoomInfo").textContent = Z.k > 1 ? Math.round(Z.k * 100) + " %" : "";
 }
-function resetZoom() { Z.k = 1; Z.x = 0; Z.y = 0; applyZoom(); }
+function resetZoom() { detailKey = ""; Z.k = 1; Z.x = 0; Z.y = 0; applyZoom(); }
 function clampPan() {
   const fr = $("frame"), st = $("stage");
   const w = fr.offsetWidth * Z.k, h = fr.offsetHeight * Z.k;
@@ -205,7 +252,7 @@ function zoomAt(clientX, clientY, k) {
   Z.k = nk;
   if (Z.k === 1) { Z.x = 0; Z.y = 0; } else clampPan();
   applyZoom();
-  if (Z.k > 1.5) wantDetail();
+  if (Z.k > 1.5) wantDetail(); else detailKey = "";
 }
 function wantDetail() {
   const show = S && S.show;
@@ -213,9 +260,30 @@ function wantDetail() {
   const key = show.image.key;
   if (detailKey === key || shownKey !== key) return;
   detailKey = key;
-  vs.detail(show.pid, (url) => {
-    if (url && detailKey === key && shownKey === key) $("picture").src = url;
-  });
+  // made on a thread of the station's own and loaded as a file: '' while it
+  // is being made, so asked again (encoded and sent inline it froze the
+  // window for most of a second)
+  let tries = 0;
+  const current = () => detailKey === key && shownKey === key && !pending && Z.k > 1.5;
+  const ask = () => {
+    if (!current()) return;
+    vs.detail(show.pid, key, async (url) => {
+      if (!current()) return;
+      if (url) {
+        try {
+          const next = await decoded(url);
+          if (current()) {
+            next.style.opacity = $("picture").style.opacity;
+            $("picture").replaceWith(next);
+          }
+          return;
+        } catch { /* keep the preview if the detail file vanished */ }
+      }
+      if (++tries < 80) setTimeout(ask, 150);
+      else detailKey = "";
+    });
+  };
+  ask();
 }
 (function () {
   const st = $("stage");
@@ -277,8 +345,10 @@ function drawBoard(s) {
   const b = s.board, code = $("boardCode");
   const card = $("boardCard");
   card.style.display = s.barcode.on ? "" : "none";
-  const text = b ? b.code : s.last_board ? s.last_board.code : "Scan a barcode";
-  if (code.textContent !== text) { code.textContent = text; code.classList.remove("fresh"); void code.offsetWidth; code.classList.add("fresh"); }
+  const text = !s.barcode.on ? (s.running ? "Inspecting?" : "Ready")
+    : b ? b.code : s.last_board ? s.last_board.code : "Scan a barcode";
+  if (code.textContent !== text) { code.textContent = text;
+    if (s.barcode.on) { code.classList.remove("fresh"); void code.offsetWidth; code.classList.add("fresh"); } }
   code.style.color = b ? "" : "var(--faint)";
   drawLoop(s.loop, s.barcode.on);
   const btns = [];

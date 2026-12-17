@@ -230,6 +230,8 @@ PHOSPHOR = {
     "network": ("wifi-high", False), "barcode": ("barcode", False), "photo": ("image", False),
     "sparkle": ("sparkle", True), "image_process": ("magic-wand", False),
     "find_picture": ("magnifying-glass", False), "light": ("lightbulb", False),
+    "warning": ("warning-circle", False), "check_circle": ("check-circle", False),
+    "run_view": ("monitor-play", False),
 }
 # tool type -> Phosphor name; drawn in its family's colour
 PHOSPHOR_TOOLS = {
@@ -352,6 +354,76 @@ NAMES = {}
 
 def name_of(ic):
     return NAMES.get(ic.cacheKey()) if ic is not None and not ic.isNull() else None
+
+
+def set_label(label, name, size, ink_key=None, tool=False):
+    """A QLabel showing an icon that follows the theme: redrawn by
+    refresh_all() on a change of light/dark. ink_key: a theme colour name
+    ("accent", "critical_text"), or None for the theme's ink. tool: a tool
+    type's icon (tool_icon) rather than an action's."""
+    label.setProperty("vsIconLabel", [str(name), int(size), ink_key or "", bool(tool)])
+    _paint_label(label)
+
+
+def _paint_label(label):
+    spec = label.property("vsIconLabel")
+    if not spec:
+        return
+    name, size, ink_key, tool = spec
+    ink = None
+    if ink_key:
+        from vision_station.ui import theme
+        ink = theme.color(ink_key)
+    ic = tool_icon(name, ink) if tool else icon(name, ink=ink)
+    label.setPixmap(ic.pixmap(int(size), int(size)))
+
+
+def refresh_all():
+    """Every icon drawn in the theme's ink redrawn in the current one: menu
+    and toolbar actions, every button, list and tree rows, and labels bound
+    with set_label. Called by theme.apply() -- a change of light/dark used
+    to leave dark-ink icons on dark surfaces (invisible) in Settings, the
+    History page and the job editor."""
+    from PySide6.QtWidgets import (QAbstractButton, QApplication, QLabel, QListWidget,
+                                   QTreeWidget, QTreeWidgetItemIterator)
+    if QApplication.instance() is None:
+        return
+
+    def again(ic):
+        k = name_of(ic)
+        return icon(k[0], on=k[1]) if k else None
+    for w in QApplication.allWidgets():
+        for a in w.actions():
+            name = a.property("vsIcon")
+            if name:
+                a.setIcon(icon(name, on=a.property("vsIconOn") or None))
+                continue
+            ic = again(a.icon())
+            if ic is not None:
+                a.setIcon(ic)
+        if isinstance(w, QAbstractButton):
+            name = w.property("vsIcon")
+            ic = icon(name) if name and isinstance(name, str) else again(w.icon())
+            if ic is not None:
+                w.setIcon(ic)
+        elif isinstance(w, QLabel):
+            if w.property("vsIconLabel"):
+                _paint_label(w)
+        elif isinstance(w, QListWidget):
+            for i in range(w.count()):
+                it = w.item(i)
+                ic = again(it.icon())
+                if ic is not None:
+                    it.setIcon(ic)
+        elif isinstance(w, QTreeWidget):
+            it = QTreeWidgetItemIterator(w)
+            while it.value():
+                item = it.value()
+                for col in range(w.columnCount()):
+                    ic = again(item.icon(col))
+                    if ic is not None:
+                        item.setIcon(col, ic)
+                it += 1
 
 
 def tool_icon(tool_type, ink=None):

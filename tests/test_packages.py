@@ -47,10 +47,18 @@ def test_training_images_are_left_out_unless_asked(tmp_path):
     t = app / "training" / "lot_code" / "ok"
     t.mkdir(parents=True)
     shutil.copy(os.path.join(DEMO, "good.png"), str(t / "a.png"))
+    # the AI model's good pictures are teaching material too; its model is not
+    g = app / "advanced" / "good"
+    g.mkdir(parents=True)
+    shutil.copy(os.path.join(DEMO, "good.png"), str(g / "good_01.png"))
+    (app / "advanced" / "model.onnx").write_bytes(b"onnx")
     package.export_package(str(app), str(tmp_path / "a.vsp"))
     package.export_package(str(app), str(tmp_path / "b.vsp"), include_training=True)
-    assert not any("training" in n for n in zipfile.ZipFile(str(tmp_path / "a.vsp")).namelist())
-    assert any("training" in n for n in zipfile.ZipFile(str(tmp_path / "b.vsp")).namelist())
+    a = zipfile.ZipFile(str(tmp_path / "a.vsp")).namelist()
+    b = zipfile.ZipFile(str(tmp_path / "b.vsp")).namelist()
+    assert not any("training" in n or "advanced/good" in n for n in a)
+    assert "app/advanced/model.onnx" in a
+    assert any("training" in n for n in b) and "app/advanced/good/good_01.png" in b
 
 
 def test_a_program_with_only_the_package_gets_the_applications_result(pkg, tmp_path):

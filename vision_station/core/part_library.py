@@ -39,6 +39,18 @@ LIBRARY_SCORE = 0.85             # the black-part row: 0.87-0.97; round caps ~0.
 COMPLETE_SCORE = 0.85             # live, the old board: at 0.75 screw holes and cage
                                   # springs were "more of the kind"
 COMPLETE_MIN_FOUND = 2            # a kind the network saw once may be its mistake
+# ... unless it is big and detailed: a picture that size matches only its own
+# kind. 12-16, SuperFuzz: in an area drawn round a column of three R15
+# inductors (93 x 77 px) the network boxed one at 0.24 and the other two at
+# 0.08-0.10 -- the kind, seen once, was never completed, and two of the three
+# were missed at any sensitivity short of the one that also boxed holes.
+SINGLE_MIN_SIDE = 40
+SINGLE_MIN_TEXTURE = 12.0         # bare board ~3; the dim R15's grey body 14.9
+# A big picture is a sure match a little lower: the third R15 of the column
+# scored 0.84 against the middle one (the printed text sits a little
+# differently on each); the false matches of 0.75 were small (holes, springs)
+BIG_SIDE = 60
+BIG_SCORE = 0.80
 MIN_SIDE = 12               # smaller pictures match noise
 MAX_KINDS = 16              # kinds completed per search (time)
 CAP_FACTOR, CAP_MIN = 2, 4  # at most this many more of a kind than were found
@@ -227,8 +239,23 @@ def _on_board(image, area, found):
     return keep
 
 
+def _distinct(image, part):
+    """A part big and detailed enough that its picture matches only its own
+    kind: completed even when the network saw it once."""
+    from vision_station.core import part_finder as pf
+    if min(part["box"][2], part["box"][3]) < SINGLE_MIN_SIDE:
+        return False
+    tpl = pf._part_patch(image, part)
+    return tpl is not None and tpl.size > 0 and _texture(tpl) >= SINGLE_MIN_TEXTURE
+
+
 def _score_for(tpl, score):
-    return max(score, SMALL_SCORE) if min(tpl.shape[:2]) < SMALL_SIDE else score
+    side = min(tpl.shape[:2])
+    if side < SMALL_SIDE:
+        return max(score, SMALL_SCORE)
+    if side >= BIG_SIDE and _texture(tpl) >= SINGLE_MIN_TEXTURE:
+        return min(score, BIG_SCORE)
+    return score
 
 
 def extras(image, parts, rect=None, angle=0.0, cancelled=None, folder=None,
@@ -251,7 +278,7 @@ def extras(image, parts, rect=None, angle=0.0, cancelled=None, folder=None,
     for t in sorted(by_type, key=lambda t: -counts[t])[:MAX_KINDS]:
         if cancelled and cancelled():
             return out
-        if counts[t] < COMPLETE_MIN_FOUND:
+        if counts[t] < COMPLETE_MIN_FOUND and not _distinct(image, by_type[t]):
             continue
         # each look among the kind's parts: a member no earlier picture of
         # the kind matched is searched too (one R15 style's picture matched

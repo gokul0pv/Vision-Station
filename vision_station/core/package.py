@@ -80,8 +80,12 @@ def export_package(app_folder, out_path, include_training=False, include_runtime
         entries.append((full, arc.replace(os.sep, "/"), compress))
 
     for root, dirs, files in os.walk(app_folder):
+        # advanced/good: the good pictures a later teaching run learns from
+        # again (~30 MB each, up to 60) -- the line runs the model, not them
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
-                         and (include_training or d != "training"))
+                         and (include_training or not (
+                             d == "training" or
+                             (d == "good" and os.path.basename(root) == "advanced"))))
         for f in sorted(files):
             if fnmatch.fnmatch(f, "*.pyc") or f.endswith(".partial"):
                 continue

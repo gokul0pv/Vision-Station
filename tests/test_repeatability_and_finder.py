@@ -303,3 +303,32 @@ def test_a_weak_reading_again_is_not_taken_over_a_sure_one(monkeypatch):
     assert r.status == "fail"
     r = _ocv_run(monkeypatch, [_piece("R", 0.9)], merged=weak, single=_piece("R15", 0.997))
     assert r.status == "pass"
+
+
+def test_find_parts_and_text_reads_each_parts_marking_on_the_part():
+    """2026-12-15: Find parts + text read the whole area at once and lost a
+    20 MP board's small sideways print ("R15" 2 of 8). Each part's marking is
+    now read on the part itself -- a turned part upright to it -- and print on
+    the board beside a part is not the part's."""
+    import cv2
+    import numpy as np
+    from vision_station.core import part_finder as pf
+    from vision_station.tools import ocr_engine
+    if not ocr_engine.onnx_available():
+        pytest.skip("text reader not installed")
+    img = np.full((900, 1400, 3), (60, 120, 60), np.uint8)
+    # an upright part with "R15" printed along it, sideways (as on the inductors)
+    body = np.full((80, 160, 3), 150, np.uint8)
+    cv2.putText(body, "R15", (22, 58), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (30, 30, 30), 4)
+    img[300:460, 400:480] = cv2.rotate(body, cv2.ROTATE_90_CLOCKWISE)
+    # board print beside it, and a part too small to carry any
+    cv2.putText(img, "C77", (520, 400), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (230, 230, 230), 3)
+    img[700:712, 900:912] = 200
+    parts = [{"box": [400, 300, 80, 160], "type": 0, "score": 0.9},
+             {"box": [900, 700, 12, 12], "type": 0, "score": 0.9}]
+    lines = pf.read_part_text(img, parts)
+    assert [ln["text"] for ln in lines] == ["R15"], lines
+    x, y, w, h = lines[0]["box"]
+    assert 400 <= x + w / 2 <= 480 and 300 <= y + h / 2 <= 460
+    pf.attach_text(parts, lines)
+    assert [ln["text"] for ln in parts[0]["text_lines"]] == ["R15"]

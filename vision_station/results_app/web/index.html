@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Vision Result</title>
+<script>
+  // the theme from the address (results_app/app.py), before the first paint:
+  // the page used to start light and turn dark at its first poll
+  document.documentElement.dataset.theme =
+    new URLSearchParams(location.search).get("theme") === "dark" ? "dark" : "light";
+</script>
 <link rel="stylesheet" href="app.css">
 <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
 </head>

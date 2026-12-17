@@ -986,6 +986,7 @@ def forge(tmp_path, monkeypatch):
     monkeypatch.setattr(A, "forge_cmd", lambda: [sys.executable, str(w)])
     monkeypatch.setattr(A, "forge_size", lambda size=None: (
         A.FORGE_SIZES.get(str(size or "small"), "n"), 16))
+    monkeypatch.setattr(A, "forge_base", lambda letter: None)
     seen = {}
 
     def val(self, onnx, pics, fixtures, zoom, items):
@@ -1114,6 +1115,36 @@ def test_vision_forge_retrains_from_the_jobs_own_model(tmp_path, forge):
     assert run(A.Session(p, grabber(), model_size="medium"))["ok"]
     third = forge["calls"]()[2]
     assert _arg(third, "--size") == "s" and "--start" not in third
+
+
+def test_first_teaching_starts_from_the_general_parts_model(tmp_path, forge, monkeypatch):
+    base = tmp_path / "base_n.vfm"
+    base.write_bytes(b"vfm")
+    monkeypatch.setattr(A, "forge_base", lambda letter: str(base) if letter == "n" else None)
+    p = job(tmp_path)
+    assert run(A.Session(p, grabber()))["ok"]
+    first = forge["calls"]()[0]
+    assert _arg(first, "--start") == str(base)
+    assert _arg(first, "--epochs") == str(A.FORGE_EPOCHS_STARTED)
+    assert _arg(first, "--patience") == str(A.FORGE_PATIENCE)
+    # a re-teach starts from the job's own model, no more passes
+    assert run(A.Session(p, grabber()))["ok"]
+    second = forge["calls"]()[1]
+    assert _arg(second, "--start") == os.path.join(p.folder, "advanced", "model.vfm")
+    assert int(_arg(second, "--epochs")) <= A.FORGE_EPOCHS_STARTED
+    # no general model of that size: from nothing, all the passes
+    assert run(A.Session(p, grabber(), model_size="medium"))["ok"]
+    third = forge["calls"]()[2]
+    assert "--start" not in third and _arg(third, "--epochs") == str(A.FORGE_EPOCHS)
+
+
+def test_piled_up_pictures_get_fewer_moved_copies():
+    assert A.synth_per(A.N_PICTURES) == A.SYNTH_PER
+    assert A.synth_per(2 * A.N_PICTURES) == A.SYNTH_PER // 2
+    assert A.synth_per(A.MAX_GOOD) == 1
+    # the training pictures stay about a first teaching's
+    first = A.N_PICTURES * (1 + A.SYNTH_PER)
+    assert A.MAX_GOOD * (1 + A.synth_per(A.MAX_GOOD)) <= 1.6 * first
 
 
 def test_vision_forge_out_of_memory_halves_the_batch(tmp_path, forge, monkeypatch):

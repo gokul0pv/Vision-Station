@@ -476,6 +476,13 @@ class Project:
                         break
                     batch.append(t)
                 if len(batch) > 1:
+                    if getattr(self, "advanced", None) is not None:
+                        # the network's tiles first: alongside the batch they
+                        # ran ten times slower
+                        from vision_station.core import advanced
+                        first = next((t for t in batch if t.id in self.advanced.tools), None)
+                        if first is not None:
+                            advanced.prefetch(self, first, frame, _tool_ctx(first, ctx))
                     for t in batch:
                         ahead[t.id] = pool.submit(_compute, t, frame, _tool_ctx(t, ctx))
             # the board's own map at this check's place (Align's board fit)

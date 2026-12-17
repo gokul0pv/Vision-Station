@@ -409,6 +409,16 @@ class CameraPage(Page):
         g.add_row("Gain", _row(self.gainUnit, self.gain, QLabel("Auto"), self.autoGain),
                   help="Electronic brightening - adds noise; prefer exposure or light")
         self.autoWB = make_switch()
+        self.resetColour = QPushButton("Reset camera color")
+        self.resetColour.setAutoDefault(False)
+        self.resetColour.clicked.connect(self._reset_colour)
+        g.add_row("Green or pink picture", self.resetColour,
+                  help="Put a white card under the camera. Reset measures and saves the color correction.")
+        self.colourStatus = QLabel()
+        self.colourStatus.setObjectName("statusLine")
+        self.colourStatus.setWordWrap(True)
+        self.colourStatus.hide()
+        g.add_widget(self.colourStatus)
         self.wbOnce = QPushButton("Balance on white")
         self.wbOnce.setToolTip(
             "With the light on: the whitest things in view (a label, silkscreen, metal) are "
@@ -422,7 +432,7 @@ class CameraPage(Page):
         self.wbRed.setSpecialValueText("Camera's own")
         self.wbBlue = _dspin(0.0, 15.99, 2, 0.05)
         self.wbBlue.setSpecialValueText("Camera's own")
-        self.wbReset = QPushButton("Reset")
+        self.wbReset = QPushButton("Clear gains")
         self.wbReset.setToolTip("Back to the camera's own colour gains (Camera's own)")
         self.wbReset.clicked.connect(lambda: (self.wbRed.setValue(0), self.wbBlue.setValue(0)))
         g.add_row("Red gain", self.wbRed,
@@ -520,6 +530,7 @@ class CameraPage(Page):
     # ---- values <-> widgets ----------------------------------------
     def load(self, index):
         s = load_camera_settings(self.dlg.qs, index) or CameraSettings()
+        self.colourStatus.hide()
         self.show_settings(s)
         self.desc = None
         self._release()
@@ -810,41 +821,97 @@ class CameraPage(Page):
                       "restart." % (ip["stored_ip"], ip["stored_mask"]), "pass")
         return ip
 
-    def _balance_once(self):
-        """White-patch balance on what the camera sees, the light on: the
-        whitest things in view made white, and the gains put in the boxes
-        (kept with Done / Apply, set at every start)."""
-        from vision_station.hardware.camera import balance_on_white
+    def _reset_colour(self):
+        self._balance_once(save=True)
+
+    def _balance_once(self, checked=False, *, save=False):
+        """Reset uses the saved camera, without applying unrelated form edits."""
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from PySide6.QtWidgets import QProgressDialog
+        from vision_station.ui.main_window import balance_under_light
+
+        def report(text, tone):
+            self._say(text, tone)
+            self.colourStatus.setText(text)
+            theme.set_tone(self.colourStatus, tone)
+            self.colourStatus.show()
+
+        idx = self.slot.value()
+        s = load_camera_settings(self.dlg.qs, idx) or CameraSettings()
+        station = getattr(self.dlg.qb, "station", None)
+        if getattr(station, "running", False) or getattr(station, "continuous", False):
+            return report("Stop inspection before balancing the camera.", "warn")
+        if self.address.text().strip() != s.address:
+            return report("Press Connect to use the new address first.", "warn")
+        if self.handle is None or not self.handle.is_alive():
+            if not save or self.dlg.open_camera is None:
+                return report("Connect to the camera first.", "warn")
+            self._release()
+            try:
+                self.handle = self.dlg.open_camera(idx)
+            except Exception as e:
+                return report("Could not open camera. %s" % e, "warn")
         h = self.handle
-        if h is None or getattr(h, "backend", None) != "pylon":
-            self._say("Connect to the camera first.", "warn")
-            return
-        self.autoWB.setChecked(False)
-        qb = self.dlg.qb
-        lt = getattr(getattr(qb, "station", None), "light", None)
-        held = False
-        try:
+        lt = getattr(station, "light", None)
+
+        def measure():
+            deadline = time.monotonic() + 15
+            while h.backend is None and h.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if h.backend != "pylon":
+                raise RuntimeError(getattr(h, "last_error", "") or "Connect a Basler color camera.")
+
+            def grab():
+                return h.frame_after(None, settle=3, timeout_s=5)
+
             if lt is not None and lt.enabled:
                 lt.hold("balance")
-                held = True
-                lt.settle()
-            self._say("Balancing on white...")
-            QApplication.processEvents()
-            ok, msg = balance_on_white(h.call, lambda: h.frame_after(None, settle=3,
-                                                                     timeout_s=5))
-            rt = h.call(lambda pc: pc.balance_ratios() if pc else None)
+                try:
+                    ok, msg = balance_under_light(lt, h.call, grab)
+                finally:
+                    lt.release("balance")
+            else:
+                ok, msg = camera_mod.balance_on_white(h.call, grab)
+            if not ok:
+                raise RuntimeError(msg)
+            rt = h.call(lambda pc: pc.balance_ratios() if pc is not None else None)
+            if not rt:
+                raise RuntimeError("Camera color gains are unavailable.")
+            return rt
+
+        progress = QProgressDialog("Balancing camera %d on white…" % idx, None, 0, 0, self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setWindowFlag(Qt.WindowCloseButtonHint, False)
+        progress.show()
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                result = pool.submit(measure)
+                while not result.done():
+                    QApplication.processEvents()
+                    time.sleep(0.02)
+                rt = result.result()
         except Exception as e:
-            ok, msg, rt = False, str(e), None
+            if self.dlg._on_camera:
+                self.dlg._on_camera(idx, s)
+            return report("Color reset failed. %s" % e, "warn")
         finally:
-            if held:
-                lt.release("balance")
-        if ok and rt:
-            self.wbRed.setValue(round(rt["Red"], 2))
-            self.wbBlue.setValue(round(rt["Blue"], 2))
-            self._say("White balanced: red %.2f, blue %.2f - Done or Apply keeps them."
-                      % (rt["Red"], rt["Blue"]), "pass")
-        else:
-            self._say("Not balanced: %s." % msg, "warn")
+            progress.close()
+            progress.deleteLater()
+        self.autoWB.setChecked(False)
+        self._neutral = False
+        self.wbRed.setValue(rt["Red"] / rt.get("Green", 1.0))
+        self.wbBlue.setValue(rt["Blue"] / rt.get("Green", 1.0))
+        if save:
+            s.auto_white_balance = s.neutral_balance = False
+            s.balance_red, s.balance_blue = self.wbRed.value(), self.wbBlue.value()
+            if self.dlg.qs is not None:
+                save_camera_settings(self.dlg.qs, idx, s)
+            if self.dlg._on_camera:
+                self.dlg._on_camera(idx, s)
+        report("White balanced. Red %.2f, blue %.2f. %s" % (
+            self.wbRed.value(), self.wbBlue.value(),
+            "Saved for camera %d." % idx if save else "Press Apply or Done to save."), "pass")
 
     def _live(self):
         self.dlg.apply_camera()
@@ -1473,6 +1540,11 @@ class LightPage(Page):
         self.whenPicture = QRadioButton("Only while taking pictures")
         self.alwaysOn.setChecked(True)
         g.add_row("Light is on", _row(self.alwaysOn, self.whenPicture))
+        self.closeKeep = QRadioButton("Leave it as it is")
+        self.closeOn = QRadioButton("Switch it on")
+        self.closeKeep.setChecked(True)
+        g.add_row("When Vision Station closes", _row(self.closeKeep, self.closeOn),
+                  help="Leave it as it is: a light switched off stays off")
 
         self.level = _ispin(0, 255, 1, width=90)
         self.onBtn = QPushButton("Light on")
@@ -1506,6 +1578,7 @@ class LightPage(Page):
             if i >= 0:
                 self.port.setCurrentIndex(i)
             (self.alwaysOn if d.get("always_on", True) else self.whenPicture).setChecked(True)
+            (self.closeOn if d.get("on_close") == "on" else self.closeKeep).setChecked(True)
             level = int((list(d.get("brightness") or []) + [255])[0])
             if not d.get("set_brightness"):
                 # the controller's own brightness was left alone so far: show it
@@ -1536,6 +1609,7 @@ class LightPage(Page):
             port = typed
         return dict(self._kept, enabled=self.enabled.isChecked(), port=port,
                     always_on=self.alwaysOn.isChecked(), set_brightness=True,
+                    on_close="on" if self.closeOn.isChecked() else "keep",
                     brightness=[int(self.level.value())] * 4, auto=self.auto.isChecked(),
                     target="reference")
 
@@ -1560,7 +1634,8 @@ class LightPage(Page):
             self._say(lt.error, "fail")
         elif lt.ctl is not None:
             self._say("Connected on %s - light %s, brightness %s" % (
-                lt.cfg["port"], {True: "on", False: "off", None: "as it was"}[lt.is_on],
+                lt.cfg["port"], {True: "on", False: "off", None: "as it was"}[
+                    lt.lit if getattr(lt, "lit", None) is not None else lt.is_on],
                 lt.sent_level if lt.sent_level is not None else lt.level()), "pass")
         else:
             self._say("Not connected")

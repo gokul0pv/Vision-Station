@@ -929,6 +929,19 @@ class PylonCamera:
             except Exception:
                 pass
 
+    def removed(self):
+        """The camera was unplugged or lost from the network."""
+        try:
+            return self.cam is not None and bool(self.cam.IsCameraDeviceRemoved())
+        except Exception:
+            return False
+
+    def grabbing(self):
+        try:
+            return self.cam is not None and bool(self.cam.IsGrabbing())
+        except Exception:
+            return False
+
     def close(self):
         try:
             self.stop()
@@ -956,6 +969,10 @@ class CameraThread(threading.Thread):
         super().__init__(daemon=True)
         self.index = index
         self.settings = settings or CameraSettings()
+        # the camera's own settings (Settings > Camera, Live Camera); a job's
+        # exposure (frame_at_exposure) is laid over them for its picture only
+        self.base_settings = self.settings
+        self._job_ms = None            # the job exposure the camera has now, None: base
         self.prefer_pylon = prefer_pylon and PYLON_AVAILABLE
         self.alive = False
         self.backend = None            # set once we know: "pylon" | "opencv"
@@ -1019,9 +1036,14 @@ class CameraThread(threading.Thread):
                 return
             except CameraError as e:
                 self.last_error = str(e)
+                was_running = self.backend == "pylon"
+                self.alive = False
                 if self._pylon_cam is not None:
                     self._pylon_cam.close()
-                if self.address or list_devices():
+                self._service_calls()             # anyone waiting gets an answer
+                # was_running: unplugged after it ran -- it is no longer listed,
+                # and falling back would have opened a webcam instead
+                if was_running or self.address or list_devices():
                     # A Basler camera was asked for, or exists, and failed:
                     # falling back to OpenCV device N would quietly inspect
                     # some other camera -- a laptop webcam -- instead of the
@@ -1095,7 +1117,18 @@ class CameraThread(threading.Thread):
                 frame = self._pylon_cam.grab(500)
             except CameraError as e:
                 self.last_error = str(e)
+                if self._pylon_cam.removed():
+                    # Unplugged: retrying here kept the thread "alive" with no
+                    # frames for ever. Ended, the next part opens it again.
+                    raise CameraError("The camera was disconnected (%s)" % e)
                 time.sleep(0.2)
+                continue
+            if frame is None and not self._pylon_cam.grabbing():
+                # grab() returns at once when not grabbing: this loop ran
+                # ~850 000 times a second on one core
+                if self._pylon_cam.removed():
+                    raise CameraError("The camera was disconnected")
+                time.sleep(0.05)
                 continue
             if frame is not None:
                 with self._lock:
@@ -1170,15 +1203,46 @@ class CameraThread(threading.Thread):
         self.alive = False
         cap.release()
 
-    def update_settings(self, settings):
+    def update_settings(self, settings, temporary=False):
         """Safe to call from the UI thread while running -- applied on the
         camera's own thread on the next loop iteration, not here, since Pylon
-        node access from two threads at once is not guaranteed safe."""
+        node access from two threads at once is not guaranteed safe.
+        temporary: for one picture (a job's exposure, a capture sequence);
+        otherwise these become the camera's own settings."""
         with self._lock:
             self.settings = settings
+            if not temporary:
+                self.base_settings = settings
+                self._job_ms = None
             self._gen += 1
             self._settings_dirty = True
             return self._gen
+
+    def frame_at_exposure(self, ms, settle=3, timeout_s=3.0):
+        """A frame taken at this exposure (ms; None: the camera's own
+        setting), exposed after the change when there was one. A job taught
+        at its own exposure (the AI reference image) keeps it for its
+        pictures; the other jobs get the camera's setting back. The exposure
+        is changed only when it differs from what the camera has."""
+        with self._lock:
+            base = self.base_settings if self.base_settings is not None else self.settings
+            now = self._job_ms
+        want = None if ms is None else float(ms)
+        if want is not None and not base.auto_exposure                 and abs(want - float(base.exposure_ms)) < 1e-3:
+            want = None
+        if want == now:
+            return self.frame_after(None, settle, timeout_s)
+        if want is None:
+            gen = self.update_settings(base)
+        else:
+            s = base.copy()
+            s.auto_exposure = False
+            s.exposure_ms = want
+            gen = self.update_settings(s, temporary=True)
+            with self._lock:
+                self._job_ms = want
+        slow = (max(1, settle) + 1) * float(want or base.exposure_ms or 0) / 1000.0
+        return self.frame_after(gen, settle, timeout_s + slow)
 
     def _mark_applied(self, gen):
         with self._lock:
@@ -1224,7 +1288,7 @@ class CameraThread(threading.Thread):
         give the new capture the old exposure -- the kind of fault that shows up
         as an intermittent false reject rather than an error."""
         out = {}
-        base = self.settings
+        base = self.base_settings if self.base_settings is not None else self.settings
         for cap in captures:
             ms = cap.get("exposure_ms")
             if ms is not None:
@@ -1234,7 +1298,9 @@ class CameraThread(threading.Thread):
                 if cap.get("gain") is not None:
                     s.auto_gain = False
                     s.gain_db = float(cap["gain"])
-                gen = self.update_settings(s)
+                gen = self.update_settings(s, temporary=True)
+                with self._lock:
+                    self._job_ms = -1.0          # not a job's: the next job resets
                 need_new = max(1, settle)
             else:
                 gen, need_new = None, 1
@@ -1283,25 +1349,44 @@ def white_patch(img, share=0.005, min_pixels=150):
     return tuple(float(v) for v in mean), tuple(bool(v >= 245) for v in mean)
 
 
-def balance_on_white(call, grab, steps=8, tol=0.03):
-    """Colour gains set so the whitest things in view are white.
-    call(fn): fn(pylon camera) on the camera's thread; grab(): a picture
-    taken after the last change. A burnt-out colour is turned down first: its
-    true level is unknown (a white label first read B 255 / G 127 / R 247)."""
-    lo, hi = 0.1, 15.98
-    for _ in range(steps):
-        m = white_patch(grab())
-        if m is None:
-            return False, ("nothing white in view - switch the light on and put a white "
-                           "label or card under the camera")
-        (b, g, r), (cb, cg, cr) = m
-        if not (cb or cr) and abs(r - g) <= tol * g and abs(b - g) <= tol * g:
-            return True, "white balanced"
-        rt = call(lambda pc: pc.balance_ratios() if pc else None)
-        if not rt:
-            return False, "this camera cannot set its colour gains"
-        red = rt["Red"] * (0.6 if cr else g / max(r, 1.0))
-        blue = rt["Blue"] * (0.6 if cb else g / max(b, 1.0))
-        red, blue = min(hi, max(lo, red)), min(hi, max(lo, blue))
-        call(lambda pc, red=red, blue=blue: pc.set_balance_ratios(red, blue) if pc else False)
-    return True, "white balanced (close)"
+def balance_on_white(call, grab, steps=8, tol=0.03, dim=None):
+    """Verify the gains on a fresh frame. Green is the reference channel.
+
+    When green clips, reducing red and blue makes even a white card green.
+    Ask the light controller for less light, or leave the gains alone.
+    """
+    original = None
+    verified = False
+    try:
+        for attempt in range(steps + 1):
+            m = white_patch(grab())
+            if m is None:
+                return False, ("nothing white in view - switch the light on and put a white "
+                               "label or card under the camera")
+            (b, g, r), (cb, cg, cr) = m
+            if cg:
+                if attempt < steps and dim is not None and dim():
+                    continue
+                return False, "white is overexposed - reduce the light or exposure"
+            if not (cb or cr) and g > 0 and max(abs(r - g), abs(b - g)) <= tol * g:
+                verified = True
+                return True, "white balanced"
+            if attempt == steps:
+                break
+            rt = call(lambda pc: pc.balance_ratios() if pc is not None else None)
+            if not rt:
+                return False, "this camera cannot set its colour gains"
+            if original is None:
+                original = dict(rt)
+            # Fixed settings use green = 1. Account for any previous auto gain.
+            green = rt.get("Green", 1.0)
+            red = rt["Red"] / green * (0.6 if cr else g / max(r, 1.0))
+            blue = rt["Blue"] / green * (0.6 if cb else g / max(b, 1.0))
+            red, blue = (min(15.98, max(0.1, x)) for x in (red, blue))
+            if not call(lambda pc: pc is not None and pc.set_balance_ratios(red, blue)):
+                return False, "the camera did not apply the colour gains"
+        return False, "white balance did not settle - put a white card under the camera"
+    finally:
+        if original is not None and not verified:
+            call(lambda pc: pc is not None and pc.set_balance_ratios(
+                original["Red"], original["Blue"], original.get("Green", 1.0)))

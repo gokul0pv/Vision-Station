@@ -222,3 +222,74 @@ def test_opening_another_package_switches_in_this_window(qapp, tmp_path, setting
     assert closed == [1], "the old package let go of the devices before the new one opened"
     assert w.host is not first and w.host.qb.station.jobs
     w.host.close()
+
+
+@pytest.mark.parametrize("dark", [True, False])
+def test_the_window_opens_in_its_theme_not_white(qapp, settings_ini, monkeypatch, dark):
+    """VisionResult.exe opened as a white window for half a second, then the
+    page painted dark: the web view's own white, then the page's light theme
+    until its first poll set the dark one."""
+    from PySide6.QtCore import QUrlQuery
+    from vision_station.ui import theme
+    from vision_station.results_app.app import ResultWindow
+    monkeypatch.setattr(theme, "is_dark", lambda: dark)
+    w = ResultWindow(None)
+    try:
+        bg = w.view.page().backgroundColor().name().lower()
+        assert bg == ("#0d1117" if dark else "#e9edf3"), bg
+        q = QUrlQuery(w.view.url())
+        assert q.queryItemValue("theme") == ("dark" if dark else "light")
+    finally:
+        w.close()
+        w.deleteLater()
+        qapp.processEvents()
+
+
+def test_the_page_takes_its_theme_before_it_paints():
+    """index.html sets data-theme from its address in <head>, before the
+    stylesheet paints the body."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    html = open(os.path.join(here, "vision_station", "results_app", "web", "index.html"),
+                encoding="utf-8").read()
+    head = html[:html.index("</head>")]
+    assert "dataset.theme" in head and head.index("dataset.theme") < head.index("app.css")
+
+
+def test_preview_is_replaced_only_after_the_matching_jpeg_decodes(qapp, settings_ini, tmp_path):
+    """Use the real WebChannel and Chromium decoder, including a failed delivery."""
+    from vision_station.results_app.app import ResultWindow, Host
+    vsp, _folders = make_package(qapp, tmp_path)
+    w = ResultWindow(None)
+    w.host = h = Host(vsp)
+    w.show()
+
+    def wait_for(script, timeout=10):
+        end = time.monotonic() + timeout
+        answers = []
+        while time.monotonic() < end:
+            w.view.page().runJavaScript(script, answers.append)
+            for _ in range(10):
+                qapp.processEvents()
+                time.sleep(.005)
+            if any(answers):
+                return
+        pytest.fail("Page did not reach %s (%s)" % (script, answers[-2:]))
+
+    try:
+        wait_for("!!shownKey && $('picture').naturalWidth > 0")
+        wait_for("window.firstPhoto = $('picture'); window.firstKey = shownKey; true")
+        pid = h.qb.station.jobs[1]["pid"]
+        real = h.picture
+        h.picture = lambda *a, **kw: b"broken"
+        h.command("show", pid)
+        wait_for("!!pending && pending.tries >= 2")
+        wait_for("shownKey === firstKey && $('picture') === firstPhoto && firstPhoto.naturalWidth > 0")
+        h.picture = real
+        wait_for("shownKey === %s && $('picture') !== firstPhoto && $('picture').naturalWidth > 0"
+                 % json.dumps(h.picture_key(pid)))
+        assert not w.bridge.picture(pid, "stale-key")
+        assert not w.bridge.detail(pid, "stale-key")
+    finally:
+        w.close()
+        w.deleteLater()
+        qapp.processEvents()

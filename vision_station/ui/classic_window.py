@@ -343,8 +343,9 @@ class PropertySheet(QWidget):
             "An ellipse uses the same X/Y/W/H box, inscribed. Pixels outside it "
             "are neutralised so round pads, screw heads and LEDs do not drag in "
             "their square corners.<br><br>"
-            "Click a region to select it. Shift-click to add another. Drag on empty "
-            "canvas to marquee-select several. Alt-drag or Ctrl+D duplicates. "
+            "Click a region to select it. Shift-click to add another. Hold the left "
+            "button on the picture to drag it; Shift-drag on empty canvas to "
+            "marquee-select several. Alt-drag or Ctrl+D duplicates. "
             "Arrow keys nudge.")
         tips.setWordWrap(True)
         tips.setObjectName("hint")
@@ -1135,7 +1136,7 @@ class MainWindow(QMainWindow):
             "Wheel            zoom\n\n"
             "Click            select a region\n"
             "Shift + click    add to selection\n"
-            "Drag empty area  marquee select\n"
+            "Drag empty area  pan (Shift + drag: marquee)\n"
             "Alt + drag       duplicate\n"
             "Arrows           nudge 1 px  (Shift = 10 px)\n"
             "Shift while resizing keeps the aspect ratio\n\n"
@@ -1893,7 +1894,8 @@ class MainWindow(QMainWindow):
     # ----------------------------------------------------------- palette
     TOOLS = [
         ("select",       "V", "Select",         "Click a region to select it. "
-         "Shift-click to add, drag empty space to marquee."),
+         "Shift-click to add. Hold on the picture to drag it; Shift-drag empty "
+         "space to marquee."),
         ("draw_rect",    "R", "Rectangle",      "Drag on the image to draw a "
          "rectangular region."),
         ("draw_ellipse", "E", "Ellipse",        "Drag to draw a round region. "

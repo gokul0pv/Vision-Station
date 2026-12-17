@@ -25,7 +25,7 @@ button { font: inherit; border: 0; cursor: pointer; }
 .veil { position: fixed; inset: 0;
   background: radial-gradient(60vw 45vh at 85% 8%, rgba(10,89,247,.16), transparent),
               rgba(243,245,248,.55); }
-.glass { background: var(--glass); backdrop-filter: blur(30px) saturate(1.4);
+.glass { background: var(--glass);
   border: 1px solid var(--glass-line); border-radius: var(--r);
   box-shadow: 0 10px 40px rgba(20,30,60,.10), inset 0 1px 0 rgba(255,255,255,.9); }
 
@@ -104,11 +104,11 @@ button { font: inherit; border: 0; cursor: pointer; }
 .vt .v-pass { color: var(--pass); } .vt .v-fail { color: var(--fail); }
 .stage { position: relative; flex: 1; min-height: 0; border-radius: calc(var(--r) - 6px);
   overflow: hidden; background: #1b1d21; display: grid; place-items: center; }
-.frame { position: relative; transform-origin: 0 0; will-change: transform; }
+.frame { position: relative; transform-origin: 0 0; display: none; }
 .stage.zoomed { cursor: grab; }
 .stage.dragging { cursor: grabbing; }
 .zoom { position: absolute; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 4px;
-  padding: 4px; border-radius: 999px; background: rgba(20,24,31,.72); backdrop-filter: blur(12px);
+  padding: 4px; border-radius: 999px; background: rgba(20,24,31,.72);
   color: #e5e7eb; font-size: 12px; opacity: .55; transition: opacity .2s; }
 .stage:hover .zoom, .stage.zoomed .zoom { opacity: 1; }
 .zoom button { border: 0; background: transparent; color: inherit; font: inherit; font-weight: 650;

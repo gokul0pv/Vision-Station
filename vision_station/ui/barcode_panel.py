@@ -92,7 +92,8 @@ class BarcodeForm(QWidget):
                   help="An application with several jobs: a scan starts the board, each "
                        "job's picture is taken in turn (Capture or F5), with Undo for a "
                        "board placed the wrong way. The next barcode is taken only when "
-                       "every job of this board is inspected.")
+                       "every job of this board is inspected. With barcodes off, "
+                       "Run takes one job and the next Run the next job.")
         self.mode = QComboBox()
         self.mode.addItem("Manual - the operator presses the scanner", "manual")
         self.mode.addItem("Auto - the station triggers the reader", "auto")
@@ -243,7 +244,8 @@ class BarcodeForm(QWidget):
     def _update(self, *_a):
         v = self.values()
         on = v["enabled"]
-        for w in (self.prefix, self.length, self.match_case, self.auto_run, self.one_by_one,
+        # one job at a time holds without barcodes too: Run takes one job
+        for w in (self.prefix, self.length, self.match_case, self.auto_run,
                   self.mode, self.autoPort, self.readMs, self.parity,
                   self.baud, self.folder, self.trial, self.trigger, self.scanSecs):
             w.setEnabled(on)
@@ -338,7 +340,7 @@ class BarcodeBar(QFrame):
         h.setSpacing(10)
         outer.addLayout(h)
         ic = QLabel()
-        ic.setPixmap(icons.icon("barcode", ink=theme.color("accent")).pixmap(QSize(22, 22)))
+        icons.set_label(ic, "barcode", 22, ink_key="accent")
         self.icon = ic
         cap = QLabel("Barcode")
         cap.setObjectName("barcodeCaption")
@@ -358,8 +360,7 @@ class BarcodeBar(QFrame):
         # the window made narrow: the state and the rule give way, rather
         # than pushing the bar (and the Capture buttons) off the right edge
         from PySide6.QtWidgets import QSizePolicy
-        self.rule.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.rule.setMinimumWidth(0)
+        self.rule.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self.state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.state.setMinimumWidth(120)
         self.where = QToolButton()
@@ -378,9 +379,10 @@ class BarcodeBar(QFrame):
         self.gear = gear
         h.addWidget(ic)
         h.addWidget(cap)
-        h.addWidget(self.field, 3)
-        h.addWidget(self.state, 3)
-        h.addWidget(self.rule, 2)
+        self.field.setMaximumWidth(340)
+        h.addWidget(self.field, 2)
+        h.addWidget(self.state, 2)
+        h.addWidget(self.rule, 0)
         # the board under the reader was taken already: the same code once more
         self.again = QPushButton("Read again")
         self.again.setToolTip("Take the code under the scanner once more - the same board "
@@ -403,9 +405,45 @@ class BarcodeBar(QFrame):
         self.loop.setObjectName("secondary")
         self.loop.setTextFormat(Qt.RichText)
         self.loop.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        outer.addWidget(self.loop)
+        # on the bar's one row, after the state: two rows for one line of news
+        # left the strip half empty (2026-12-15 tidy Run view)
+        h.insertWidget(h.indexOf(self.rule), self.loop, 4)
         self._loop_key = None
         self.waiting("")
+
+    def two_rows(self):
+        """Laid out on two rows, for the Run view's status row (2026-12-15
+        Station layout): the code and its state above; where the board is
+        in the loop, the rule and the buttons below. On one row in the
+        middle of the status row they ran over each other."""
+        from PySide6.QtWidgets import QSizePolicy
+        outer = self.layout()
+        h = outer.itemAt(0).layout()
+        h2 = QHBoxLayout()
+        h2.setContentsMargins(0, 0, 0, 0)
+        h2.setSpacing(10)
+        for w in (self.loop, self.rule, self.where, self.scan, self.again, self.gear):
+            h.removeWidget(w)
+        h.addStretch(1)
+        self.loop.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.rule.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.rule.setMinimumWidth(40)
+        h2.addWidget(self.loop)
+        h2.addWidget(self.rule, 1)
+        h2.addWidget(self.where)
+        h2.addWidget(self.scan)
+        h2.addWidget(self.again)
+        h2.addWidget(self.gear)
+        outer.addLayout(h2)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
+        self.field.setMaximumWidth(280)
+        self.state.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.state.setMinimumWidth(0)
+        self._two_rows = True
+        if self.rule.text():
+            self.field.setToolTip(self.rule.text())
+        self.rule.hide()
 
     def show_loop(self, info):
         """info: QuickBuild.scan_loop() -- the step the board is at, in the
@@ -427,9 +465,12 @@ class BarcodeBar(QFrame):
         text = (info.get("text") or "").replace("&", "&amp;").replace("<", "&lt;")
         if tone:
             text = "<span style='color:%s'>%s</span>" % (theme.color(tone), text)
-        self.loop.setText("&nbsp;&#8250;&nbsp; ".join(parts) + "&nbsp;&nbsp;&nbsp;&mdash;&nbsp; "
-                          + text)
+        # the steps only, on the bar's one row; what is awaited is the
+        # tooltip (the state beside it says it in short) -- inline, it pushed
+        # the rule off the bar
+        self.loop.setText("&nbsp;&#8250;&nbsp; ".join(parts))
         self.loop.setToolTip(info.get("text") or "")
+        self.loop_note = text
         self.again.setVisible(bool(info.get("can_read_again")))
         btn = info.get("button")
         self.scan.setVisible(bool(btn))
@@ -467,6 +508,11 @@ class BarcodeBar(QFrame):
     def set_rule(self, cfg):
         self.rule.setText("Rule: %s" % rules.describe(cfg))
         self.rule.setToolTip(self.rule.text())
+        if getattr(self, "_two_rows", False):
+            # in the status row the rule is the code field's tooltip: shown
+            # beside the loop it was cut to "Rule: s"
+            self.field.setToolTip(self.rule.text())
+            self.rule.hide()
 
     def _say(self, text, tone):
         self.state.setText(text)
@@ -658,14 +704,18 @@ class Spinner(QWidget):
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
         self._tone = "idle"
+        self._on = False
 
     def _tick(self):
         self._angle = (self._angle + 12) % 360
         self.update()
 
     def spin(self, on, tone="idle"):
+        """on: a board is being taken. It only turns while it is on screen:
+        hidden, it kept redrawing 25 times a second for nobody."""
         self._tone = tone
-        if on and not self._timer.isActive():
+        self._on = bool(on)
+        if on and self.isVisible() and not self._timer.isActive():
             self._timer.start()
         elif not on:
             self._timer.stop()
@@ -673,7 +723,16 @@ class Spinner(QWidget):
         self.update()
 
     def spinning(self):
-        return self._timer.isActive()
+        return self._on
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self._on and not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._timer.stop()
 
     def paintEvent(self, _e):
         from PySide6.QtGui import QColor, QPainter, QPen
@@ -687,7 +746,7 @@ class Spinner(QWidget):
         pen = QPen(QColor(ink), 4)
         pen.setCapStyle(Qt.RoundCap)
         p.setPen(pen)
-        if self._timer.isActive():
+        if self._on:
             p.drawArc(r, -self._angle * 16, 100 * 16)
         else:
             p.drawArc(r, 90 * 16, -360 * 16)      # a full ring: finished
@@ -796,7 +855,7 @@ class BoardPanel(QFrame):
     def show_cycle(self, cycle, busy=False):
         """The board as it is now. busy: an inspection is running."""
         n, k = cycle.total, cycle.taken
-        self.title.setText("Board %s" % cycle.code)
+        self.title.setText("Board %s" % cycle.label)
         self.count.setText("Pictures %d / %d" % (k, n))
         self.progress.setRange(0, max(1, n))
         self.progress.setValue(k)
@@ -810,7 +869,8 @@ class BoardPanel(QFrame):
                               "REJECT  -  rejected: %s" % ", ".join(bad))
             theme.set_tone(self, tone)
             self.spinner.spin(False, tone)
-            self.count.setText("Pictures %d / %d  -  scan the next board" % (n, n))
+            self.count.setText("Pictures %d / %d  -  %s" % (
+                n, n, "scan the next board" if cycle.code else "Run for the next board"))
         elif cycle.busy:
             self.next.setText("Job %d of %d: %s  -  taking the picture and inspecting..." % (
                 cycle.index + 1, n, cycle.name_of(cycle.capturing)))

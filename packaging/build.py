@@ -90,6 +90,26 @@ def make_result_icon(path):
     del app
 
 
+def write_stamp(fresh):
+    """_internal/build_stamp.txt: when this was built, from which commit,
+    and whether the source had uncommitted changes (paths.build_stamp()).
+    The exes write it to crash.log and light.log at start."""
+    import datetime
+    try:
+        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
+                                capture_output=True, text=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--", "vision_station"],
+                               cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    except OSError:
+        commit, dirty = "", ""
+    stamp = "%s %s%s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                         commit or "nogit", "+changes" if dirty else "")
+    with open(os.path.join(fresh, "_internal", "build_stamp.txt"), "w", encoding="utf-8") as f:
+        f.write(stamp + "\n")
+    print("  stamp:       %s" % stamp)
+    return stamp
+
+
 def install(fresh, app_dir):
     """The new program files into app_dir; everything else there (projects,
     logs, anything the operator made) is left as it is. Returns the names
@@ -106,7 +126,9 @@ def install(fresh, app_dir):
             except OSError:
                 raise SystemExit("  %s is running - close it and build again (the new build "
                                  "is in %s, nothing in %s was changed)" % (exe, fresh, app_dir))
-    program = set(os.listdir(fresh))
+    # smoke() creates logs/engine-selftest.txt in the fresh build. Never
+    # install that directory over the line's logs, or ship it in the zip.
+    program = set(os.listdir(fresh)) - {"logs", "projects"}
     for name in program:
         old = os.path.join(app_dir, name)
         if os.path.isdir(old):
@@ -119,6 +141,35 @@ def install(fresh, app_dir):
         else:
             shutil.copy2(src, old)
     return sorted(n for n in os.listdir(app_dir) if n not in program)
+
+
+def smoke(app_dir):
+    """The packed program checked before it goes anywhere: the engine
+    process starts from the exe with no window code in it, and Qt Quick
+    draws (the Inspect view). Written to build/packed-smoke.log."""
+    lines, ok = [], True
+    for name, flag, want in (("VisionStation.exe", "--engine-selftest", "engine ok"),
+                             ("VisionStation.exe", "--quick-probe", "quick ok"),
+                             ("VisionResult.exe", "--result-selftest", "result ok")):
+        exe = os.path.join(app_dir, name)
+        try:
+            r = subprocess.run([exe, flag], capture_output=True, text=True, timeout=120,
+                               cwd=app_dir)
+            out = (r.stdout or "") + (r.stderr or "")
+            log = os.path.join(app_dir, "logs", "engine-selftest.txt")
+            if want not in out and flag == "--engine-selftest" and os.path.isfile(log):
+                with open(log, encoding="utf-8") as f:   # the exe has no console
+                    out += f.read()
+            good = r.returncode == 0 and want in out
+        except Exception as e:
+            out, good = str(e), False
+        ok = ok and good
+        lines.append("%s %s -> %s\n%s" % (exe, flag, "ok" if good else "FAILED", out.strip()))
+    os.makedirs(os.path.join(ROOT, "build"), exist_ok=True)
+    with open(os.path.join(ROOT, "build", "packed-smoke.log"), "w", encoding="utf-8") as f:
+        f.write("\n\n".join(lines) + "\n")
+    print("  smoke:       %s (build/packed-smoke.log)" % ("ok" if ok else "FAILED"))
+    return ok
 
 
 def main(argv=None):
@@ -159,9 +210,13 @@ def main(argv=None):
         r = subprocess.run(cmd, cwd=ROOT)
         if r.returncode:
             return r.returncode
+        write_stamp(fresh)
     with open(os.path.join(fresh, "README.txt"), "w", encoding="utf-8") as f:
         f.write(README.format(version=v))
     shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(fresh, "LICENSE.txt"))
+    # checked before it replaces the working program in dist
+    if not smoke(fresh):
+        return 2
     app_dir = os.path.join(DIST, "VisionStation")
     kept = install(fresh, app_dir)
     print("  application: %s" % os.path.join(app_dir, "VisionStation.exe"))
@@ -174,6 +229,8 @@ def main(argv=None):
         z = os.path.join(DIST, "VisionStation-%s-win64.zip" % v)
         with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for root, _dirs, files in os.walk(fresh):
+                if root == fresh:
+                    _dirs[:] = [d for d in _dirs if d not in ("logs", "projects")]
                 for name in files:
                     full = os.path.join(root, name)
                     zf.write(full, os.path.join("VisionStation", os.path.relpath(full, fresh)))

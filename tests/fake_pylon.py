@@ -153,13 +153,18 @@ class _InstantCamera:
         self._grabbing = False
 
     def IsGrabbing(self):
-        return self._grabbing
+        return self._grabbing and not self.device.removed
+
+    def IsCameraDeviceRemoved(self):
+        return self.device.removed
 
     def RetrieveResult(self, timeout, handling=None):
         if self.device.frame_period_s:
             import time
             time.sleep(self.device.frame_period_s)
         self.frames += 1
+        if self.device.removed:
+            raise RuntimeError("The camera device has been physically removed.")
         if self.raise_on_grab:
             raise RuntimeError("device disconnected")
         ok = not (self.fail_every and self.frames % self.fail_every == 0)
@@ -205,6 +210,7 @@ class _Device:
         self.shape = shape if scene is None else scene.shape[:2]
         self.fail_every = fail_every
         self.raise_on_grab = raise_on_grab
+        self.removed = False                # set True: the cable was pulled
         # `scene` is the radiance the sensor sees at ref_exposure_us. Values may
         # exceed 255: a bright LED really is many times brighter than the
         # faceplate, and that headroom is what makes reducing exposure work.

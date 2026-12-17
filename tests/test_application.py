@@ -5243,8 +5243,10 @@ def test_shift_click_adds_to_the_selection(canvas_env):
 
 
 def test_marquee_selects_several(canvas_env):
+    """Shift-drag: a plain drag on the picture pans it (16 December)."""
+    from PySide6.QtCore import Qt
     c = canvas_env
-    _drag(c, 60, 60, 460, 320)
+    _drag(c, 60, 60, 460, 320, Qt.ShiftModifier)
     assert set(c.selected_ids()) == {"a", "b"}, \
         "marquee selected %s" % c.selected_ids()
 

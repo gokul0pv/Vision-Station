@@ -95,6 +95,8 @@ LIGHT = {
     "success_bg": "rgba(40,200,64,0.12)", "success_text": "#1E7F34",
     "critical_bg": "rgba(232,64,38,0.10)", "critical_text": "#C4161C",
     "caution_bg": "rgba(237,111,33,0.13)", "caution_text": "#A15200",
+    # the verdict block: solid, white words on it
+    "success_solid": "#16833A", "critical_solid": "#C42B1C", "caution_solid": "#B35C00",
 }
 
 DARK = {
@@ -115,6 +117,8 @@ DARK = {
     "success_bg": "rgba(48,209,88,0.15)", "success_text": "#4CD964",
     "critical_bg": "rgba(255,69,58,0.16)", "critical_text": "#FF7A66",
     "caution_bg": "rgba(255,159,10,0.15)", "caution_text": "#FFB340",
+    # the verdict block: solid, white words on it
+    "success_solid": "#16833A", "critical_solid": "#C42B1C", "caution_solid": "#B35C00",
 }
 
 
@@ -219,6 +223,13 @@ QFrame#kpi QLabel#caption { color: %(text3)s; font-size: %(t_caption)spt; font-w
 QFrame#kpi QLabel#kpiValue { font-size: %(t_figure)spt; font-weight: 600; color: %(text)s; }
 QFrame#kpi[tone="pass"] QLabel#kpiValue { color: %(success_text)s; }
 QFrame#kpi[tone="fail"] QLabel#kpiValue { color: %(critical_text)s; }
+/* the Run view's figures: caption over value, no card */
+QFrame#bannerCount { background: transparent; border: 0; padding: 0 12px; }
+QFrame#bannerCount QLabel#caption { color: %(text3)s; font-size: %(t_caption)spt; font-weight: 600; }
+QFrame#bannerCount QLabel#kpiValue { font-size: 20pt; font-weight: 600; color: %(text)s; }
+QFrame#bannerCount[tone="pass"] QLabel#kpiValue { color: %(success_text)s; }
+QFrame#bannerCount[tone="fail"] QLabel#kpiValue { color: %(critical_text)s; }
+QLabel#figureNote { color: %(text3)s; font-size: %(t_small)spt; }
 
 /* ---------------------------------------------------------------- floating bars over the picture */
 QFrame#floatBar { background: %(float)s; border: 1px solid %(stroke)s; border-radius: 18px; }
@@ -230,6 +241,7 @@ QFrame#floatBar QToolBar { background: transparent; border: 0; padding: 0; spaci
 QFrame#floatBar QToolBar::separator { background: %(divider)s; height: 1px; width: 1px; margin: 4px; }
 QFrame#floatBar QLabel { color: %(text2)s; background: transparent; }
 QFrame#floatBar QLabel#floatValue { color: %(text)s; font-family: %(mono)s; }
+QFrame#floatBar QLabel#floatNote { color: %(text)s; }
 QFrame#floatBar QLabel#floatCaption { color: %(text3)s; font-size: %(t_caption)spt; font-weight: 600; }
 QFrame#floatBar QComboBox { border-radius: 10px; padding: 2px 22px 2px 8px; min-height: 16px;
                             background: transparent; border: 1px solid transparent; }
@@ -446,24 +458,52 @@ QLabel[badge="true"][tone="warn"] { background: %(caution_bg)s; color: %(caution
 
 /* ---------------------------------------------------------------- the run page */
 QWidget#runPage, QWidget#welcome, QWidget#runGrid { background: %(bg)s; }
-QFrame#verdict { background: %(layer)s; border: 1px solid %(stroke)s; border-radius: 24px; }
-QFrame#verdict[tone="pass"] { background: %(success_bg)s; border: 1px solid %(success_bg)s; }
-QFrame#verdict[tone="fail"] { background: %(critical_bg)s; border: 1px solid %(critical_bg)s; }
-QFrame#verdict[tone="warn"] { background: %(caution_bg)s; border: 1px solid %(caution_bg)s; }
+QFrame#verdict { background: %(layer)s; border: 1px solid %(stroke)s; border-radius: 16px; }
 QFrame#verdict QLabel { background: transparent; border: 0; }
-QLabel#verdictWord { font-size: %(t_verdict)spt; font-weight: 700; color: %(text2)s; }
-QFrame#verdict[tone="pass"] QLabel#verdictWord { color: %(success_text)s; }
-QFrame#verdict[tone="fail"] QLabel#verdictWord { color: %(critical_text)s; }
-QFrame#verdict[tone="warn"] QLabel#verdictWord { color: %(caution_text)s; }
-QLabel#verdictReason { font-size: %(t_callout)spt; color: %(text)s; }
+QFrame#verdictBlock { background: %(segment_bg)s; border: 0; border-top-left-radius: 15px;
+        border-bottom-left-radius: 15px; }
+QFrame#verdictBlock[tone="pass"] { background: %(success_solid)s; }
+QFrame#verdictBlock[tone="fail"] { background: %(critical_solid)s; }
+QFrame#verdictBlock[tone="warn"] { background: %(caution_solid)s; }
+QLabel#verdictWord { font-size: %(t_verdict)spt; font-weight: 700; color: %(text)s; }
+QLabel#verdictWord[tone="pass"], QLabel#verdictWord[tone="fail"], QLabel#verdictWord[tone="warn"] {
+        color: #FFFFFF; }
+QLabel#verdictSub { color: %(text2)s; font-size: %(t_small)spt; }
+QLabel#verdictSub[tone="pass"], QLabel#verdictSub[tone="fail"], QLabel#verdictSub[tone="warn"] {
+        color: rgba(255,255,255,0.88); }
+QWidget#verdictCenter { background: transparent; border-right: 1px solid %(stroke)s; }
+QLabel#verdictReason { font-size: %(t_callout)spt; color: %(text2)s; }
 QLabel#verdictMeta { color: %(text3)s; font-size: %(t_small)spt; }
 
-QFrame#tile { background: %(layer)s; border: 1px solid %(stroke)s; border-radius: 22px; }
-QFrame#tile[tone="pass"] { border: 2px solid %(pass)s; }
-QFrame#tile[tone="fail"] { border: 2px solid %(fail)s; }
-QFrame#tile[tone="warn"] { border: 2px solid %(warn)s; }
-QWidget#tileHead { background: transparent; }
+/* the failed checks, right of the pictures */
+QFrame#failedPanel { background: %(layer)s; border: 1px solid %(stroke)s; border-radius: 16px; }
+QFrame#failedPanel QLabel { background: transparent; }
+QWidget#failedHead { border-bottom: 1px solid %(stroke)s; background: transparent; }
+QLabel#failedTitle { font-weight: 600; font-size: %(t_callout)spt; }
+QLabel#failName { color: %(text)s; border-bottom: 1px solid %(divider)s; }
+QLabel#failValue { color: %(critical_text)s; font-weight: 600; border-bottom: 1px solid %(divider)s; }
+QLabel#failLimit { color: %(text3)s; border-bottom: 1px solid %(divider)s; }
+
+/* a job's picture */
+QFrame#tile { background: %(layer)s; border: 1px solid %(stroke)s; border-radius: 16px; }
+QWidget#tileHead { background: transparent; border-bottom: 1px solid %(stroke)s; }
 QLabel#tileName { font-weight: 600; font-size: %(t_callout)spt; }
+QLabel#tileEdge { border-radius: 2px; background: %(text3)s; }
+QLabel#tileEdge[tone="pass"] { background: %(pass)s; }
+QLabel#tileEdge[tone="fail"] { background: %(fail)s; }
+QLabel#tileEdge[tone="warn"] { background: %(warn)s; }
+QLabel[pill="true"] { border-radius: 8px; padding: 3px 10px; font-weight: 700; font-size: %(t_caption)spt;
+        color: #FFFFFF; background: %(text3)s; }
+QLabel[pill="true"][tone="pass"] { background: %(success_solid)s; }
+QLabel[pill="true"][tone="fail"] { background: %(critical_solid)s; }
+QLabel[pill="true"][tone="warn"] { background: %(caution_solid)s; }
+
+/* device chips on the command bar */
+QFrame#deviceChip { border: 1px solid %(stroke)s; border-radius: 10px; background: transparent; }
+QFrame#deviceChip QLabel { background: transparent; }
+QLabel#chipText { color: %(text2)s; font-size: %(t_small)spt; }
+QLabel#brand { font-weight: 600; font-size: %(t_callout)spt; padding: 0 6px 0 2px; }
+QLabel#brandApp { color: %(text3)s; padding-right: 8px; }
 
 QWidget#displayBar { background: %(layer)s; border: 0; }
 QWidget#displayBar QToolButton { padding: 3px 6px; }
@@ -529,6 +569,7 @@ QWidget#partFinder { background: %(bg)s; }
 /* ---------------------------------------------------------------- barcode */
 QFrame#barcodeBar { background: %(layer)s; border: 1px solid %(stroke)s; border-radius: 22px; }
 QFrame#barcodeBar QLabel { background: transparent; }
+QFrame#verdict QFrame#barcodeBar { background: transparent; border: 0; border-radius: 0; }
 QLabel#barcodeCaption { font-weight: 600; font-size: %(t_callout)spt; color: %(text)s; }
 QLineEdit#barcodeField { font-family: %(mono)s; font-size: %(t_callout)spt; padding: 5px 10px;
                          border: 1.5px solid %(stroke_strong)s; border-radius: 14px; background: %(bg)s; }

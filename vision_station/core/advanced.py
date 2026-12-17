@@ -55,6 +55,7 @@ KINDS = {"presence": "part", "ocv": "text", "ocr": "text"}
 CLASSES = ["part", "text"]
 N_PICTURES = 16             # camera pictures; each is also a good example of every check
 SYNTH_PER = 4               # positions each picture is also shown at, for training only
+                            # (fewer once the good pictures pile up: synth_per)
 SHIFT = 0.06                # up to this share of the picture, either way, the board is put
 TURN = 4.0                  # up to this many degrees turned
 LIGHT_STEPS = (0.0, -0.08, 0.08, -0.04, 0.04)   # the light, around the job's level
@@ -120,6 +121,31 @@ FORGE_IMGSZ = 640           # the 1280 px tiles at half size: the network sees z
 FORGE_SIZES = {"small": "n", "medium": "s", "large": "m", "xlarge": "l"}
 FORGE_BATCH = {"n": 16, "s": 8, "m": 4, "l": 2}     # tiles per step on an 8 GB card
 FORGE_EPOCHS = 40
+# A teaching run starts from Vision on Rust's own general parts model (taught
+# on thousands of board pictures; licence-free) when the job has no model of
+# its own yet, as pretrained detectors (RF-DETR, YOLOX, ViDi) are fine-tuned:
+# the network already knows parts and needs a few passes instead of 40 from
+# nothing. Only its class outputs start fresh (it knows "part", not "text").
+FORGE_BASE = {"n": "base_n.vfm"}
+FORGE_EPOCHS_STARTED = 12   # passes from the general model
+FORGE_PATIENCE = 4          # stop when the test score has not improved for this many
+
+
+def synth_per(n_real):
+    """Moved copies of each picture: SYNTH_PER for a first teaching, fewer
+    once good pictures pile up across teachings -- the real pictures already
+    hold the positions, and the training pictures stay about as many as a
+    first teaching's instead of growing with every round."""
+    if n_real <= N_PICTURES:
+        return SYNTH_PER
+    return max(1, int(round(SYNTH_PER * N_PICTURES / float(n_real))))
+
+
+def forge_base(letter):
+    """The general model a network of this size starts from, or None."""
+    name = FORGE_BASE.get(letter)
+    p = paths.model("forge", name) if name else None
+    return p if p and os.path.isfile(p) else None
 
 
 def forge_exe():
@@ -601,16 +627,25 @@ class Detector:
 
 def warm(projects):
     """Each job's network loaded onto the graphics card and run once, in the
-    background: the first run after opening paid 3 s for it."""
+    background: the first run after opening paid 3 s for it. The thread's
+    `nets_ready` is set once every job's network is built -- building one
+    holds Python for up to 1.5 s, freezing the window; what follows (each
+    job inspected once) does not, and goes on behind the open window."""
+    nets_ready = threading.Event()
+
     def work():
         from vision_station.tools import count
+        try:
+            for p in projects:
+                det = getattr(p, "advanced", None)
+                if det is not None:
+                    try:
+                        det.detect_tile(np.zeros((det.src, det.src, 3), np.uint8), 0, 0)
+                    except Exception:
+                        pass
+        finally:
+            nets_ready.set()
         for p in projects:
-            det = getattr(p, "advanced", None)
-            if det is not None:
-                try:
-                    det.detect_tile(np.zeros((det.src, det.src, 3), np.uint8), 0, 0)
-                except Exception:
-                    pass
             # (a job without its own network skipped the rest: nothing was
             # warmed and the first part took 12-51 s on the line)
             # every check run once on the job's own teach picture, as the
@@ -624,7 +659,10 @@ def warm(projects):
                 except Exception:
                     pass
             count.release_pictures()
-    threading.Thread(target=work, name="advanced-warm-up", daemon=True).start()
+    t = threading.Thread(target=work, name="advanced-warm-up", daemon=True)
+    t.nets_ready = nets_ready
+    t.start()
+    return t                      # Station.warming() watches t.nets_ready
 
 
 def load(folder, spec):
@@ -656,6 +694,41 @@ def leeway(type_name, params, region):
     return max(8.0, 0.15 * max(region[2], region[3]))
 
 
+def _run_plan(det, frame, ctx):
+    """Every learned check's region, where the current fixture puts it: their
+    tiles planned once for the whole run."""
+    share = ctx.share
+    plan = share.get("_advanced_plan")
+    if plan is None:
+        regs = {}
+        for t in (getattr(ctx, "tools", None) or {}).values():
+            if t.id in det.tools and t.type_name in KINDS and t.enabled and t.p.get("ai", True):
+                rg = region_in(t, ctx)
+                if rg is not None:
+                    regs[t.id] = rg
+        plan = det.plan(regs, frame.shape[1], frame.shape[0])
+        share["_advanced_plan"] = plan
+    return plan
+
+
+def prefetch(project, tool, frame, ctx):
+    """The run's network tiles found now, before the text checks start side by
+    side: run while those used every core, a 26 ms tile took 250 ms (line job:
+    1.2 s of a 1.4 s run). apply() then reads them from the run's cache."""
+    det = getattr(project, "advanced", None)
+    if det is None or frame is None or tool.id not in det.tools or             "_advanced_plan" in ctx.share:
+        return
+    try:
+        plan = _run_plan(det, frame, ctx)
+        cache = ctx.share.setdefault("_advanced_tiles", {})
+        for tx, ty in sorted(set(plan.values())):
+            k = (id(frame), tx, ty)
+            if k not in cache:
+                cache[k] = det.detect_tile(frame, tx, ty)
+    except Exception:
+        pass                          # apply() finds them itself, and reports
+
+
 def apply(project, tool, r, frame, ctx):
     """A learned check's result, confirmed by the network: it passes only when
     the network also finds its part or text where Align puts it. Returns r,
@@ -670,18 +743,7 @@ def apply(project, tool, r, frame, ctx):
         return r
     share = ctx.share
     cache = share.setdefault("_advanced_tiles", {})
-    plan = share.get("_advanced_plan")
-    if plan is None:
-        # every learned check's region, where the current fixture puts it:
-        # their tiles planned once for the whole run
-        regs = {}
-        for t in (getattr(ctx, "tools", None) or {}).values():
-            if t.id in det.tools and t.type_name in KINDS and t.enabled and t.p.get("ai", True):
-                rg = region_in(t, ctx)
-                if rg is not None:
-                    regs[t.id] = rg
-        plan = det.plan(regs, frame.shape[1], frame.shape[0])
-        share["_advanced_plan"] = plan
+    plan = _run_plan(det, frame, ctx)
     pad = leeway(tool.type_name, tool.p, region)
     try:
         conf, box = det.find(frame, region, det.tools[tool.id], cache, tile=plan.get(tool.id),
@@ -903,7 +965,7 @@ class Session:
         items, skip = learnable(self.project.spec)
         if not items:
             raise ValueError("This job has no part or text checks to learn. Mark the parts "
-                             "and text to inspect first (Find parts / text), then Run.")
+                             "and text to inspect first (Find parts (AI) / Find text (AI)), then Run.")
         free = shutil.disk_usage(self.folder).free
         if free < 2 * 1024 ** 3:
             raise OSError("Only %.1f GB free on the disk; training needs about 2 GB."
@@ -1076,12 +1138,13 @@ class Session:
                 os.makedirs(os.path.join(ds, sub, sp), exist_ok=True)
         rng = np.random.default_rng(0)
         usable = [p for p in pics if p in fixtures]
-        pose_list = poses((len(usable) + 1) * SYNTH_PER, rng)
+        per = synth_per(len(usable))
+        pose_list = poses((len(usable) + 1) * per, rng)
         n = {"train": 0, "val": 0}
         sources = [(self.project.reference, None, "ref")] + [(None, p, "pic%02d" % i)
                                                             for i, p in enumerate(usable)]
         # the held-back picture has no copies
-        total = (len(sources) - 1) * (1 + SYNTH_PER) + 1
+        total = (len(sources) - 1) * (1 + per) + 1
         done = 0
         t0 = time.time()
 
@@ -1108,9 +1171,9 @@ class Session:
                 n[split] += write_tiles(img, boxes, zoom, os.path.join(ds, "images", split),
                                         os.path.join(ds, "labels", split), stem, rng, pool=pool)
                 done += 1
-                for j in range(SYNTH_PER if split == "train" else 0):
+                for j in range(per if split == "train" else 0):
                     self._check()
-                    v, A = variant(img, rng, pose_list[(k * SYNTH_PER + j) % len(pose_list)])
+                    v, A = variant(img, rng, pose_list[(k * per + j) % len(pose_list)])
                     vb = move_boxes(boxes, A, img.shape[1], img.shape[0])
                     n["train"] += write_tiles(v, vb, zoom, os.path.join(ds, "images", "train"),
                                               os.path.join(ds, "labels", "train"),
@@ -1164,14 +1227,22 @@ class Session:
         batches = max(1, int(np.ceil(self.tiles["train"] / float(batch))))
         epochs = self._epochs_for(batches)
         warm = self._warm_start(base)
+        patience = None
         if warm:
-            epochs = max(12, int(round(0.5 * epochs)))
+            # the job's own model knows this board better than the general one
+            epochs = FORGE_EPOCHS_STARTED
+            patience = FORGE_PATIENCE
             self._set(detail="starting from this job's last model")
+        elif not self.epochs and forge_base(letter):
+            warm = forge_base(letter)
+            epochs = FORGE_EPOCHS_STARTED
+            patience = FORGE_PATIENCE
+            self._set(detail="starting from the general parts model")
         for attempt in range(3):
             self._check()
             out = os.path.join(self.new, "runs")
             shutil.rmtree(out, ignore_errors=True)
-            got = self._train_once(data, out, base, epochs, batch, warm)
+            got = self._train_once(data, out, base, epochs, batch, warm, patience)
             if got.get("oom") and batch > 1:
                 batch = max(1, batch // 2)           # too big for this card: smaller steps
                 self._set(detail="graphics memory full - trying again with smaller batches")
@@ -1181,14 +1252,19 @@ class Session:
             return got["onnx"], got.get("metrics") or {}
         raise RuntimeError("Training stopped: the graphics card has too little memory.")
 
-    def _train_once(self, data, out, base, epochs, batch, warm=None):
+    def _train_once(self, data, out, base, epochs, batch, warm=None, patience=None):
         os.makedirs(out, exist_ok=True)
         err_path = os.path.join(self.new, "worker_stderr.txt")
+        # --reg_max 0: the box head every model so far was taught with (a
+        # warm start takes its starting model's head anyway)
         cmd = list(self.forge) + [
             "train", "--data", data, "--out", out, "--size", base.split("-")[-1],
-            "--imgsz", str(self.net_imgsz), "--epochs", str(epochs), "--batch", str(batch)]
+            "--imgsz", str(self.net_imgsz), "--epochs", str(epochs), "--batch", str(batch),
+            "--reg_max", "0"]
         if warm:
             cmd += ["--start", warm]
+        if patience:
+            cmd += ["--patience", str(patience)]
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         for k in ("PYTHONPATH", "PYTHONHOME", "VS_DEVICE"):
             env.pop(k, None)

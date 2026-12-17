@@ -20,12 +20,43 @@ def base_folder():
     return os.path.join(root, "apps")
 
 
-def package_id(path):
+def _hash_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()[:16]
+
+
+def package_id(path):
+    """The package's contents' id. Remembered by its path, size and time:
+    hashing a 1 GB package took 4 s of every start (more with the disk
+    cold) before the window appeared. A new export has another time and
+    size, and is hashed."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return _hash_file(path)                 # raises as it always did
+    key = "%s|%d|%d" % (os.path.normcase(os.path.abspath(path)), st.st_size, st.st_mtime_ns)
+    index = os.path.join(base_folder(), "ids.json")
+    try:
+        with open(index, encoding="utf-8") as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+    if isinstance(known.get(key), str):
+        return known[key]
+    pid = _hash_file(path)
+    known = {k: v for k, v in known.items()
+             if not k.startswith(key.rsplit("|", 2)[0] + "|")}   # this path's older exports
+    known[key] = pid
+    try:
+        from vision_station.core import atomic
+        os.makedirs(os.path.dirname(index), exist_ok=True)
+        atomic.write_json(index, known)
+    except OSError:
+        pass                                    # hashed again next time, that is all
+    return pid
 
 
 def unpack(path):

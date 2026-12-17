@@ -22,7 +22,7 @@ import os
 import sys
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QPropertyAnimation,
-                            QRect, Qt, QTimer, QVariantAnimation)
+                            QRect, Qt, QTimer, QVariantAnimation, Slot)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QGraphicsOpacityEffect,
                                QMenu, QStackedWidget, QTabWidget, QWidget)
 
@@ -145,14 +145,18 @@ class _Motion(QObject):
     """Watches the application: stacks, tabs and document areas get a fade
     on every switch; windows fade in; lists scroll smoothly."""
 
+    @Slot(int)
+    def _page_changed(self, index):
+        stack = self.sender()
+        if stack is not None:
+            fade_in(stack.currentWidget())
+
     def eventFilter(self, obj, ev):
         et = ev.type()
         if et == QEvent.Polish and isinstance(obj, QWidget) and not obj.property("_vsMotion"):
             obj.setProperty("_vsMotion", True)
-            if isinstance(obj, QStackedWidget):
-                obj.currentChanged.connect(lambda _i, s=obj: fade_in(s.currentWidget()))
-            elif isinstance(obj, QTabWidget):
-                obj.currentChanged.connect(lambda _i, s=obj: fade_in(s.currentWidget()))
+            if isinstance(obj, (QStackedWidget, QTabWidget)):
+                obj.currentChanged.connect(self._page_changed)
             # documents (QMdiArea) are not faded: every click into one
             # activates it, and the whole picture view faded again each time
             elif isinstance(obj, QAbstractItemView):

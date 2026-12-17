@@ -27,7 +27,7 @@ def tree(src, dest, skip=("__pycache__", "results", "dataset")):
     for root, dirs, files in os.walk(src):
         dirs[:] = [d for d in dirs if d not in skip]
         for f in files:
-            if f.endswith((".pyc", ".partial")) or f in NOT_SHIPPED:
+            if f.endswith((".pyc", ".partial", ".bak")) or f in NOT_SHIPPED:
                 continue
             rel = os.path.relpath(root, src)
             out.append((os.path.join(root, f), os.path.normpath(os.path.join(dest, rel))))
@@ -50,6 +50,10 @@ for f in glob.glob(os.path.join(ROOT, "vision_station", "**", "*.py"), recursive
                                               "vision_station/results_app")):
         datas.append((f, rel))
 
+# the operator's Inspect view on Qt Quick (vision_station/ui/inspect/qml)
+datas += tree(os.path.join(ROOT, "vision_station", "ui", "inspect", "qml"),
+              os.path.join("vision_station", "ui", "inspect", "qml"))
+
 # the result program's page (HTML, CSS, JavaScript)
 datas += tree(os.path.join(ROOT, "vision_station", "results_app", "web"),
               os.path.join("vision_station", "results_app", "web"))
@@ -67,8 +71,8 @@ excludes = [
     "PyQt5", "PyQt6",
     "pytest", "PyInstaller",
     "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick",
-    "PySide6.QtWebChannel", "PySide6.QtPdf", "PySide6.QtPdfWidgets", "PySide6.QtQuick",
-    "PySide6.QtQml", "PySide6.Qt3DCore", "PySide6.QtMultimedia", "PySide6.QtCharts",
+    "PySide6.QtWebChannel", "PySide6.QtPdf", "PySide6.QtPdfWidgets",
+    "PySide6.Qt3DCore", "PySide6.QtMultimedia", "PySide6.QtCharts",
     "PySide6.QtDataVisualization", "PySide6.QtSql", "PySide6.QtTest",
 ]
 
@@ -83,7 +87,13 @@ a = Analysis(
                    "serial", "serial.tools.list_ports",
                    "vision_station.hardware.auto_scanner",
                    # result pictures saved as AVIF (core/imio.py): Pillow's codec
-                   "PIL.Image", "PIL.AvifImagePlugin", "PIL._avif"],
+                   "PIL.Image", "PIL.AvifImagePlugin", "PIL._avif",
+                   # the Inspect view (made late, ui/inspect): Qt Quick, its
+                   # Shapes module (Stage.qml) and the engine process
+                   "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtQuickWidgets",
+                   "vision_station.ui.inspect.view", "vision_station.ui.inspect.models",
+                   "vision_station.ui.inspect.images", "vision_station.ui.inspect.backend",
+                   "vision_station.engine.host", "vision_station.engine.client"],
     excludes=excludes,
     noarchive=False,
 )

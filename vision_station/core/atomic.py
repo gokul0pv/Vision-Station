@@ -9,10 +9,12 @@ one is there afterwards, never a piece of one.
 """
 import json
 import os
+import threading
 
 
 def write_text(path, text, encoding="utf-8"):
-    tmp = "%s.%d.tmp" % (path, os.getpid())
+    # per thread: two threads saving one file must not share the half-written one
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
     try:
         with open(tmp, "w", encoding=encoding) as f:
             f.write(text)
