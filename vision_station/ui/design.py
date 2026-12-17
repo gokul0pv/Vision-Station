@@ -18,12 +18,12 @@ For a quick experiment without touching Python, put Qt stylesheet rules in a
 file called ui_custom.qss beside this one: it is applied after everything here,
 so its rules win. Delete the file to go back.
 
-The look is "Fluid" -- the same design language as Vision Glass: a soft
-grey page with large, well-rounded white cards on it, one strong blue,
-filled controls instead of outlined ones, selections tinted with the blue,
-and motion that eases in rather than snapping (ui/motion.py: windows and
-pages fade in, the view switch slides, switches spring). Results keep their
-green / red / orange.
+The look is "Line console" (chosen 2026-12-17; before it "Fluid"): blue-slate
+surfaces, one cyan accent, compact 5/8/10 px corners, and a 4 px strip in the
+result's colour on the left of every card that carries a result. The same
+palettes reach the Qt Quick Run View (ui/inspect/view.py tokens) and the
+Vision Result page (web_tokens), so every screen matches. Results keep their
+green / red / amber.
 
 The font: Apple's SF Pro is licensed for Apple platforms only and may not be
 shipped inside a Windows program, so the application ships Inter (SIL Open
@@ -64,71 +64,89 @@ TYPE = {
 # are marker colours (dots, outlines on the picture); as text the palettes'
 # success_text / critical_text / caution_text are used, which read on their
 # background.
-STATUS = {"pass": "#28C840", "fail": "#FF3B30", "warn": "#FF9F0A", "idle": "#8E8E93"}
+STATUS = {"pass": "#2FD46B", "fail": "#FF4D4F", "warn": "#FFB020", "idle": "#6F8597"}
 
+# "Line console" (the user's pick, 12-17; docs/superpowers/specs/
+# 2026-12-17-line-console-mockup.html ?dir=b): blue-slate surfaces, a cyan
+# accent, a 4 px state strip on every card that carries a result. The Run
+# View (ui/inspect/view.py tokens) and Vision Result (web_tokens) read
+# these same palettes -- nothing else in the application holds colours.
 LIGHT = {
     # surfaces, back to front
-    "bg": "#F1F3F5",              # the page: window chrome, toolbar, status bar, dialogs
-    "bg_alt": "#ECEEF1",          # content wells: behind the run page's cards
-    "sidebar": "#F1F3F5",         # source lists on the left
+    "bg": "#E9EFF4",              # the page: window chrome, toolbar, status bar, dialogs
+    "bg_alt": "#E1E8EE",          # content wells: behind the run page's cards
+    "sidebar": "#E9EFF4",         # source lists on the left
     "layer": "#FFFFFF",           # cards, lists, tables, grouped sections
-    "layer_alt": "#F7F8FA",       # alternate table rows
+    "layer_alt": "#F4F7FA",       # alternate table rows
     "flyout": "#FFFFFF",          # menus, popups
-    "float": "rgba(255,255,255,0.93)",   # floating toolbars over the picture
-    "canvas": "#101216",          # behind the image
-    # controls: filled, not outlined -- a tint that reads on grey and on white
-    "control": "rgba(0,0,0,0.05)", "control_hover": "rgba(0,0,0,0.08)",
-    "control_pressed": "rgba(0,0,0,0.12)", "control_disabled": "rgba(0,0,0,0.03)",
-    "subtle_hover": "rgba(0,0,0,0.05)", "subtle_pressed": "rgba(0,0,0,0.09)",
-    "selected": "rgba(10,89,247,0.10)", "segment_bg": "rgba(0,0,0,0.06)",
+    "float": "rgba(255,255,255,0.94)",   # floating toolbars over the picture
+    "canvas": "#07090C",          # behind the image
+    # controls: filled, not outlined
+    "control": "rgba(14,26,36,0.06)", "control_hover": "rgba(14,26,36,0.09)",
+    "control_pressed": "rgba(14,26,36,0.13)", "control_disabled": "rgba(14,26,36,0.03)",
+    "subtle_hover": "rgba(14,26,36,0.05)", "subtle_pressed": "rgba(14,26,36,0.09)",
+    "selected": "rgba(9,115,168,0.12)", "segment_bg": "rgba(14,26,36,0.07)",
     # lines
-    "stroke": "#E6E8EB", "stroke_strong": "#D3D7DC", "divider": "#E6E8EB",
-    "input_bottom": "#BFC4CA",
+    "stroke": "#C9D6E2", "stroke_strong": "#AFC0CF", "divider": "#D6E0E9",
+    "input_bottom": "#9DB0C1",
     # text
-    "text": "#1A1A1A", "text2": "#5C5C5C", "text3": "#737373", "text_disabled": "#B0B0B0",
+    "text": "#0E1A24", "text2": "#3E5366", "text3": "#5C7083", "text_disabled": "#A3B3C1",
     # accent
-    "accent": "#0A59F7", "accent_hover": "#2B6EF8", "accent_pressed": "#0847C6",
-    "on_accent": "#FFFFFF", "accent_subtle": "rgba(10,89,247,0.10)", "accent_text": "#0A59F7",
-    "ink": "#333333",             # icon strokes
-    "tooltip": "#FFFFFF", "scroll": "rgba(0,0,0,0.22)", "scroll_hover": "rgba(0,0,0,0.40)",
+    "accent": "#0973A8", "accent_hover": "#0B82BE", "accent_pressed": "#075D88",
+    "on_accent": "#FFFFFF", "accent_subtle": "rgba(9,115,168,0.12)", "accent_text": "#0A6FA1",
+    "ink": "#2A3C4C",             # icon strokes
+    "tooltip": "#FFFFFF", "scroll": "rgba(14,26,36,0.25)", "scroll_hover": "rgba(14,26,36,0.42)",
     # status surfaces
-    "success_bg": "rgba(40,200,64,0.12)", "success_text": "#1E7F34",
-    "critical_bg": "rgba(232,64,38,0.10)", "critical_text": "#C4161C",
-    "caution_bg": "rgba(237,111,33,0.13)", "caution_text": "#A15200",
+    "success_bg": "rgba(47,212,107,0.14)", "success_text": "#167A3C",
+    "critical_bg": "rgba(255,77,79,0.12)", "critical_text": "#C0262A",
+    "caution_bg": "rgba(255,176,32,0.16)", "caution_text": "#8A5700",
     # the verdict block: solid, white words on it
     "success_solid": "#16833A", "critical_solid": "#C42B1C", "caution_solid": "#B35C00",
+    "strip": "4px",               # the state strip on a result card
 }
 
 DARK = {
-    "bg": "#121316", "bg_alt": "#0C0D0F", "sidebar": "#121316",
-    "layer": "#1C1D20", "layer_alt": "#212226", "flyout": "#232428",
-    "float": "rgba(30,31,35,0.94)", "canvas": "#07080A",
-    "control": "rgba(255,255,255,0.08)", "control_hover": "rgba(255,255,255,0.12)",
-    "control_pressed": "rgba(255,255,255,0.16)", "control_disabled": "rgba(255,255,255,0.04)",
-    "subtle_hover": "rgba(255,255,255,0.07)", "subtle_pressed": "rgba(255,255,255,0.11)",
-    "selected": "rgba(49,122,247,0.22)", "segment_bg": "rgba(255,255,255,0.08)",
-    "stroke": "#2A2B2F", "stroke_strong": "#3B3D42", "divider": "#26272B",
-    "input_bottom": "#56585E",
-    "text": "#EDEDEE", "text2": "#B4B4B8", "text3": "#8E8E93", "text_disabled": "#55565A",
-    "accent": "#317AF7", "accent_hover": "#4A8BFF", "accent_pressed": "#2563D6",
-    "on_accent": "#FFFFFF", "accent_subtle": "rgba(49,122,247,0.22)", "accent_text": "#7AA7FF",
-    "ink": "#DADADC",
-    "tooltip": "#2A2B2F", "scroll": "rgba(255,255,255,0.26)", "scroll_hover": "rgba(255,255,255,0.45)",
-    "success_bg": "rgba(48,209,88,0.15)", "success_text": "#4CD964",
-    "critical_bg": "rgba(255,69,58,0.16)", "critical_text": "#FF7A66",
-    "caution_bg": "rgba(255,159,10,0.15)", "caution_text": "#FFB340",
+    "bg": "#0D1822", "bg_alt": "#0A131B", "sidebar": "#0D1822",
+    "layer": "#12212E", "layer_alt": "#152635", "flyout": "#182B3A",
+    "float": "rgba(18,33,46,0.94)", "canvas": "#07090C",
+    "control": "#182B3A", "control_hover": "#1E3446",
+    "control_pressed": "#243D52", "control_disabled": "rgba(255,255,255,0.04)",
+    "subtle_hover": "rgba(255,255,255,0.06)", "subtle_pressed": "rgba(255,255,255,0.10)",
+    "selected": "rgba(34,166,224,0.22)", "segment_bg": "#182B3A",
+    "stroke": "#22394C", "stroke_strong": "#2D4A61", "divider": "#1C3142",
+    "input_bottom": "#3E5A72",
+    "text": "#E8F0F7", "text2": "#A6B8C8", "text3": "#6F8597", "text_disabled": "#4A6073",
+    "accent": "#22A6E0", "accent_hover": "#3DB4EA", "accent_pressed": "#1A8DC0",
+    "on_accent": "#04121C", "accent_subtle": "rgba(34,166,224,0.18)", "accent_text": "#5CC3F0",
+    "ink": "#C9D8E5",
+    "tooltip": "#182B3A", "scroll": "rgba(255,255,255,0.22)", "scroll_hover": "rgba(255,255,255,0.40)",
+    "success_bg": "rgba(47,212,107,0.14)", "success_text": "#5BE58C",
+    "critical_bg": "rgba(255,77,79,0.16)", "critical_text": "#FF7B7C",
+    "caution_bg": "rgba(255,176,32,0.15)", "caution_text": "#FFC757",
     # the verdict block: solid, white words on it
     "success_solid": "#16833A", "critical_solid": "#C42B1C", "caution_solid": "#B35C00",
+    "strip": "4px",
 }
+
+
+def contrast(fg, bg):
+    """WCAG contrast ratio of two '#RRGGBB' colours (1.0 to 21.0)."""
+    def lum(h):
+        h = h.lstrip("#")
+        c = [int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    a, b = lum(fg), lum(bg)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
 
 
 # =====================================================================
 # 3. METRICS (pixels)
 # =====================================================================
 METRICS = {
-    "r_control": 10,      # buttons, fields, menus' rows
-    "r_card": 16,         # cards, grouped sections, lists
-    "r_large": 22,        # the verdict, popups, floating toolbars
+    "r_control": 5,       # buttons, fields, menus' rows
+    "r_card": 8,          # cards, grouped sections, lists
+    "r_large": 10,        # the verdict, popups, floating toolbars
     "pad_control": "4px 11px",
     "pad_button": "4px 16px",
     "control_min_h": 20,
