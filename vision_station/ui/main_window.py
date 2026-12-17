@@ -4646,6 +4646,7 @@ class JobTile(QFrame):
         super().__init__()
         self.setObjectName("tile")
         self.setProperty("tone", "idle")
+        self.setProperty("strip", True)         # the verdict on the left edge (design.py)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(1, 1, 1, 1)
         lay.setSpacing(0)
@@ -4660,6 +4661,7 @@ class JobTile(QFrame):
         self.edge.setObjectName("tileEdge")
         self.edge.setProperty("tone", "idle")
         self.edge.setFixedSize(4, 18)
+        self.edge.hide()                        # the tile's own strip shows it now
         self.name = QLabel(name)
         self.name.setObjectName("tileName")
         self.status = QLabel("Not run yet")

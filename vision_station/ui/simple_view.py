@@ -271,6 +271,7 @@ class VerdictBanner(QFrame):
         super().__init__()
         self.setObjectName("verdict")
         self.setProperty("tone", "idle")
+        self.setProperty("strip", True)         # the result's colour on the left edge
         self.setAttribute(Qt.WA_StyledBackground, True)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
