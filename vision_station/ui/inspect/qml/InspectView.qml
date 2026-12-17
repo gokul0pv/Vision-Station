@@ -32,7 +32,25 @@ Rectangle {
             id: photos
             anchors { left: parent.left; top: parent.top; bottom: parent.bottom; right: column.left }
             spacing: 3
-            columns: Math.max(1, Math.ceil(Math.sqrt(jobs.count)))
+            // 12-17: the columns that give each job's picture the most room in
+            // this window's shape (3 jobs on a wide screen: 3 x 1, not 2 x 2
+            // with a hole). Pictures are taken 3:2 (the 20 MP sensor).
+            columns: bestColumns(jobs.count, width, height, 1.5)
+            function bestColumns(n, w, h, aspect) {
+                if (n <= 1 || w <= 0 || h <= 0)
+                    return 1
+                var best = 1, bestScale = -1
+                for (var c = 1; c <= n; c++) {
+                    var r = Math.ceil(n / c)
+                    if (c > 1 && Math.ceil(n / (c - 1)) === r)
+                        continue                    // the same rows with fewer columns
+                    var cw = (w - spacing * (c - 1)) / c
+                    var ch = (h - spacing * (r - 1)) / r
+                    var s = Math.min(cw / aspect, ch)
+                    if (s > bestScale * 1.001) { bestScale = s; best = c }
+                }
+                return best
+            }
             readonly property int rowCount: Math.max(1, Math.ceil(jobs.count / columns))
             Repeater {
                 id: jobs

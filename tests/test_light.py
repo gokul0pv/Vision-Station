@@ -591,6 +591,9 @@ def test_teaching_with_the_best_light(qb, qapp, monkeypatch):
     src = qb.station.sources[pid]
     ref = qb.station.projects[pid].reference
     src.mode = "camera"
+    # the picture must be the one taken at the level chosen, pixel for
+    # pixel: the clearer-colour step (tests/test_jobs_picture_1217.py) off
+    qb._settings().setValue("vivid_pictures", False)
     lit = []
 
     def grab():

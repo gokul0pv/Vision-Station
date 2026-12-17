@@ -1218,29 +1218,39 @@ class CameraThread(threading.Thread):
             self._settings_dirty = True
             return self._gen
 
-    def frame_at_exposure(self, ms, settle=3, timeout_s=3.0):
+    def frame_at_exposure(self, ms, settle=3, timeout_s=3.0, gain=None):
         """A frame taken at this exposure (ms; None: the camera's own
-        setting), exposed after the change when there was one. A job taught
-        at its own exposure (the AI reference image) keeps it for its
-        pictures; the other jobs get the camera's setting back. The exposure
-        is changed only when it differs from what the camera has."""
+        setting) and gain (the camera's own unit; None: its own setting),
+        exposed after the change when there was one. A job taught at its own
+        exposure or gain (the AI reference image, Picture settings) keeps
+        them for its pictures; the other jobs get the camera's setting back.
+        They are changed only when they differ from what the camera has."""
         with self._lock:
             base = self.base_settings if self.base_settings is not None else self.settings
             now = self._job_ms
         want = None if ms is None else float(ms)
-        if want is not None and not base.auto_exposure                 and abs(want - float(base.exposure_ms)) < 1e-3:
+        if want is not None and not base.auto_exposure \
+                and abs(want - float(base.exposure_ms)) < 1e-3:
             want = None
-        if want == now:
+        g = None if gain is None else float(gain)
+        if g is not None and not base.auto_gain and abs(g - float(base.gain_db or 0)) < 1e-3:
+            g = None
+        key = None if want is None and g is None else (want, g)
+        if key == now:
             return self.frame_after(None, settle, timeout_s)
-        if want is None:
+        if key is None:
             gen = self.update_settings(base)
         else:
             s = base.copy()
-            s.auto_exposure = False
-            s.exposure_ms = want
+            if want is not None:
+                s.auto_exposure = False
+                s.exposure_ms = want
+            if g is not None:
+                s.auto_gain = False
+                s.gain_db = g
             gen = self.update_settings(s, temporary=True)
             with self._lock:
-                self._job_ms = want
+                self._job_ms = key
         slow = (max(1, settle) + 1) * float(want or base.exposure_ms or 0) / 1000.0
         return self.frame_after(gen, settle, timeout_s + slow)
 

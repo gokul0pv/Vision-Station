@@ -260,6 +260,17 @@ class GeneralPage(Page):
         self.useAdvanced.setObjectName("useAdvancedTraining")
         g.add_row("Use advanced model for training", self.useAdvanced,
                   help="Run gets a Model teaching run, besides Normal run")
+        # 12-17: the AI reference image also sets the job's levels and colour
+        # (core/picture_colour.py); a job's Picture settings change them
+        self.vivid = make_switch(bool(qb is not None and hasattr(qb, "vivid_pictures")
+                                      and qb.vivid_pictures()))
+        self.vivid.setObjectName("vividPictures")
+        g.add_row("Clearer AI reference pictures", self.vivid,
+                  help="The AI reference image stretches the picture's levels and lifts its "
+                       "colour; every run of that job gets the same. Each job's Picture "
+                       "settings can change it.")
+        self.vivid.toggled.connect(
+            lambda v: dialog.qs is not None and dialog.qs.setValue("vivid_pictures", bool(v)))
         self.useAdvanced.toggled.connect(
             lambda v: qb is not None and hasattr(qb, "set_advanced_training")
             and qb.set_advanced_training(v))

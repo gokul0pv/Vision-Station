@@ -344,9 +344,15 @@ SCHEMA = {
         ("polarity", "Edge polarity", "choice", "any", ["any", "dark_to_light", "light_to_dark"]),
         ("min_contrast", "Minimum contrast", "float", 2.0, (0.1, 100.0, 0.1)),
         ("max_edges", "Edges to find", "int", 2, (2, 20, 1)),
-        ("mm_per_px", "Scale (mm/px, 0=auto)", "float", 0.0, (0.0, 100.0, 0.0001)),
-        ("nominal_mm", "Nominal (mm)", "float", 0.0, (0.0, 100000.0, 0.001)),
-        ("tolerance_mm", "Tolerance (mm)", "float", 0.05, (0.0, 1000.0, 0.001)),
+        ("known_mm", "Known length (mm) - sets the job's pixels to mm", "float", 0.0,
+         (0.0, 100000.0, 0.0001)),
+        ("mm_per_px", "Scale (mm per pixel, 0 = the job's scale)", "float", 0.0,
+         (0.0, 100.0, 0.000001)),
+        ("nominal_mm", "Nominal length (mm, 0 = only measure)", "float", 0.0,
+         (0.0, 100000.0, 0.001)),
+        ("tolerance_mm", "Tolerance (± mm)", "float", 0.05, (0.0, 1000.0, 0.001)),
+        ("pick", "Edges measured", "choice", "strongest", ["strongest", "ends"]),
+        ("end_window", "Edge search at each end (px)", "int", 20, (3, 2000, 1)),
     ],
 }
 
@@ -493,7 +499,7 @@ ESSENTIAL = {
     "ocr_auto": ["expect_contains", "min_confidence"],
     "text_detect": ["expect_contains", "min_confidence"],
     "code_read": ["compare_barcode", "code_from_text", "expect_regex", "datamatrix"],
-    "measure_length": ["nominal_mm", "tolerance_mm", "axis"],
+    "measure_length": ["nominal_mm", "tolerance_mm", "known_mm", "mm_per_px", "pick"],
     "caliper": ["expect_count", "nominal_width", "tolerance"],
     "find_line": ["polarity", "min_contrast"],
     "find_circle": ["polarity", "min_contrast"],
@@ -591,6 +597,15 @@ HELP = {
                          "instead of counting what is found.",
     "nominal_mm": "The dimension on the drawing, in millimetres.",
     "tolerance_mm": "How far from nominal is still acceptable, in millimetres.",
+    "known_mm": "Put this check across something of known length (a ruler, a gauge block, "
+                "a part's width) and type that length: what it measures on the teach picture "
+                "becomes the job's scale, pixels to mm, for every length check. 0 = not used.",
+    "mm_per_px": "Millimetres per pixel for this check alone, typed exactly. 0 uses the job's "
+                 "scale (set by a check's Known length), which follows the camera's picture "
+                 "size by itself.",
+    "pick": "strongest: the strongest edges in the box. ends: the strongest edge near each "
+            "end of the box - as a check drawn as a line measures.",
+    "end_window": "With 'ends': how far in from each end of the box an edge is looked for.",
     "polarity": "Which way the edge goes: dark to light, light to dark, or either.",
     "min_contrast": "How strong an edge must be to count. Raise it to ignore faint texture.",
     "model": "The trained model file, kept in the project's models folder.",

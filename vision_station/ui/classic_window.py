@@ -422,7 +422,7 @@ class PropertySheet(QWidget):
                 w = QDoubleSpinBox()
                 w.setRange(float(extra[0]), float(extra[1]))
                 w.setSingleStep(float(extra[2]))
-                w.setDecimals(max(2, len(str(extra[2]).split(".")[-1])))
+                w.setDecimals(max(2, len(("%.10f" % float(extra[2])).rstrip("0").split(".")[-1])))
                 w.setValue(float(val if val is not None else 0))
                 w.valueChanged.connect(lambda v, k=key: self._set(k, v))
             elif kind == "bool":

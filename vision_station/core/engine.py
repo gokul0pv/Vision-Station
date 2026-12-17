@@ -379,9 +379,10 @@ class Project:
         if primary is None:
             primary = next(iter(frames.values()))
 
-        mm = float(self.spec.get("mm_per_px", 0.0) or 0.0)
-        if not mm and cal is not None:
-            mm = float(cal.get("mm_per_px", 0.0))      # scale from the calibration
+        # the job's scale, or the calibration's; following the frame's width
+        # when the camera gives another size than the scale was set on
+        from vision_station.core import scale as _scale
+        mm = _scale.for_frame(self.spec, cal, primary)
         ctx = Context(reference=self.reference, folder=self.folder, mm_per_px=mm,
                       want_records=keep_images)
         if barcode:

@@ -251,5 +251,5 @@ def test_the_picker_dialog_by_keyboard(qapp):
     QTest.keyClick(dlg.strip, Qt.Key_Right)
     QTest.keyClick(dlg.strip, Qt.Key_Right)
     assert dlg.index == 2 and dlg.chosen()["level"] == 40
-    assert dlg.preview.pixmap() is not None and not dlg.preview.pixmap().isNull()
+    assert dlg.preview.canvas._img is cands[2]["image"], "not the picture chosen, full size"
     dlg.close()

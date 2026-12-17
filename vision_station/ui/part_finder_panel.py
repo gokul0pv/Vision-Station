@@ -1196,3 +1196,9 @@ class PartFinderPanel(QDialog):
                 pass
         if getattr(self.ed, "_part_finder", None) is self:
             self.ed._part_finder = None
+        gone = getattr(self.ed, "side_panel_gone", None)
+        if gone is not None:                     # in the editor's side column (12-17)
+            try:
+                QTimer.singleShot(0, lambda ed=self.ed, me=self: ed.side_panel_gone(me))
+            except RuntimeError:
+                pass

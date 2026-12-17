@@ -81,6 +81,7 @@ ACTIONS = {
     "graphics": '<circle cx="9" cy="10" r="4.5" ' + _A + '/><rect x="11" y="12" width="8.5" height="7.5" rx="1" ' + _S + '/>',
     "guides": '<circle cx="12" cy="12" r="7.5" stroke-dasharray="2.4 2.2" ' + _A + '/>'
               '<path d="M12 3v4M12 17v4M3 12h4M17 12h4" ' + _S + '/>',
+    "ruler": '<path d="M3.5 16.5 16.5 3.5l4 4-13 13z" ' + _A + '/><path d="m7 13 1.5 1.5M10 10l2 2M13 7l1.5 1.5" ' + _S + '/>',
     "exposure": '<circle cx="12" cy="12" r="4" ' + _A + '/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4" ' + _S + '/>',
     "history": '<circle cx="12" cy="12" r="8.5" ' + _S + '/><path d="M12 7v5l3.5 2" ' + _A + '/>',
     "tag": '<path d="M3.5 12.5V4.5a1 1 0 0 1 1-1h8l8 8-9 9z" ' + _S + '/><circle cx="8" cy="8" r="1.6" ' + _F + '/>',

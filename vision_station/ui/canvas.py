@@ -1265,6 +1265,10 @@ class ImageCanvas(QGraphicsView):
         self.class_name = lambda i: str(i)
         self._draft = None
         self._draft_origin = None
+        self._line_label = None
+        # 12-17: the text shown beside a line being drawn (draw_line), e.g.
+        # its length in millimetres: f(p0, p1) -> str, or None
+        self.line_text = None
         self.overlay = []
         self.guides = []
         self._slots = {}
@@ -2174,6 +2178,9 @@ class ImageCanvas(QGraphicsView):
         if self._draft is not None:
             self.sc.removeItem(self._draft)
             self._draft = None
+        if self._line_label is not None:
+            self.sc.removeItem(self._line_label)
+            self._line_label = None
 
     def set_mode(self, mode):
         if mode != self.mode:
@@ -2323,6 +2330,24 @@ class ImageCanvas(QGraphicsView):
             self._poly_preview.setPolygon(
                 QPolygonF([QPointF(*v) for v in self._poly_pending]))
             return True
+        if e.button() == Qt.LeftButton and self.mode == "draw_line":
+            # 12-17: a measuring line, from press to release
+            self._draft_origin = p
+            pen = QPen(SEL, 1.6, Qt.DashLine)
+            pen.setCosmetic(True)
+            from PySide6.QtCore import QLineF
+            self._draft = self.sc.addLine(QLineF(p, p), pen)
+            self._draft.setZValue(70)
+            self._line_label = self.sc.addSimpleText("")
+            self._line_label.setBrush(QBrush(SEL))
+            f = QFont()
+            f.setPointSizeF(10.5)
+            f.setBold(True)
+            self._line_label.setFont(f)
+            self._line_label.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            self._line_label.setZValue(71)
+            self._start_ants()
+            return True
         if e.button() == Qt.LeftButton:
             self._draft_origin = p
             pen = QPen(SEL, 1.6, Qt.DashLine)
@@ -2452,6 +2477,24 @@ class ImageCanvas(QGraphicsView):
 
     def mouseMoveEvent(self, e):
         self._last_mouse = QPointF(e.position())
+        if self._draft is not None and self.mode == "draw_line":
+            p = self._line_end(e)
+            from PySide6.QtCore import QLineF
+            self._draft.setLine(QLineF(self._draft_origin, p))
+            if self._line_label is not None:
+                o = self._draft_origin
+                txt = None
+                if self.line_text is not None:
+                    try:
+                        txt = self.line_text((o.x(), o.y()), (p.x(), p.y()))
+                    except Exception:
+                        txt = None
+                if txt is None:
+                    txt = "%.1f px" % math.hypot(p.x() - o.x(), p.y() - o.y())
+                self._line_label.setText(txt)
+                self._line_label.setPos(p + QPointF(8 / max(self.transform().m11(), 1e-6), 0))
+            e.accept()
+            return
         if self._draft is not None:
             p = self.mapToScene(e.position().toPoint())
             rect = QRectF(self._draft_origin, p).normalized()
@@ -2477,7 +2520,26 @@ class ImageCanvas(QGraphicsView):
                                  f"     Zoom {self.transform().m11()*100:.0f}%")
         super().mouseMoveEvent(e)
 
+    def _line_end(self, e):
+        """The end of a line being drawn; Shift keeps it level, upright or
+        at 45 degrees."""
+        p = self.mapToScene(e.position().toPoint())
+        if e.modifiers() & Qt.ShiftModifier and self._draft_origin is not None:
+            o = self._draft_origin
+            dx, dy = p.x() - o.x(), p.y() - o.y()
+            L = math.hypot(dx, dy)
+            a = round(math.atan2(dy, dx) / (math.pi / 4)) * (math.pi / 4)
+            p = QPointF(o.x() + L * math.cos(a), o.y() + L * math.sin(a))
+        return p
+
     def mouseReleaseEvent(self, e):
+        if self.mode == "draw_line" and self._draft is not None:
+            o, p = self._draft_origin, self._line_end(e)
+            self.cancel_draw()
+            if math.hypot(p.x() - o.x(), p.y() - o.y()) > 3:
+                self.shapeDrawn.emit("line", {"points": [[o.x(), o.y()], [p.x(), p.y()]]})
+            e.accept()
+            return
         if self.mode in ("draw_rect", "draw_ellipse") and self._draft is not None:
             r = (self._draft.rect() if hasattr(self._draft, "rect")
                  else self._draft.boundingRect()).normalized()
