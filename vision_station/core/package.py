@@ -31,7 +31,7 @@ FORMAT, VERSION = "vision-station-package", 1
 
 # The runtime a package carries: the vision_station package without its user
 # interface -- the engine, the tools, the camera -- as runtime/vision_station.
-RUNTIME_SKIP = {"ui", "__pycache__"}
+RUNTIME_SKIP = {"ui", "glass", "results_app", "__pycache__"}
 SKIP_DIRS = {"results", "dataset", "removed", "__pycache__", ".pytest_cache"}
 _RUNTIME = "onnxruntime (or onnxruntime-directml / onnxruntime-gpu for a GPU)"
 TEXT_TYPES = {"ocr", "ocv", "ocr_auto", "text_detect"}
@@ -74,10 +74,13 @@ def export_package(app_folder, out_path, include_training=False, include_runtime
     os.makedirs(out_dir, exist_ok=True)       # exporting into a new folder is ordinary
     # Gathered first: the manifest, written first in the zip, lists every
     # file with its SHA-256 (vsruntime.verify_zip / verify_folder).
-    entries = []                              # (file on disk, name in the package, compression)
+    entries = []            # (source, name in the package, compression, from_bytes)
 
     def add(full, arc, compress=None):
-        entries.append((full, arc.replace(os.sep, "/"), compress))
+        entries.append((full, arc.replace(os.sep, "/"), compress, False))
+
+    def add_bytes(data, arc, compress=None):
+        entries.append((data, arc.replace(os.sep, "/"), compress, True))
 
     for root, dirs, files in os.walk(app_folder):
         # advanced/good: the good pictures a later teaching run learns from
@@ -97,13 +100,9 @@ def export_package(app_folder, out_path, include_training=False, include_runtime
             full = os.path.join(root, f)
             add(full, os.path.join("app", os.path.relpath(full, app_folder)))
     if include_runtime:
-        for root, dirs, files in os.walk(paths.PACKAGE_DIR):
-            dirs[:] = sorted(d for d in dirs if d not in RUNTIME_SKIP)
-            for f in sorted(files):
-                if f.endswith(".py"):
-                    full = os.path.join(root, f)
-                    rel = os.path.relpath(full, paths.ROOT)
-                    add(full, os.path.join("runtime", rel))
+        src = _runtime_sources()
+        for rel in sorted(src):
+            add_bytes(src[rel], os.path.join("runtime", rel))
         if TEXT_TYPES & set(types):
             # The text reader's networks travel with the package: the line
             # PC then reads text with onnxruntime alone, no PaddleOCR to
@@ -125,21 +124,65 @@ def export_package(app_folder, out_path, include_training=False, include_runtime
                             os.path.join("runtime", "models", "cvai", f),
                             zipfile.ZIP_STORED)
         # at the top level too, so the .vsp can go straight onto sys.path
-        add(os.path.join(paths.PACKAGE_DIR, "core", "vsruntime.py"), "vsruntime.py")
+        vs = src.get(os.path.join("vision_station", "core", "vsruntime.py"))
+        if vs is not None:
+            add_bytes(vs, "vsruntime.py")
     # every file's SHA-256: a damaged copy, a file swapped or added, or an
     # unpacked copy changed on the line PC is refused when it is loaded.
     # Not a signature -- anyone can recompute it -- a check against accidents.
-    manifest["files"] = {arc: _sha256(full) for full, arc, _c in entries}
+    manifest["files"] = {arc: (_sha256_bytes(src) if from_bytes else _sha256(src))
+                         for src, arc, _c, from_bytes in entries}
     tmp = out_path + ".partial"
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps(manifest, indent=2))
-        for full, arc, compress in entries:
-            if compress is None:
-                zf.write(full, arc)
+        for src, arc, compress, from_bytes in entries:
+            if from_bytes:
+                zf.writestr(arc, src)      # runtime source read from the bundled zip
+            elif compress is None:
+                zf.write(src, arc)
             else:
-                zf.write(full, arc, compress)
+                zf.write(src, arc, compress)
     os.replace(tmp, out_path)          # never leave a half-written package behind
     return manifest
+
+
+def _runtime_zip_path():
+    """The bundled runtime-source zip in the frozen application (packaging/
+    vision_station.spec ships it as vs_runtime_src.zip), or None."""
+    for base in (paths.RESOURCES, paths.APP_DIR):
+        p = os.path.join(base, "vs_runtime_src.zip")
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _runtime_sources():
+    """{path under the package root: file bytes} for every runtime .py -- the
+    vision_station package without its user interface. From the source tree
+    when run from Python; in the frozen application the tree is shipped only
+    as compiled bytecode, so the readable sources come from the bundled
+    vs_runtime_src.zip instead."""
+    out = {}
+    for root, dirs, files in os.walk(paths.PACKAGE_DIR):
+        dirs[:] = sorted(d for d in dirs if d not in RUNTIME_SKIP)
+        for f in sorted(files):
+            if f.endswith(".py"):
+                full = os.path.join(root, f)
+                with open(full, "rb") as fh:
+                    out[os.path.relpath(full, paths.ROOT)] = fh.read()
+    if out:
+        return out
+    zpath = _runtime_zip_path()
+    if zpath:
+        with zipfile.ZipFile(zpath) as z:
+            for name in z.namelist():
+                if name.endswith(".py"):
+                    out[os.path.normpath(name)] = z.read(name)
+    return out
+
+
+def _sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
 
 
 def _sha256(path):

@@ -45,11 +45,21 @@ for sub in ("ocr", "backbone", "parts", "forge", "cvai"):
 datas += tree(os.path.join(ROOT, "projects", "demo_led_panel"), os.path.join("demo", "demo_led_panel"))
 # The runtime's sources, which File > Export Package copies into a .vsp so a
 # line PC can run it with plain Python. The user interface is not part of it.
-for f in glob.glob(os.path.join(ROOT, "vision_station", "**", "*.py"), recursive=True):
-    rel = os.path.relpath(os.path.dirname(f), ROOT)
-    if not rel.replace("\\", "/").startswith(("vision_station/ui", "vision_station/glass",
-                                              "vision_station/results_app")):
-        datas.append((f, rel))
+# They ship as ONE zip (vs_runtime_src.zip), not a loose .py tree: the
+# application itself runs from compiled bytecode in the archive (see
+# optimize=2 below), so no readable source is left lying in the folder for
+# anyone to copy or change. core/package.py reads the .py out of this zip.
+import zipfile as _zipfile
+_src_zip = os.path.join(WORK, "vs_runtime_src.zip")
+os.makedirs(WORK, exist_ok=True)
+with _zipfile.ZipFile(_src_zip, "w", _zipfile.ZIP_DEFLATED) as _z:
+    for f in glob.glob(os.path.join(ROOT, "vision_station", "**", "*.py"), recursive=True):
+        rel = os.path.relpath(os.path.dirname(f), ROOT).replace("\\", "/")
+        if rel.startswith(("vision_station/ui", "vision_station/glass",
+                           "vision_station/results_app")):
+            continue
+        _z.write(f, os.path.relpath(f, ROOT).replace("\\", "/"))
+datas.append((_src_zip, "."))
 
 # the operator's Inspect view on Qt Quick (vision_station/ui/inspect/qml)
 datas += tree(os.path.join(ROOT, "vision_station", "ui", "inspect", "qml"),
@@ -97,6 +107,7 @@ a = Analysis(
                    "vision_station.engine.host", "vision_station.engine.client"],
     excludes=excludes,
     noarchive=False,
+    optimize=2,          # ship .pyc only, docstrings/asserts stripped, no .py
 )
 
 
@@ -146,6 +157,7 @@ r = Analysis(
                    "PIL.Image", "PIL.AvifImagePlugin", "PIL._avif"] + web,
     excludes=[e for e in excludes if e not in web and e != "PySide6.QtWebEngineQuick"],
     noarchive=False,
+    optimize=2,
 )
 r.binaries = [b for b in r.binaries if not _stray_pylon(b)]
 rexe = EXE(
