@@ -1643,6 +1643,13 @@ class MainWindow(QMainWindow):
         self.delete_ids(self.canvas.selected_ids() or self.selected_ids())
 
     def delete_ids(self, ids):
+        from vision_station.core.schema import deletable
+        asked = list(ids or [])
+        ids = deletable(self.spec.get("tools", []), asked)
+        if len(ids) < len(asked):
+            self.statusBar().showMessage(
+                "The fixture every check follows cannot be deleted "
+                "(open it to change it, or switch it off)", 6000)
         if not ids:
             return
         self.history.break_coalesce()

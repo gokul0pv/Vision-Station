@@ -66,7 +66,7 @@ HERE = paths.APP_DIR        # projects/ and logs/ are here (beside the .exe when
 
 from vision_station.core.engine import ProjectStore            # noqa: E402
 from vision_station.core import editor_drafts, imio                  # noqa: E402
-from vision_station.core.schema import LABELS, defaults  # noqa: E402
+from vision_station.core.schema import LABELS, defaults, deletable  # noqa: E402
 from vision_station.ui.display import VisionDisplay       # noqa: E402
 from vision_station.core import terminals as T                     # noqa: E402
 from vision_station.ui import icons                               # noqa: E402
@@ -1520,6 +1520,16 @@ FULL_FRAME_RECORDS = ("Reference", "Current.InputImage", "LastRun.InputImage",
 TEACH = "Reference"          # the teach picture: the job's reference image
 QUEUE_PREVIEW_PX = 1600      # long side of a results-queue preview
 RUN_VIEW_ALL_TAGS = 12       # more checks than this: the Run view labels only failures
+
+
+FIXTURE_KEPT = ("%s is the fixture every check follows: it cannot be deleted "
+                "(open it to change it, or switch it off)")
+
+
+def tags_only_failures(n_checks, cfg):
+    """The Run View labels only the failed checks: more than RUN_VIEW_ALL_TAGS
+    checks, unless Settings > Results > OK labels on every check is on."""
+    return n_checks > RUN_VIEW_ALL_TAGS and not bool((cfg or {}).get("ok_tags", False))
 
 
 def same_picture(a, b):
@@ -4474,10 +4484,16 @@ class JobEditor(QMainWindow):
         if self.qb._locked_out():
             return
         tools = self._tools()
-        tools[:] = [t for t in tools if t["id"] not in ids]
-        self._edited()
-        self.statusBar().showMessage("Deleted %s - Ctrl+Z brings %s back" % (
-            ", ".join(ids), "it" if len(ids) == 1 else "them"), 6000)
+        gone = deletable(tools, ids)
+        kept = [i for i in ids if i not in gone]
+        if gone:
+            tools[:] = [t for t in tools if t["id"] not in gone]
+            self._edited()
+        msg = ("Deleted %s - Ctrl+Z brings %s back" % (
+            ", ".join(gone), "it" if len(gone) == 1 else "them")) if gone else ""
+        if kept:
+            msg = (msg + ". " if msg else "") + FIXTURE_KEPT % ", ".join(kept)
+        self.statusBar().showMessage(msg, 6000)
 
     def _key_tool(self, fn):
         tid = self.selected_tool()
@@ -4617,6 +4633,9 @@ class JobEditor(QMainWindow):
 
     def delete_tool(self, tid):
         tools = self._tools()
+        if not deletable(tools, [tid]):
+            self.statusBar().showMessage(FIXTURE_KEPT % tid, 6000)
+            return
         tools[:] = [t for t in tools if t["id"] != tid]
         self._edited()
         self.statusBar().showMessage("Deleted %s - Ctrl+Z brings it back" % tid, 6000)
@@ -7031,7 +7050,7 @@ class QuickBuild(QMainWindow):
             # With many checks the OK tags buried the NG one the operator is
             # looking for (41 "OK" round two "NG"): then only failures are
             # labelled. Every outline stays, blue or red.
-            d.canvas.tags_only_failures = len(res.get("tools", [])) > RUN_VIEW_ALL_TAGS
+            d.canvas.tags_only_failures = self._tags_only_failures(len(res.get("tools", [])))
             d.set_records(records_for(res))
             d.set_spaces(spaces_for(res))
         ok = res["verdict"] == "PASS"
@@ -7867,7 +7886,7 @@ class QuickBuild(QMainWindow):
 
     def _queue_show(self, e, img):
         self.queueDisplay.canvas.fit_mode = True
-        self.queueDisplay.canvas.tags_only_failures = len(e["tools"]) > RUN_VIEW_ALL_TAGS
+        self.queueDisplay.canvas.tags_only_failures = self._tags_only_failures(len(e["tools"]))
         self.queueDisplay.set_records({"Record": (img, e["tools"])})
 
     def _queue_selected(self):
@@ -8867,6 +8886,9 @@ class QuickBuild(QMainWindow):
         self._posted_dialog = dlg
         return dlg
 
+    def _tags_only_failures(self, n_checks):
+        return tags_only_failures(n_checks, getattr(self.station.result_images, "cfg", None))
+
     # ------------------------------------------------------------ editors
     def _locked_out(self):
         if getattr(self, "operator_mode", False):
@@ -8949,7 +8971,10 @@ class QuickBuild(QMainWindow):
                     pass
             dlg = SettingsDialog(self, self._settings(), open_camera=open_camera,
                                  on_camera=apply_camera_settings,
-                                 on_results=self.station.result_images.configure,
+                                 # looked up when applied: the Run View hooks
+                                 # configure (OK labels, colours) after this
+                                 # dialog may have been made and kept
+                                 on_results=lambda d: self.station.result_images.configure(d),
                                  page=page, qb=self)
             # made see-through (or not) when built: built again if that changes
             dlg.setProperty("_vsGlassBuilt", glass.live())

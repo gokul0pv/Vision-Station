@@ -27,7 +27,7 @@ Rectangle {
         radius: 6
         color: T.stage
         border.width: 2
-        border.color: T.fail
+        border.color: station.ngColour      // the NG colour (Settings > Results)
         clip: true
         Image {
             anchors.fill: parent

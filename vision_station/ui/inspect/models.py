@@ -67,6 +67,12 @@ class FailuresModel(_ListModel):
     ROLES = ("name", "where", "value", "limit", "margin", "cropUrl", "box", "pid")
 
 
+class PassesModel(_ListModel):
+    """The good checks where they were found, while Settings > Results >
+    OK labels on every check is on."""
+    ROLES = ("name", "box", "pid")
+
+
 def _checks(n):
     return "%d check%s" % (n, "" if n == 1 else "s")
 
@@ -112,6 +118,7 @@ class StationModel(QObject):
         self.qb = qb
         self.sides = SidesModel(self)
         self.failures = FailuresModel(self)
+        self.passes = PassesModel(self)
         self._v = {}
         self._compact = False
         self._versions = collections.defaultdict(int)     # pid -> result number
@@ -155,6 +162,9 @@ class StationModel(QObject):
     sideCount = _p("sideCount", int, 0)
     activeFailCount = _p("activeFailCount", int, 0)
     metaText = _p("metaText", str, "")
+    okTags = _p("okTags", bool, False)
+    okColour = _p("okColour", str, "#1F6FFF")
+    ngColour = _p("ngColour", str, "#FF2A2A")
     del _p
 
     def _get_compact(self):
@@ -173,8 +183,12 @@ class StationModel(QObject):
     def _failures_prop(self):
         return self.failures
 
+    def _passes_prop(self):
+        return self.passes
+
     sidesModel = Property(QObject, _sides_prop, constant=True)
     failuresModel = Property(QObject, _failures_prop, constant=True)
+    passesModel = Property(QObject, _passes_prop, constant=True)
 
     # ---- actions --------------------------------------------------------
     @Slot()
@@ -277,7 +291,12 @@ class StationModel(QObject):
         ntools = {pid: len((st.projects[pid].spec.get("tools") or []))
                   if pid in st.projects else 0 for pid in pids}
         results, done_cycle = self._board()
-        side_rows, fail_rows = [], []
+        side_rows, fail_rows, pass_rows = [], [], []
+        # Settings > Results: OK labels on every check, and the OK / NG
+        # colours every result is drawn in (the job's frame too)
+        from vision_station.core import annotate as _look
+        ok_tags = bool((getattr(st.result_images, "cfg", None) or {}).get("ok_tags", False))
+        v.update(okTags=ok_tags, okColour=_look.STYLE["ok"], ngColour=_look.STYLE["ng"])
 
         if st.running:
             busy = c.capturing if c is not None and c.busy else None
@@ -399,6 +418,19 @@ class StationModel(QObject):
                               "photoWidth": int(photo.shape[1]) if photo is not None else 0,
                               "timeText": "%.1f s" % (ms / 1000.0) if res and ms >= 50 else "",
                               "progress": 0.0})
+            # its good checks, when asked for (never on the teach picture)
+            if ok_tags and res is not None and not reference:
+                spec_tools = (st.projects[pid].spec.get("tools") if pid in st.projects else []) or []
+                byid = {t["id"]: t for t in spec_tools}
+                for tres in res.get("tools") or []:
+                    if tres.get("status") != "pass":
+                        continue
+                    box = _fault_box(tres)
+                    if box.isEmpty():
+                        continue
+                    t = byid.get(tres.get("tool_id"))
+                    cname = simple.short_name(t) if t else str(tres.get("tool_id", "?"))
+                    pass_rows.append({"name": cname, "box": box, "pid": pid})
             # its failed checks
             if res is not None and res.get("verdict") != "PASS":
                 spec_tools = (st.projects[pid].spec.get("tools") if pid in st.projects else []) or []
@@ -448,7 +480,8 @@ class StationModel(QObject):
         except Exception:
             v["devices"] = []
 
-        changed = self.sides.set_rows(side_rows) | self.failures.set_rows(fail_rows)
+        changed = (self.sides.set_rows(side_rows) | self.failures.set_rows(fail_rows)
+                   | self.passes.set_rows(pass_rows))
         if v != self._v:
             self._v = v
             changed = True
@@ -478,5 +511,25 @@ def bind(qb):
     st.jobResult.connect(m._result)
     st.runFinished.connect(m.refresh)
     st.runError.connect(lambda *_a: m.refresh())
+    # Settings > Results: OK labels and the OK / NG colours, shown at once
+    ri = st.result_images
+    orig_configure = ri.configure
+
+    def configure(*a, **k):
+        out = orig_configure(*a, **k)
+        m.refresh()
+        return out
+    ri.configure = configure
+    import weakref
+    from shiboken6 import isValid
+    from vision_station.core import annotate as _look
+    ref = weakref.ref(m)
+
+    def look_changed():
+        mm = ref()
+        if mm is None or not isValid(mm) or not isValid(mm.qb):
+            return                                 # a closed window's model: nothing
+        mm.refresh()
+    _look.on_look_changed(look_changed)
     m.refresh()
     return m

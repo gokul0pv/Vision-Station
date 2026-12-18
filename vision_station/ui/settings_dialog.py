@@ -47,7 +47,9 @@ RESULT_DEFAULTS = {"folder": "", "which": "all", "annotated": True, "original": 
                    "format": "avif", "quality": 55, "format_v": 2,
                    "per_day": True, "labels": True,
                    "banner": True, "ok_colour": _look.DEFAULT_OK,
-                   "ng_colour": _look.DEFAULT_NG, "line_scale": 1.0}
+                   "ng_colour": _look.DEFAULT_NG, "line_scale": 1.0,
+                   # the Run View labels good checks too, however many there are
+                   "ok_tags": False}
 LINE_SCALE_NAMES = {0.5: "Thin", 1.0: "Standard", 1.5: "Thick", 2.0: "Extra thick", 3.0: "Heavy"}
 
 
@@ -1023,6 +1025,12 @@ class ResultsPage(Page):
         self.lineScale.setCurrentIndex(self.lineScale.findData(1.0))
         g.add_row("Line thickness", self.lineScale,
                   help="Outlines of every check; the words keep their size")
+        self.okTags = make_switch(False)
+        g.add_row("OK labels on every check", self.okTags,
+                  help="On: the Run View labels every good check OK, however many checks "
+                       "the job has. Off: with more than 12 checks only the failed ones are "
+                       "labelled, so an NG is not lost among the OKs. Saved pictures are "
+                       "unchanged; every outline is always drawn")
         resetBtn = QPushButton("Restore default colours and lines")
         resetBtn.setAutoDefault(False)
         resetBtn.clicked.connect(self._reset_look)
@@ -1073,6 +1081,7 @@ class ResultsPage(Page):
         self._mark_button(self.markedNg, self.markedNg.isChecked())
         self._enable_kinds()
         self._show_look(d.get("ok_colour"), d.get("ng_colour"), d.get("line_scale", 1.0))
+        self.okTags.setChecked(bool(d.get("ok_tags", False)))
 
     def _format_changed(self, _i=None):
         f = self.format.currentData()
@@ -1130,7 +1139,8 @@ class ResultsPage(Page):
                 "labels": self.labels.currentData(), "banner": self.banner.isChecked(),
                 "format": self.format.currentData(), "quality": int(self.quality.value()),
                 "ok_colour": self.okColour.colour(), "ng_colour": self.ngColour.colour(),
-                "line_scale": float(self.lineScale.currentData())}
+                "line_scale": float(self.lineScale.currentData()),
+                "ok_tags": self.okTags.isChecked()}
 
     def exported_values(self):
         if self.exported is None:

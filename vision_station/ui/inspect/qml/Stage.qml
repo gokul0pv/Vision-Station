@@ -99,6 +99,26 @@ Rectangle {
                 }
             }
 
+            // the good checks of this side (Settings > Results > OK labels
+            // on every check), under the failed ones
+            Repeater {
+                id: oks
+                model: station.okTags && !stage.placing
+                       && (stage.sideState === "pass" || stage.sideState === "fail")
+                       ? station.passesModel : null
+                onItemAdded: tagLayout.restart()
+                onItemRemoved: tagLayout.restart()
+                delegate: OkBox {
+                    visible: model.pid === stage.pid && model.box.width > 0
+                    x: zoomer.offX + model.box.x * zoomer.scaleK
+                    y: zoomer.offY + model.box.y * zoomer.scaleK
+                    width: Math.max(10, model.box.width * zoomer.scaleK)
+                    height: Math.max(10, model.box.height * zoomer.scaleK)
+                    label: model.name
+                    colour: station.okColour
+                }
+            }
+
             // the failed checks of this side, where they were found
             Repeater {
                 id: faults
@@ -112,6 +132,7 @@ Rectangle {
                     height: Math.max(10, model.box.height * zoomer.scaleK)
                     label: model.name
                     value: model.value
+                    colour: station.ngColour
                     focused: stage.focusItem === fb
                 }
             }
@@ -189,6 +210,62 @@ Rectangle {
                     }
                 }
             }
+        }
+    }
+
+    // ---- the job's frame: OK colour when every check passed, NG colour
+    // when any failed (Settings > Results colours); none before a result
+    Rectangle {
+        id: frame
+        objectName: "jobFrame"
+        property string sideState: stage.sideState
+        readonly property color frameColour: stage.sideState === "pass" ? station.okColour
+                                           : station.ngColour
+        anchors.fill: parent
+        z: 4
+        color: "transparent"
+        visible: !stage.placing && (stage.sideState === "pass" || stage.sideState === "fail")
+        border.width: 3
+        border.color: frameColour
+    }
+
+    // ---- OK tags kept off each other -------------------------------------
+    // Each good check's tag goes above its box, else inside its top edge,
+    // else is left out (the box stays): nested and neighbouring checks'
+    // tags were drawn over each other, and the top one under the header.
+    Timer { id: tagLayout; interval: 0; onTriggered: stage.arrangeOkTags() }
+    Connections {
+        target: zoomer
+        function onScaleKChanged() { tagLayout.restart() }
+        function onOffXChanged() { tagLayout.restart() }
+        function onOffYChanged() { tagLayout.restart() }
+    }
+
+    function arrangeOkTags() {
+        var boxes = []
+        for (var j = 0; j < oks.count; j++) {
+            var it = oks.itemAt(j)
+            if (it && it.visible) boxes.push(it)
+        }
+        // top to bottom, then left to right: the reading order of the board
+        boxes.sort(function (a, b) { return a.y - b.y || a.x - b.x })
+        var placed = []
+        function free(r) {
+            if (r.y < 0) return false                         // under the header
+            for (var k = 0; k < placed.length; k++) {
+                var p = placed[k]
+                if (r.x < p.x + p.w && p.x < r.x + r.w && r.y < p.y + p.h && p.y < r.y + r.h)
+                    return false
+            }
+            return true
+        }
+        for (var i = 0; i < boxes.length; i++) {
+            var b = boxes[i]
+            var above = { x: b.x - 2, y: b.y - b.tagHeight - 2, w: b.tagWidth, h: b.tagHeight }
+            var inside = { x: b.x - 2, y: b.y + 2, w: b.tagWidth, h: b.tagHeight }
+            if (free(above)) { b.tagPlace = "above"; placed.push(above) }
+            else if (free(inside)) { b.tagPlace = "inside"; placed.push(inside) }
+            else b.tagPlace = "none"
         }
     }
 

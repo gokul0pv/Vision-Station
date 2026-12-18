@@ -437,6 +437,18 @@ GROUPS = [
 LEGACY_TYPES = {"text_detect": "ocr", "ocr_auto": "ocr",
                 "yolo_defect": "yolo_detect", "anomaly": "trained_surface"}
 
+# The fixture: the job's first check that finds the part, which the checks
+# after it follow. It can be edited, re-taught and switched off, never
+# deleted -- deleting it left every region at its teach-picture place without
+# a word. Further Locate checks added later can be deleted.
+FIXED_TYPES = {"align", "fixture_npoint"}
+
+
+def deletable(tools, ids):
+    """`ids` without the job's fixture (its first FIXED_TYPES check), in order."""
+    fixed = next((t.get("id") for t in tools if t.get("type") in FIXED_TYPES), None)
+    return [i for i in ids if i != fixed]
+
 
 def defaults(tool_type):
     d = {"enabled": True, "critical": True, "angle": 0.0, "shape": "rect",

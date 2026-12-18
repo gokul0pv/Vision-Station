@@ -7,13 +7,14 @@ Item {
     property string label: ""
     property string value: ""
     property bool focused: false                  // jumped to: its label shows whatever its size
+    property color colour: T.fail                 // the NG colour (Settings > Results)
 
     Rectangle {
         anchors.fill: parent
         color: "transparent"
         radius: 3
         border.width: 2
-        border.color: T.fail
+        border.color: box.colour
     }
     Rectangle {
         anchors.fill: parent
@@ -21,7 +22,7 @@ Item {
         color: "transparent"
         radius: 5
         border.width: 3
-        border.color: T.failEdgeSoft
+        border.color: Qt.rgba(box.colour.r, box.colour.g, box.colour.b, 0.28)
     }
     // The tag is never wider than its box: tags of boxes side by side
     // covered each other. A box too narrow for a readable tag shows none
@@ -31,12 +32,12 @@ Item {
         objectName: "faultTag"
         readonly property real full: nameText.implicitWidth + (box.value !== "" ? valueText.implicitWidth + 6 : 0) + 14
         x: -2
-        y: -height - 2
+        y: box.y >= height + 2 ? -height - 2 : 2     // inside at the picture's top
         height: 22
         width: box.focused ? full : Math.min(full, box.width + 4)
         visible: box.focused || box.width + 4 >= 66
         radius: 4
-        color: T.fail
+        color: box.colour
         clip: true
         Text {
             id: nameText
