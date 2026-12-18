@@ -44,6 +44,8 @@ local/
 models/ocr/
 models/backbone/
 models/parts/
+# OpenCV's small QR / super-resolution networks (get_cv_ai_models.py)
+models/cvai/
 
 # A crop of a production photograph; the tests that use it skip without it
 tests/testdata/real_led_band.png

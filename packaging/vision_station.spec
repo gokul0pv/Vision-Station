@@ -37,8 +37,9 @@ def tree(src, dest, skip=("__pycache__", "results", "dataset")):
 datas = []
 datas += tree(os.path.join(ROOT, "assets"), "assets")
 # the networks the application runs; forge = Vision on Rust (vforge.exe, the
-# teaching run's trainer, + WebView2Loader.dll and any CUDA files beside it)
-for sub in ("ocr", "backbone", "parts", "forge"):
+# teaching run's trainer, + WebView2Loader.dll and any CUDA files beside it);
+# cvai = OpenCV's AI QR reader and text upscaler (scripts/get_cv_ai_models.py)
+for sub in ("ocr", "backbone", "parts", "forge", "cvai"):
     if os.path.isdir(os.path.join(ROOT, "models", sub)):
         datas += tree(os.path.join(ROOT, "models", sub), os.path.join("models", sub))
 datas += tree(os.path.join(ROOT, "projects", "demo_led_panel"), os.path.join("demo", "demo_led_panel"))

@@ -5605,32 +5605,52 @@ class QuickBuild(QMainWindow):
         super().resizeEvent(e)
         self._fit_command_bar()
 
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        # the theme's stylesheet and typeface change every button's width
+        # without a resize: fitted again once they have taken effect
+        if e.type() in (QEvent.StyleChange, QEvent.FontChange):
+            QTimer.singleShot(0, self._fit_command_bar)
+
     def _fit_command_bar(self):
         """The command bar fitted to the window, in steps, as narrow as it
-        must be and no narrower: Continuous as its icon only, then Yield and
-        Last Cycle left out (they are in History). Measured, not guessed: in
+        must be and no narrower: Continuous and Add job as their icons only,
+        then Yield and Last Cycle left out (they are in History), the views
+        as icons, then the project's name beside the logo (it is in the
+        title bar) and last the program's name. Measured, not guessed: in
         Advanced mode the extra buttons pushed the numbers into each other
-        ("100.0", "706 m") and Settings off the right edge at 1400 px."""
+        ("100.0", "706 m") and Settings off the right edge at 1400 px; with
+        the real typeface the 12-17 Add job button pushed Settings off at
+        1000 px."""
         bar = getattr(self, "commandBar", None)
-        if bar is None or getattr(self, "_fitting", False):
+        if bar is None or getattr(self, "_fitting", False) or getattr(self, "_closing", False):
             return
         self._fitting = True
         try:
             cont = bar.widgetForAction(self.aRunCont)
+            add = bar.widgetForAction(self.aAddJob) if hasattr(self, "aAddJob") else None
             spare = [self._kpi_actions.get(k) for k in ("reject_gap", "yield", "yield_gap",
                                                         "cycle")]
             modes = getattr(getattr(self, "modeSwitch", None), "buttons", {})
+            brand_app = getattr(self, "brandApp", None)
+            brand_name = getattr(self, "brandName", None)
             room = self.width()
             level = 0
-            for level in (0, 1, 2, 3):
-                cont.setToolButtonStyle(Qt.ToolButtonIconOnly if level >= 1
-                                        else Qt.ToolButtonTextBesideIcon)
+            for level in (0, 1, 2, 3, 4, 5):
+                small = Qt.ToolButtonIconOnly if level >= 1 else Qt.ToolButtonTextBesideIcon
+                cont.setToolButtonStyle(small)
+                if add is not None:
+                    add.setToolButtonStyle(small)
                 for a in spare:
                     if a is not None:
                         a.setVisible(level < 2)
                 for b in modes.values():
                     b.setToolButtonStyle(Qt.ToolButtonIconOnly if level >= 3
                                          else Qt.ToolButtonTextBesideIcon)
+                if brand_app is not None:
+                    brand_app.setVisible(level < 4 and bool(brand_app.text()))
+                if brand_name is not None:
+                    brand_name.setVisible(level < 5)
                 if self._bar_needs(bar) <= room:
                     break
             self._compact = level
@@ -6836,6 +6856,7 @@ class QuickBuild(QMainWindow):
         self.setWindowTitle("%s - Vision Station" % name)
         if hasattr(self, "brandApp"):
             self.brandApp.setText(name)
+            self._fit_command_bar()          # a longer name may not fit
         self._build_displays()
         self._refresh_jobs()
         self._refresh_queue()
@@ -8626,6 +8647,7 @@ class QuickBuild(QMainWindow):
         self.setWindowTitle("%s - Vision Station" % name)
         if hasattr(self, "brandApp"):
             self.brandApp.setText(name)
+            self._fit_command_bar()          # a longer name may not fit
         self.statusBar().showMessage("Project renamed to %s" % name, 5000)
 
     def rename_job_done(self, pid, name):

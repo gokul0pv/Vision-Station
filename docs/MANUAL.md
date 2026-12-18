@@ -2371,6 +2371,24 @@ The reader uses the best set present (`det_medium`/`rec_medium` before
 line PC needs only onnxruntime - no PaddleOCR. Without the files, PaddleOCR is
 used on the CPU if it is installed.
 
+**OpenCV's AI networks** (`python scripts/get_cv_ai_models.py`, about 1.1 MB
+into `models/cvai`, each file checked by SHA-256; exported packages carry them):
+
+- *Read code* > *AI QR reader when the others fail* (`ai_qr`, on): OpenCV's
+  WeChat QR reader - one CNN finds the code, a second sharpens it - is tried
+  on each picture variant after pyzbar and OpenCV's classic readers, before
+  DataMatrix. Synthetic small/blurred/low-contrast QR codes: 15 of 28 read
+  against 11 of 28 without it, no wrong reads, no extra time on a region
+  without a code. `read_from` then ends in `AI QR reader`.
+- *Read text* / *Verify text* > *Sharpen small text (AI)* (`ai_upscale`,
+  off): the region is enlarged 2x by ESPCN super-resolution before reading
+  (regions up to 1,200 px; 7-80 ms). On the 108 real text checks x 5 picture
+  variants (540 runs): 1 fail turned to pass (a blurred `518` read as `R15`),
+  none the other way, average score unchanged, but some readings change
+  (`R15` -> `RIS`, passing only through look-alikes). Turn it on per check
+  for tiny print, then verify with known good and bad parts. FSRCNN was
+  tried as well and turned 2 passes to fails.
+
 **Install exactly one onnxruntime build.** `onnxruntime`, `onnxruntime-directml`
 and `onnxruntime-gpu` all provide the same module; installing the plain one
 after a GPU one silently replaces it and everything runs on the CPU.
@@ -2819,6 +2837,7 @@ bench_measure.py  measurement and calibration accuracy audit
 bench_tools.py  counting, colour, defect and presence accuracy audit
 bench_defaults.py  every tool built the way the UI builds it
 get_ocr_models.py  fetches the text reader's networks into models/ocr
+get_cv_ai_models.py  fetches OpenCV's AI QR reader and text upscaler into models/cvai
 make_backbone.py  builds the deep surface model's network
 models/ocr  the text reader's networks (PP-OCRv6, ONNX)
 inference.py  OpenVINO / onnxruntime backend shared by every model tool

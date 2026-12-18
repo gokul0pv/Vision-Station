@@ -23,6 +23,8 @@ TEXT_ROWS = [
     ("detail", "Print size", "choice", "auto", ["auto", "fine", "fast"]),
     ("script", "Script", "choice", "latin", ["latin", "any"]),
     ("ignore_stray_marks", "Ignore stray marks at the edges", "bool", True, None),
+    # 2x ESPCN super-resolution before reading (core/cv_ai.py); off: scores move
+    ("ai_upscale", "Sharpen small text (AI)", "bool", False, None),
 ]
 CHANNEL_ROW = ("channel", "Colour channel", "choice", "auto",
                ["auto", "grey", "red", "green", "blue"])
@@ -314,6 +316,7 @@ SCHEMA = {
         BARCODE_ROW,
         CODE_ROW,
         ("datamatrix", "Try DataMatrix", "bool", True, None),
+        ("ai_qr", "AI QR reader when the others fail", "bool", True, None),
         ("timeout_ms", "Decode timeout (ms)", "int", 800, (50, 10000, 50)),
         ("expect_regex", "Expected pattern", "text", "", None),
     ],

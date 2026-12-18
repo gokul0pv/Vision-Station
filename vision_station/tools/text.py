@@ -503,6 +503,16 @@ def without_end_specks(line, specks):
     return out
 
 
+def _unscaled(line, scale):
+    """A line read on an image enlarged `scale` times, in the coordinates of
+    the image before enlarging."""
+    x, y, w, h = line.get("box") or (0, 0, 0, 0)
+    return dict(line,
+                poly=[[px / scale, py / scale] for px, py in line.get("poly") or []],
+                box=[int(round(x / scale)), int(round(y / scale)),
+                     int(round(w / scale)), int(round(h / scale))])
+
+
 def read_region(tool, image, ctx):
     """Every line of text in the tool's region:
     (lines, unsure, (ox, oy), engine).
@@ -517,12 +527,19 @@ def read_region(tool, image, ctx):
     crop, (ox, oy) = tool.crop(image, ctx)
     if crop is None or crop.size == 0:
         raise ValueError("empty region")
-    tool._read_crop = crop               # Ocv reads its pieces again as one line
+    # Ocv reads its pieces again as one line, in the region's own coordinates
+    tool._read_crop = crop
+    p = tool.p
+    scale = 1
+    if p.get("ai_upscale", False):
+        # Sharpen small text (AI): read a 2x ESPCN enlargement; the lines'
+        # coordinates are brought back to the region's own below
+        from ..core import cv_ai
+        crop, scale = cv_ai.upscale(crop)
     # set by Ocv: speck characters to take off line ends, and whether a line
     # whose reading without stray end marks is sure counts as sure
     specks = getattr(tool, "_specks", "") or ""
     sure_by_core = bool(getattr(tool, "_sure_by_core", False))
-    p = tool.p
     detail = str(p.get("detail", "auto") or "auto")
     lines = ocr_engine.read(crop, detail)
     min_conf = float(p.get("min_confidence", 0.5) or 0.0)
@@ -532,6 +549,8 @@ def read_region(tool, image, ctx):
         one = ocr_engine.read_single_line(crop)
         if one is not None and one["confidence"] >= max(min_conf, 0.6):
             lines = [one]
+    if scale != 1:
+        lines = [_unscaled(ln, scale) for ln in lines]
     if p.get("ignore_stray_marks", True):
         # pad edges and neighbouring parts read as stray letters, differently
         # on each frame: removed, so one part gives one result every run
@@ -907,8 +926,10 @@ def _code_variants(crop):
     yield "inverted", 255 - up                 # light code on a dark part
 
 
-def _decode_codes(img, datamatrix, timeout_ms, engines):
-    """Every code the installed decoders find in one image."""
+def _decode_codes(img, datamatrix, timeout_ms, engines, ai_qr=False):
+    """Every code the installed decoders find in one image. ai_qr: OpenCV's
+    WeChat QR reader (core/cv_ai.py) after the classic readers -- a CNN finds
+    the code and a second sharpens it, so blurred and tiny QR codes read."""
     found = []
     try:
         from pyzbar.pyzbar import decode as zdecode
@@ -936,6 +957,16 @@ def _decode_codes(img, datamatrix, timeout_ms, engines):
                     found.append({"data": t, "symbology": str(k)})
         except Exception:
             pass
+    if not found and ai_qr:
+        from ..core import cv_ai
+        try:
+            texts = cv_ai.read_qr(img)
+        except Exception:
+            texts = None              # a broken network is a no-read, not an error
+        if texts is not None:
+            engines.add("wechat_qr")
+            # marked for the caller's 'read_from'; taken off there
+            found.extend({"data": t, "symbology": "QRCODE", "ai": True} for t in texts)
     if not found and datamatrix:
         try:
             from pylibdmtx.pylibdmtx import decode as dmdecode
@@ -966,9 +997,12 @@ class CodeRead(Tool):
         found, engines, how = [], set(), ""
         dm = bool(self.p.get("datamatrix", True))
         budget = int(self.p.get("timeout_ms", 800))
+        ai_qr = bool(self.p.get("ai_qr", True))
         for how, img in _code_variants(crop):
-            found = _decode_codes(img, dm, budget, engines)
+            found = _decode_codes(img, dm, budget, engines, ai_qr)
             if found:
+                if [f.pop("ai") for f in found if "ai" in f]:
+                    how += ", AI QR reader"
                 break
             if (time.perf_counter() - t0) * 1000 > 6 * budget:
                 break                 # a region with no code must not stall the line

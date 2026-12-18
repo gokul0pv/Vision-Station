@@ -130,6 +130,12 @@ def test_a_fixed_width_field_gives_way(qapp):
 
 
 def test_the_command_bar_keeps_settings_on_screen(qb):
+    # measured in the application's own look (typeface and stylesheet), as
+    # the station shows it: the window alone, unstyled, is narrower and
+    # passed while the real bar pushed Settings off at 1000 px
+    qb.set_glass(False)
+    _pump(20)
+    assert QApplication.instance().styleSheet()
     for w in (1400, 1000):
         qb.resize(w, 700)
         _pump(20)

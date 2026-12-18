@@ -288,7 +288,13 @@ def test_a_turned_region_is_cut_exactly_as_before():
              ([-30, 500, 90, 40], 45.0, 60), ([200, 200, 40, 40], 0.0, 10)]
     for roi, ang, m in cases:
         a, b = upright(img, roi, ang, m), _old_upright(img, roi, ang, m)
-        assert a.shape == b.shape and np.array_equal(a, b), (roi, ang, m)
+        # OpenCV 5 warps in floating point, and the result depends on where
+        # the window sits in the picture: the same matrix moved by whole
+        # pixels differs by 1 grey level on a few pixels (OpenCV 4 snapped to
+        # 1/32 px and was exact). So the cut equals the old one within 1 level.
+        d = np.abs(a.astype(int) - b.astype(int))
+        assert a.shape == b.shape and d.max() <= 1 and (d > 0).mean() < 0.005, \
+            (roi, ang, m, int(d.max()), float((d > 0).mean()))
 
 
 def test_example_pictures_are_decoded_side_by_side(tmp_path, monkeypatch):

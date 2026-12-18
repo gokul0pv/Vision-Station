@@ -115,6 +115,15 @@ def export_package(app_folder, out_path, include_training=False, include_runtime
                         add(os.path.join(ocr_dir, f),
                             os.path.join("runtime", "models", "ocr", f),
                             zipfile.ZIP_STORED)
+        if (TEXT_TYPES | {"code_read"}) & set(types):
+            # OpenCV's AI QR reader (Read code) and 2x text upscaler (core/cv_ai.py)
+            cvai_dir = paths.model("cvai")
+            if os.path.isdir(cvai_dir):
+                for f in sorted(os.listdir(cvai_dir)):
+                    if f.endswith(".onnx"):
+                        add(os.path.join(cvai_dir, f),
+                            os.path.join("runtime", "models", "cvai", f),
+                            zipfile.ZIP_STORED)
         # at the top level too, so the .vsp can go straight onto sys.path
         add(os.path.join(paths.PACKAGE_DIR, "core", "vsruntime.py"), "vsruntime.py")
     # every file's SHA-256: a damaged copy, a file swapped or added, or an
