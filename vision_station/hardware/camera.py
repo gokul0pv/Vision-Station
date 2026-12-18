@@ -115,7 +115,7 @@ class CameraSettings:
 
     # Settings the camera only accepts while it is not grabbing: changing one
     # stops acquisition, applies everything, and starts it again.
-    STRUCTURAL = ("address", "pixel_format", "roi", "reverse_x", "reverse_y", "rotation",
+    STRUCTURAL = ("address", "pixel_format", "roi", "reverse_x", "reverse_y",
                   "packet_size", "trigger", "trigger_source", "trigger_edge",
                   "heartbeat_ms")
 
@@ -137,9 +137,7 @@ class CameraSettings:
         self.roi = None                # None = leave; "full" = whole sensor; [x, y, w, h]
         self.reverse_x = False
         self.reverse_y = False
-        # Turn the picture clockwise: 0, 90, 180 or 270 degrees -- for a camera
-        # mounted upside down (180) or on its side (90 / 270). 180 is done on
-        # the sensor (both mirror axes, no cost); 90 and 270 in software.
+        # Clockwise correction in degrees. A supported sensor handles an exact half turn.
         self.rotation = 0
         self.packet_size = 0           # GigE packet size (bytes); 0 = leave
         self.inter_packet_delay = 0    # GigE inter-packet delay (ticks)
@@ -148,6 +146,13 @@ class CameraSettings:
         # this camera shows a white light as strongly green. A setting for a
         # job that works in black and white from one colour.
         self.neutral_balance = False
+        # The colour gains (white balance), kept here and set every time the
+        # camera opens: left to the camera, a balance done once on a green
+        # board (whole-picture grey) stayed in it and every picture was pink.
+        # 0 = leave the camera's own. Set by Settings > Camera > Balance on
+        # white, or typed.
+        self.balance_red = 0.0
+        self.balance_blue = 0.0
 
     def copy(self):
         c = CameraSettings()
@@ -168,13 +173,15 @@ class CameraSettings:
         return s
 
     def structural_key(self):
-        return tuple(repr(getattr(self, k, None)) for k in self.STRUCTURAL)
+        # Only toggling an exact half turn can change the sensor mirror nodes.
+        sensor_half_turn = float(self.rotation or 0) % 360 == 180
+        return tuple(repr(getattr(self, k, None)) for k in self.STRUCTURAL) + (sensor_half_turn,)
 
 
 def turn_code(rotation, done_on_sensor=False):
     """The cv2.rotate code for a clockwise turn still to be done in software,
     or None."""
-    rot = int(rotation or 0) % 360
+    rot = float(rotation or 0) % 360
     if rot == 90:
         return cv2.ROTATE_90_CLOCKWISE
     if rot == 270:
@@ -182,6 +189,21 @@ def turn_code(rotation, done_on_sensor=False):
     if rot == 180 and not done_on_sensor:
         return cv2.ROTATE_180
     return None
+
+
+def rotate_frame(frame, angle):
+    """Clockwise camera correction, retaining the full sensor field of view."""
+    angle = float(angle or 0) % 360
+    if not angle:
+        return np.ascontiguousarray(frame)
+    code = turn_code(angle)
+    if code is not None:
+        return cv2.rotate(frame, code)
+    h, w = frame.shape[:2]
+    matrix = cv2.getRotationMatrix2D(((w - 1) / 2, (h - 1) / 2), -angle, 1)
+    width, height = np.ceil(np.abs(matrix[:, :2]) @ [w, h]).astype(int)
+    matrix[:, 2] += [(width - w) / 2, (height - h) / 2]
+    return cv2.warpAffine(frame, matrix, (width, height))
 
 
 def list_devices():
@@ -322,7 +344,7 @@ class PylonCamera:
         self.info = {}
         self.last_grab_error = None
         self.is_gige = False
-        self.turn_code = None          # a software turn still to do on each frame
+        self.software_angle = 0.0
 
     def open(self, stop_event=None):
         tlf = pylon.TlFactory.GetInstance()
@@ -481,6 +503,8 @@ class PylonCamera:
             steps += [("heartbeat", self._apply_heartbeat), ("pixel format", self._apply_pixel_format),
                       ("mirror", self._apply_reverse), ("region", self._apply_roi),
                       ("packet size", self._apply_transport), ("trigger", self._apply_trigger)]
+        elif float(s.rotation or 0) % 360 != 180:
+            self.software_angle = float(s.rotation or 0) % 360
         steps += [("exposure", self._apply_exposure), ("gain", self._apply_gain),
                   ("white balance", self._apply_white_balance), ("gamma", self._apply_gamma),
                   ("black level", self._apply_black_level), ("frame rate", self._apply_frame_rate),
@@ -545,6 +569,12 @@ class PylonCamera:
         if getattr(s, "neutral_balance", False):
             self.set_neutral_balance()
             return
+        red, blue = float(getattr(s, "balance_red", 0) or 0), float(getattr(s, "balance_blue", 0) or 0)
+        if red > 0 and blue > 0 and not s.auto_white_balance:
+            # the colour gains kept in the settings, every time: whatever the
+            # camera was left with (a power cut, another program) is replaced
+            self.set_balance_ratios(red, blue)
+            return
         if auto is not None:
             auto.SetValue("Continuous" if s.auto_white_balance else "Off")
 
@@ -567,8 +597,36 @@ class PylonCamera:
         return True
 
     def white_balance_once(self):
-        """Balance white once on what the camera sees now, then hold it."""
+        """The camera's own balance (makes the whole picture's average grey).
+        Not used on boards -- a green board balanced so came out pink; see
+        balance_on_white."""
         return self._set_enum(["BalanceWhiteAuto"], "Once")
+
+    def balance_ratios(self):
+        """{"Red", "Green", "Blue"} colour gains now, or None."""
+        sel = self._first_node(["BalanceRatioSelector"])
+        ratio = self._first_node(["BalanceRatioAbs", "BalanceRatio"])
+        if sel is None or ratio is None:
+            return None
+        out = {}
+        for c in ("Red", "Green", "Blue"):
+            sel.SetValue(c)
+            out[c] = float(ratio.GetValue())
+        return out
+
+    def set_balance_ratios(self, red, blue, green=1.0):
+        """Fixed colour gains (automatic balance off). True when set."""
+        auto = self._first_node(["BalanceWhiteAuto"])
+        if auto is not None:
+            auto.SetValue("Off")
+        sel = self._first_node(["BalanceRatioSelector"])
+        ratio = self._first_node(["BalanceRatioAbs", "BalanceRatio"])
+        if sel is None or ratio is None:
+            return False
+        for c, v in (("Red", red), ("Green", green), ("Blue", blue)):
+            sel.SetValue(c)
+            ratio.SetValue(max(ratio.GetMin(), min(ratio.GetMax(), float(v))))
+        return True
 
     def _apply_pixel_format(self, s):
         if s.pixel_format and s.pixel_format != "auto":
@@ -623,9 +681,8 @@ class PylonCamera:
     def _apply_reverse(self, s):
         """Mirroring and rotation. A half turn is the same as mirroring both
         ways, which the sensor does for free; it is combined with the mirror
-        settings here. Quarter turns -- and a half turn on a camera without
-        ReverseX/Y -- are done in software on each frame (turn_code)."""
-        rot = int(getattr(s, "rotation", 0) or 0) % 360
+        settings here. Other angles are applied to each captured frame."""
+        rot = float(getattr(s, "rotation", 0) or 0) % 360
         half = rot == 180
         ok_x = self._set_bool(["ReverseX"], bool(s.reverse_x) != half)
         ok_y = self._set_bool(["ReverseY"], bool(s.reverse_y) != half)
@@ -634,7 +691,7 @@ class PylonCamera:
             # undo whatever half-flip landed, then turn in software
             self._set_bool(["ReverseX"], bool(s.reverse_x))
             self._set_bool(["ReverseY"], bool(s.reverse_y))
-        self.turn_code = turn_code(rot, hardware_half)
+        self.software_angle = 0.0 if hardware_half else rot
 
     def _apply_roi(self, s):
         """A sensor region: smaller frames transfer faster. None leaves the
@@ -865,14 +922,25 @@ class PylonCamera:
             self.last_grab_error = None
             converted = self.converter.Convert(res)
             arr = converted.GetArray()
-            if self.turn_code is not None:
-                return cv2.rotate(arr, self.turn_code)       # a new, contiguous array
-            return np.ascontiguousarray(arr)
+            return rotate_frame(arr, self.software_angle)
         finally:
             try:
                 res.Release()
             except Exception:
                 pass
+
+    def removed(self):
+        """The camera was unplugged or lost from the network."""
+        try:
+            return self.cam is not None and bool(self.cam.IsCameraDeviceRemoved())
+        except Exception:
+            return False
+
+    def grabbing(self):
+        try:
+            return self.cam is not None and bool(self.cam.IsGrabbing())
+        except Exception:
+            return False
 
     def close(self):
         try:
@@ -901,6 +969,10 @@ class CameraThread(threading.Thread):
         super().__init__(daemon=True)
         self.index = index
         self.settings = settings or CameraSettings()
+        # the camera's own settings (Settings > Camera, Live Camera); a job's
+        # exposure (frame_at_exposure) is laid over them for its picture only
+        self.base_settings = self.settings
+        self._job_ms = None            # the job exposure the camera has now, None: base
         self.prefer_pylon = prefer_pylon and PYLON_AVAILABLE
         self.alive = False
         self.backend = None            # set once we know: "pylon" | "opencv"
@@ -964,9 +1036,14 @@ class CameraThread(threading.Thread):
                 return
             except CameraError as e:
                 self.last_error = str(e)
+                was_running = self.backend == "pylon"
+                self.alive = False
                 if self._pylon_cam is not None:
                     self._pylon_cam.close()
-                if self.address or list_devices():
+                self._service_calls()             # anyone waiting gets an answer
+                # was_running: unplugged after it ran -- it is no longer listed,
+                # and falling back would have opened a webcam instead
+                if was_running or self.address or list_devices():
                     # A Basler camera was asked for, or exists, and failed:
                     # falling back to OpenCV device N would quietly inspect
                     # some other camera -- a laptop webcam -- instead of the
@@ -1040,7 +1117,18 @@ class CameraThread(threading.Thread):
                 frame = self._pylon_cam.grab(500)
             except CameraError as e:
                 self.last_error = str(e)
+                if self._pylon_cam.removed():
+                    # Unplugged: retrying here kept the thread "alive" with no
+                    # frames for ever. Ended, the next part opens it again.
+                    raise CameraError("The camera was disconnected (%s)" % e)
                 time.sleep(0.2)
+                continue
+            if frame is None and not self._pylon_cam.grabbing():
+                # grab() returns at once when not grabbing: this loop ran
+                # ~850 000 times a second on one core
+                if self._pylon_cam.removed():
+                    raise CameraError("The camera was disconnected")
+                time.sleep(0.05)
                 continue
             if frame is not None:
                 with self._lock:
@@ -1106,9 +1194,7 @@ class CameraThread(threading.Thread):
                 self._mark_applied(gen)
             ok, frame = cap.read()
             if ok:
-                code = turn_code(getattr(self.settings, "rotation", 0))
-                if code is not None:
-                    frame = cv2.rotate(frame, code)
+                frame = rotate_frame(frame, self.settings.rotation)
                 with self._lock:
                     self._frame = frame
                     self._seq += 1
@@ -1117,15 +1203,56 @@ class CameraThread(threading.Thread):
         self.alive = False
         cap.release()
 
-    def update_settings(self, settings):
+    def update_settings(self, settings, temporary=False):
         """Safe to call from the UI thread while running -- applied on the
         camera's own thread on the next loop iteration, not here, since Pylon
-        node access from two threads at once is not guaranteed safe."""
+        node access from two threads at once is not guaranteed safe.
+        temporary: for one picture (a job's exposure, a capture sequence);
+        otherwise these become the camera's own settings."""
         with self._lock:
             self.settings = settings
+            if not temporary:
+                self.base_settings = settings
+                self._job_ms = None
             self._gen += 1
             self._settings_dirty = True
             return self._gen
+
+    def frame_at_exposure(self, ms, settle=3, timeout_s=3.0, gain=None):
+        """A frame taken at this exposure (ms; None: the camera's own
+        setting) and gain (the camera's own unit; None: its own setting),
+        exposed after the change when there was one. A job taught at its own
+        exposure or gain (the AI reference image, Picture settings) keeps
+        them for its pictures; the other jobs get the camera's setting back.
+        They are changed only when they differ from what the camera has."""
+        with self._lock:
+            base = self.base_settings if self.base_settings is not None else self.settings
+            now = self._job_ms
+        want = None if ms is None else float(ms)
+        if want is not None and not base.auto_exposure \
+                and abs(want - float(base.exposure_ms)) < 1e-3:
+            want = None
+        g = None if gain is None else float(gain)
+        if g is not None and not base.auto_gain and abs(g - float(base.gain_db or 0)) < 1e-3:
+            g = None
+        key = None if want is None and g is None else (want, g)
+        if key == now:
+            return self.frame_after(None, settle, timeout_s)
+        if key is None:
+            gen = self.update_settings(base)
+        else:
+            s = base.copy()
+            if want is not None:
+                s.auto_exposure = False
+                s.exposure_ms = want
+            if g is not None:
+                s.auto_gain = False
+                s.gain_db = g
+            gen = self.update_settings(s, temporary=True)
+            with self._lock:
+                self._job_ms = key
+        slow = (max(1, settle) + 1) * float(want or base.exposure_ms or 0) / 1000.0
+        return self.frame_after(gen, settle, timeout_s + slow)
 
     def _mark_applied(self, gen):
         with self._lock:
@@ -1171,7 +1298,7 @@ class CameraThread(threading.Thread):
         give the new capture the old exposure -- the kind of fault that shows up
         as an intermittent false reject rather than an error."""
         out = {}
-        base = self.settings
+        base = self.base_settings if self.base_settings is not None else self.settings
         for cap in captures:
             ms = cap.get("exposure_ms")
             if ms is not None:
@@ -1181,7 +1308,9 @@ class CameraThread(threading.Thread):
                 if cap.get("gain") is not None:
                     s.auto_gain = False
                     s.gain_db = float(cap["gain"])
-                gen = self.update_settings(s)
+                gen = self.update_settings(s, temporary=True)
+                with self._lock:
+                    self._job_ms = -1.0          # not a job's: the next job resets
                 need_new = max(1, settle)
             else:
                 gen, need_new = None, 1
@@ -1201,3 +1330,73 @@ class CameraThread(threading.Thread):
         self.alive = False
         if self.is_alive() and threading.current_thread() is not self:
             self.join(timeout=timeout_s)
+
+
+# ---------------------------------------------------------------- white balance
+# The camera's own "Balance Once" makes the average of the whole picture grey.
+# A board is mostly green, so it took the green out and every picture came out
+# pink (gains red 4.7, blue 6.1 measured on the line camera). White-patch
+# balance instead: the whitest things in view -- labels, silkscreen, metal
+# cages, pads -- are made white. Measured on the line board's white label:
+# from B 255 / G 127 / R 247 to B 198 / G 194 / R 189 in four pictures.
+def white_patch(img, share=0.005, min_pixels=150):
+    """((B, G, R) mean, (B, G, R) clipped) of the whitest pixels in view --
+    ranked by their weakest colour, so a bright yellow or green part does not
+    count as white -- or None when nothing light is in view. clipped: which
+    colours are burnt out there (their mean is then only a lower bound)."""
+    import numpy as np
+    if img is None or img.ndim != 3:
+        return None
+    px = img[::4, ::4].reshape(-1, 3).astype(np.float32)
+    if len(px) < min_pixels:
+        return None
+    weakest = px.min(1)
+    n = max(min_pixels, int(len(px) * share))
+    top = px[np.argsort(weakest)[-n:]]
+    if top.max(1).mean() < 60:
+        return None                      # nothing light: in the dark, or no white in view
+    mean = top.mean(0)
+    return tuple(float(v) for v in mean), tuple(bool(v >= 245) for v in mean)
+
+
+def balance_on_white(call, grab, steps=8, tol=0.03, dim=None):
+    """Verify the gains on a fresh frame. Green is the reference channel.
+
+    When green clips, reducing red and blue makes even a white card green.
+    Ask the light controller for less light, or leave the gains alone.
+    """
+    original = None
+    verified = False
+    try:
+        for attempt in range(steps + 1):
+            m = white_patch(grab())
+            if m is None:
+                return False, ("nothing white in view - switch the light on and put a white "
+                               "label or card under the camera")
+            (b, g, r), (cb, cg, cr) = m
+            if cg:
+                if attempt < steps and dim is not None and dim():
+                    continue
+                return False, "white is overexposed - reduce the light or exposure"
+            if not (cb or cr) and g > 0 and max(abs(r - g), abs(b - g)) <= tol * g:
+                verified = True
+                return True, "white balanced"
+            if attempt == steps:
+                break
+            rt = call(lambda pc: pc.balance_ratios() if pc is not None else None)
+            if not rt:
+                return False, "this camera cannot set its colour gains"
+            if original is None:
+                original = dict(rt)
+            # Fixed settings use green = 1. Account for any previous auto gain.
+            green = rt.get("Green", 1.0)
+            red = rt["Red"] / green * (0.6 if cr else g / max(r, 1.0))
+            blue = rt["Blue"] / green * (0.6 if cb else g / max(b, 1.0))
+            red, blue = (min(15.98, max(0.1, x)) for x in (red, blue))
+            if not call(lambda pc: pc is not None and pc.set_balance_ratios(red, blue)):
+                return False, "the camera did not apply the colour gains"
+        return False, "white balance did not settle - put a white card under the camera"
+    finally:
+        if original is not None and not verified:
+            call(lambda pc: pc is not None and pc.set_balance_ratios(
+                original["Red"], original["Blue"], original.get("Green", 1.0)))

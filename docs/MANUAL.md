@@ -135,25 +135,26 @@ arrow keys to nudge, Del to remove, wheel to zoom, space-drag to pan.
 **4 · Check dataset.** Flags thin classes and imbalance *before* you spend GPU
 hours discovering them.
 
-**5 · Export for training.** Writes a standard Ultralytics folder:
+**5 · Export for training.** Writes a standard YOLO-format folder:
 
 ```
 <model>_dataset\
   images\train\  images\val\
   labels\train\  labels\val\
   data.yaml
-  train.py          <- tuned for inspection, read the comments
+  train.bat         <- Vision on Rust, tuned for inspection
   README.txt
 ```
 
-**6 · Train on a GPU machine.**
+**6 · Train on a PC with a graphics card** (any make, 4 GB or more). Put
+Vision on Rust's `vforge.exe` (from `models\forge\`) beside `train.bat`, or
+set `VFORGE` to its path, and run:
 
 ```
-pip install ultralytics
-python train.py
+train.bat
 ```
 
-Read the mAP50 it prints at the end:
+No Python and no Ultralytics. Read the best mAP50 it prints:
 
 | mAP50 | Meaning |
 |---|---|
@@ -161,12 +162,12 @@ Read the mAP50 it prints at the end:
 | 0.85 – 0.95 | usable, expect occasional misses |
 | below 0.85 | label more images, not more epochs |
 
-The last line is the path to `best.onnx`.
+The model is `runs\best.onnx`.
 
 **7 · Deploy.** Copy `best.onnx` into `projects\<model>\models\`. Switch to
 Inspect, add **Tools → Trained models → Detect with YOLO**, draw its region, set
 *Model file* to `models/best.onnx`. No GPU needed — inference is one forward pass
-and runs 15–40 ms on CPU with yolov8n.
+and runs 15–40 ms on CPU with the small (n) network.
 
 Class names travel inside the ONNX file, so the tool discovers them itself.
 
@@ -346,6 +347,11 @@ focusing and choosing an exposure. It has:
 - *Exposure* and *Gain* (labelled raw or dB to match the camera), applied live.
   They are remembered per camera and used whenever a job opens that camera, so
   set them here once the lighting is fixed. *Auto* is for looking around only.
+- Use *Camera angle* to level the board against a grid line. Release the slider
+  to save the angle for this camera. You can also enter the value in
+  *Settings > Camera*. Angles between quarter turns expand the frame to keep
+  its corners. Capture a fresh reference and verify existing check positions
+  after changing the camera angle.
 - *Guide*: a centre cross, a thirds grid or a 10 x 10 grid over the image, to
   line the part up the same way every time.
 - The status line: resolution, frames per second, brightness, the share of
@@ -450,7 +456,7 @@ check.
 
 In a job editor, **Find parts (AI)** opens a panel beside the picture:
 
-1. *Area*: the whole picture, or *Draw area...* and drag round the board.
+1. Choose *Whole picture*, or use *Draw area...* and set *Area angle* to line the search up with the board.
 2. *Find parts*: a neural network on the graphics card proposes every
    component -- a few seconds for a whole 20-megapixel board (5.4 s for the
    20-megapixel server board, 259 parts of 48 types, RTX 5060).
@@ -459,9 +465,9 @@ In a job editor, **Find parts (AI)** opens a panel beside the picture:
    box to drop it or bring it back; untick a type to drop all of them; name a
    type ("inductor") and its checks are called inductor_01, inductor_02...;
    *Sensitivity* re-filters at once without running the network again.
-   *Find all like this...*: drag round one part and every copy of it is found,
-   turned or not -- the 16 SFP cages in 45 ms. The network is weakest where a
-   board is most regular, and matching one example is strongest there.
+   With *Find all like this...*, draw tightly around one example. The matcher
+   checks orientations around a full turn inside the search area. Adjust *alike*
+   and draw the example again to change how closely copies must match.
 4. *Add N checks*: one **Part present** check per kept part, in one step
    (Ctrl+Z takes them all back). Each is an ordinary check: move, resize,
    rename or delete its box like any other.
@@ -469,17 +475,41 @@ In a job editor, **Find parts (AI)** opens a panel beside the picture:
 On that board, with two parts painted out, exactly those two checks failed and
 the 212 others passed; 214 checks run in about 1 s (4.5 ms each).
 
-The network is Ultralytics **YOLOE-26s**, prompt-free (September 2026) -- trained
-to find "anything", so it needs no training on your boards. Its own names for
-things are meaningless on a PCB, so `make_part_model.py` cuts them out of the
-model (125x less data back from the GPU; 40 ms per 1280-pixel tile). It runs
+The network is our own one-class "part" detector, trained with **Vision on
+Rust** (no Ultralytics code or weights): FICS-PCB's 30 photographed boards plus
+the line's own boards' checked parts, 640-pixel tiles, box + score. It runs
 through onnxruntime-directml on the GPU, or the CPU with `VS_DEVICE=CPU`.
 `part_finder.py` does the rest: full-resolution tiles at three zooms so small
 and large parts are both seen, duplicates merged, a box round a group of parts
 told from one big part by which side the network is surer of, bare board and
-the fixture beside the board left out. Model file: `models/parts/parts_yoloe26s.onnx`
-(47 MB). The weights are AGPL-3.0 (Ultralytics): fine for use in-house; selling
-a product with the model inside needs Ultralytics' licence.
+the fixture beside the board left out. Model file:
+`models/parts/parts_general.onnx` (12 MB), made by `scripts/make_part_model.py`
+(the recipe and dataset tools are in `scripts/part_model/`).
+
+It replaced Ultralytics YOLOE-26s (AGPL-3.0). Measured with the area round the
+checks selected, at the default sensitivity:
+
+| Job | Checked parts | Ours | YOLOE |
+|---|---|---|---|
+| A | 129 | 88 in 1.9 s | 27 in 27.5 s |
+| B | 40 | 38 | 26 |
+| C | 23 | 23 | 1 |
+| D | 13 | 10 | 13 |
+| E | 16 | 3 | 2 |
+
+Every job here had its checked parts taught. Before board A
+was taught, ours already found 38 of its 129 (YOLOE 27). Ours is surer of
+what it finds and 15x faster, but proposes only kinds of part it was taught:
+on board A it still leaves out the black inductors and round capacitors,
+which no job taught it. Those are drawn by hand, or found with *Find all like this*. YOLOE is never
+used now, even on a developer PC that still has `parts_yoloe26s.onnx`; the
+installer ships neither YOLOE nor the earlier YOLO11 board model. FICS-PCB's licence is not stated (its paper is CC BY): fine in-house;
+ask its authors before selling a product with this model.
+
+Picking the board's colour (for the bare-board test) now samples a thin ring
+round every proposed box, by hue first. Before, a whole picture with more
+black tray than board took the tray for the board, and every part on the board
+was dropped.
 
 ## Teaching: the teach picture, and what a drawn box becomes
 
@@ -783,9 +813,9 @@ or `CPU` by hand still decides.
 
 | Part | Chosen from |
 |---|---|
-| Networks (text reading, Find parts, Trained surface, YOLO, Classify) | the GPU when a GPU runtime is installed and the card has 2 GB of its own or more; else the processor |
+| Networks (text reading, Find parts, Trained surface, YOLO, Classify) | the processor when it has 16 threads or more and 16 GB of memory -- checks then run side by side, faster than DirectML (line PC: 1.1 s against 2.2 s per picture); else the GPU when a GPU runtime is installed and the card has 2 GB of its own or more; else the processor |
 | Text-reading models | medium on a GPU with 6 GB or more (when present); on the processor the smallest first |
-| Training a part detector | an NVIDIA card with 4 GB or more and driver R570+ (CUDA 12.8): YOLO11 small at batch 4 with 8 GB, nano with less |
+| Model teaching run with Vision on Rust | any graphics card with 4 GB or more (Vulkan): network n at batch 16 with 8 GB, fewer at once with less |
 
 **Minimum and recommended**
 
@@ -793,32 +823,28 @@ or `CPU` by hand still decides.
 |---|---|---|
 | Everything, on the processor | Windows 10/11 64-bit, 4 cores, 8 GB | 8 cores, 16 GB (a 20 MP picture is 60 MB) |
 | Networks on the GPU | any DirectX 12 card, 2 GB of its own | 4 GB or more |
-| Training the part detector | NVIDIA, 4 GB, driver R570+ | NVIDIA, 8 GB (the line's RTX 5060) |
+| Training (Vision on Rust) | any graphics card, 4 GB (Vulkan) | 8 GB (the line's RTX 5060) |
 
-Without an NVIDIA card a part detector is trained on a PC that has one, and
-`models/parts/parts_trained.onnx` copied across.
+Without such a card a model is trained on a PC that has one and copied across.
 
 ## A part detector trained on the board (scripts/train_parts.py)
 
 The general Find parts network was never taught what a component is: on twelve
-pictures of one unmoved board it reported 243 to 257 parts. A YOLO11 detector
-is trained on the board itself, on this PC's GPU:
+pictures of one unmoved board it reported 243 to 257 parts. A detector is
+trained on the board itself with Vision on Rust, on this PC's graphics card:
 
     python scripts/train_parts.py capture local\parts_ds
     python scripts/train_parts.py label   local\parts_ds
-    C:\Users\ADMIN\vision-station-train\Scripts\python scripts/train_parts.py train local\parts_ds
+    python scripts/train_parts.py train   local\parts_ds
     python scripts/train_parts.py compare local\parts_ds
 
 *capture* takes pictures at three light levels (the camera's automatic
 exposure and gain off); *label* runs the general finder on every picture and
 keeps the parts found in at least 60 % of them, at their median box -- what
 flickers is what is trained away (242 parts on the line's board) -- and cuts
-tiles at the finder's three zooms; *train* runs Ultralytics in its own
-environment `C:\Users\ADMIN\vision-station-train` -- outside the project:
-made inside it, VS Code took it for the project's Python and the program
-would not start -- (PyTorch with CUDA 12.8; kept apart so it cannot
-disturb the application's onnxruntime-directml and OpenCV), one class, input
-1280, and exports `models/parts/parts_trained.onnx`; *compare* measures both
+tiles at the finder's three zooms; *train* runs Vision on Rust
+(`models/forge/vforge.exe`), one class, input 1280, and exports
+`models/parts/parts_trained.onnx`; *compare* measures both
 models' repeatability on fresh pictures. Find parts uses the trained model
 whenever it is there, and says which model it uses.
 
@@ -834,7 +860,115 @@ whenever it is there, and says which model it uses.
   whole reference for every check (2-3 ms each). Reading a PNG from disk is
   about 130 ms of what remains; a camera does not pay it.
 
+## Vision Result: the result-only program
+
+`VisionResult.exe` (beside `VisionStation.exe`; from source `run_result.bat`)
+runs an application on the line and shows its results. Nothing can be taught
+there. Teach in Vision Station, then use File > Export Package to write a
+`.vsp` file. Copy the file to the line PC, start Vision Result and open the
+package with the folder button. It reopens the last package at the next
+start; `VisionResult.exe D:\line\app.vsp` opens a given one.
+
+It runs everything Vision Station runs on the line: the camera, the light,
+the barcode gate and scanner, one job at a time with Undo and Cancel board,
+job folders, XML, result pictures and the line connection. The gear opens
+the same Settings (camera, light, barcode, XML, results). They are shared
+with Vision Station on the same PC.
+
+The screen shows:
+- A strip across the top with the board's path: barcode, each job, then the
+  result. Click a job to show its picture.
+- The picture with each check's region drawn as it is inspected, and the
+  checks below it, failures first.
+- The board card (scan field, Capture, Undo last job, Cancel board), or Run
+  once and Run continuously when barcodes are off.
+- The last board's PASS or FAIL, the recent boards, and the counts.
+
+**The exact job location is not set.** When a job's folder or files are not
+on this PC (the package came from another PC and the source was never
+changed), or the job has no image source, that job shows NOT SET in amber.
+It cannot be inspected until it is changed. Press *Change source...* to pick
+a folder of this PC; a job folder stays a job folder, so each picture is
+deleted once taken. *Use camera 0* switches the job to the camera instead.
+The change is kept with this package on this PC, in
+`%LOCALAPPDATA%\VisionResult\apps`. A newly exported package starts again
+from what was taught.
+
+F11 switches full screen. A USB scanner's keys reach the scan field wherever
+the focus is.
+
+## Model teaching run on a camera: positions
+
+A camera job is taught in rounds. Place the board, then press *Take 5
+pictures*: one picture is taken at each of the five light levels. Move or tilt
+the board and take another round. Three positions or more teach a tilted board
+best. The network's own synthetic copies turn a board only +-4 degrees, so a
+board that may lie tilted further must be photographed tilted. Press *Train now*
+when you have enough positions.
+
+The good pictures pile up: each teaching also learns from the earlier
+teachings' pictures (at most 60, oldest dropped first). They appear in each
+check's good examples. Untick *Also teach the N good pictures from earlier
+teachings* to start over.
+
+When the training finishes, *Test on live camera* inspects the camera picture
+again and again. It shows every check as passing or failing, its AI confidence
+now, and the lowest confidence since the test started, so you can tilt the
+board by hand and watch whether the checks hold. Nothing is saved or counted.
+The job's menu also has *Live test on camera...*.
+
+## The AI engine: Vision on Rust
+
+A Model teaching run trains the job's model with **Vision on Rust**, this
+application's own detector. Its network, training and ONNX export are written
+in Rust on the burn library (MIT or Apache-2.0), and it is trained from scratch
+on the job's own pictures. No Ultralytics code or weights are involved, and
+there is no Python training environment to install. It runs on any graphics
+card with 4 GB or more (Vulkan), not only NVIDIA.
+
+Ultralytics YOLO, the earlier trainer, is gone (its code and weights are
+AGPL-3.0). A job taught by it before keeps working: its `advanced/model.onnx`
+runs as before, and its next teaching run starts Vision on Rust from scratch.
+
+*AI model size* picks Vision on Rust's network:
+
+| Setting | Network | Batch on an 8 GB card |
+|---|---|---|
+| Small | n | 16 |
+| Medium | s | 8 |
+| Large | m | 4 |
+| Extra large | l | 2 |
+
+A YOLO26 size saved by an earlier version takes the network of the same size.
+
+The network looks at the teaching tiles at 640 px. Vision Station's tiles
+are 1280 px, so `model.json` stores zoom / 2 and imgsz 640, and the run reads
+the model at that scale.
+
+A first teaching run trains 40 passes. A teaching run after that starts from
+the job's last model (`advanced/model.vfm`) and trains half as many.
+
+Measured with the teaching run's own test, on two real jobs:
+
+| Job | Checks learned | Missing parts caught | Test time | Ultralytics yolo11 |
+|---|---|---|---|---|
+| A | 22/22 | 22/22 | 13 s | 22/22, 22/22, 162 s |
+| B | 31/31 | 30/30 | 11 s | 30/31, 30/30, 56 s |
+
+A whole teaching run on job B took 25 minutes on the RTX 5060.
+
+**Where the files are:** the trainer is `models/forge/vforge.exe`, with
+`WebView2Loader.dll` beside it. `VS_FORGE` can point elsewhere. The packaged
+application ships the folder. Vision on Rust is its own project, with its own
+window for training outside a job: see its README.
+
 ## The look
+
+Frosted glass (Settings > General) now reaches every window: Live Camera, tool
+windows, and dialogs that were built before glass was switched on and kept
+hidden. A main window whose native window existed before glass was prepared is
+also made again. Switching glass off turns every window solid again, hidden
+ones included.
 
 Icons are the **Phosphor** set (MIT licence) through **QtAwesome** (MIT
 licence) -- one current family of line icons for every action and tool; the
@@ -1658,6 +1792,17 @@ the reference image -- so a dropped camera would inspect the stored golden image
 and pass, the worst failure a vision system can have. Continuous runs keep
 retrying while the camera recovers.
 
+**Job folders.** Choose *Folder* and tick *Job folder: oldest picture first,
+deleted once taken*. Give each job its own folder (for example `Job 1`,
+`Job 2`, ... `Job N`). Each run takes the oldest picture in the job's folder
+and deletes it from the folder, so the same picture is never inspected twice or
+for another board. Pictures that are still being written are waited for. A
+picture that will not load is renamed `<name>.unreadable` so it does not block
+the folder. Keep result pictures on (Settings > Results) if you need a copy.
+With barcodes and *One job at a time*, a board's next job is inspected as soon
+as its picture lands in that job's folder; Capture is not needed. In a
+continuous run, a job whose folder is empty waits without an error.
+
 ### Jobs and Posted Items
 
 File -> New Application makes a multi-job application from a first image, with
@@ -2128,29 +2273,14 @@ pixel-by-pixel trained tool rejected a good part rotated 3.7 degrees and exposed
 it. Regions are now always cut in the part's own coordinate space, which is the
 point of a fixture.
 
-## The stack: OpenCV, OpenVINO, Qt - trained on Colab
+## The stack: OpenCV, OpenVINO, Qt - trained with Vision on Rust
 
 **OpenCV** does every classical tool: alignment, counting, colour, defects,
 measurement, text preprocessing. **Qt** (through PySide6) is the interface.
-**OpenVINO** runs the trained models - YOLO, AI surface check, AI text
-detection - on the CPU, with onnxruntime as the fallback. Models are trained on
-**Colab**, so the line PC needs no GPU at all.
-
-### Training on Colab
-
-Open `train_on_colab.ipynb` in Colab and set the runtime to T4 GPU. It covers:
-
-1. **YOLO** from images labelled in the Label workspace: upload the exported
-   dataset zip, train, download `best.onnx`, drop it into
-   `projects/<model>/models/`. Augmentation is set for inspection -- no
-   mirroring, since a mirrored board is a different part; modest rotation;
-   strong brightness variation, because lighting drift is the usual enemy.
-2. **The text detector**, retrained for longer on a GPU than the fifteen CPU
-   minutes it shipped with.
-
-The notebook was checked here by running its GPU patch against the real
-training script end to end: every patch target matches exactly once, and the
-patched script trains and exports. It has not been run on Colab itself.
+**OpenVINO** runs the trained models - detectors, AI surface check, AI text
+detection - on the CPU, with onnxruntime as the fallback. Detectors are
+trained with **Vision on Rust** (`models/forge/vforge.exe`) on any PC with a
+graphics card, so the line PC itself needs no GPU.
 
 ### OpenVINO, and why precision defaults to accuracy
 
@@ -2240,6 +2370,24 @@ The reader uses the best set present (`det_medium`/`rec_medium` before
 `det_small`/`rec_small`). An exported package carries the models with it, so a
 line PC needs only onnxruntime - no PaddleOCR. Without the files, PaddleOCR is
 used on the CPU if it is installed.
+
+**OpenCV's AI networks** (`python scripts/get_cv_ai_models.py`, about 1.1 MB
+into `models/cvai`, each file checked by SHA-256; exported packages carry them):
+
+- *Read code* > *AI QR reader when the others fail* (`ai_qr`, on): OpenCV's
+  WeChat QR reader - one CNN finds the code, a second sharpens it - is tried
+  on each picture variant after pyzbar and OpenCV's classic readers, before
+  DataMatrix. Synthetic small/blurred/low-contrast QR codes: 15 of 28 read
+  against 11 of 28 without it, no wrong reads, no extra time on a region
+  without a code. `read_from` then ends in `AI QR reader`.
+- *Read text* / *Verify text* > *Sharpen small text (AI)* (`ai_upscale`,
+  off): the region is enlarged 2x by ESPCN super-resolution before reading
+  (regions up to 1,200 px; 7-80 ms). On the 108 real text checks x 5 picture
+  variants (540 runs): 1 fail turned to pass (a blurred `518` read as `R15`),
+  none the other way, average score unchanged, but some readings change
+  (`R15` -> `RIS`, passing only through look-alikes). Turn it on per check
+  for tiny print, then verify with known good and bad parts. FSRCNN was
+  tried as well and turned 2 passes to fails.
 
 **Install exactly one onnxruntime build.** `onnxruntime`, `onnxruntime-directml`
 and `onnxruntime-gpu` all provide the same module; installing the plain one
@@ -2689,6 +2837,7 @@ bench_measure.py  measurement and calibration accuracy audit
 bench_tools.py  counting, colour, defect and presence accuracy audit
 bench_defaults.py  every tool built the way the UI builds it
 get_ocr_models.py  fetches the text reader's networks into models/ocr
+get_cv_ai_models.py  fetches OpenCV's AI QR reader and text upscaler into models/cvai
 make_backbone.py  builds the deep surface model's network
 models/ocr  the text reader's networks (PP-OCRv6, ONNX)
 inference.py  OpenVINO / onnxruntime backend shared by every model tool
@@ -2722,7 +2871,6 @@ tests_package.py  tests for packages and the runtime
 run_classic.bat  the classic single window
 build_chassis_job.py  builds the seven-side chassis job from its photographs
 bench_inference.py  run on the line PC to choose runtime and precision
-train_on_colab.ipynb  trains YOLO and the text detector on a free Colab GPU
 exposure.py  clipping measurement and the automatic exposure search
 preflight.py  environment check: what is installed and what it costs you
 testdata/    a real faceplate crop used as a regression fixture

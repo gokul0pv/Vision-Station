@@ -27,17 +27,62 @@ The policy (Light below), chosen by the user:
                                   picture (a job whose image source is the
                                   camera), for a whole continuous run, and
                                   while Live Camera is open for aiming
-    the application closes        back to how it was found: its brightness,
-                                  light on
+    the application closes        its brightness back as found; the light
+                                  left on or off as the application had it
+                                  (on_close "keep", 12-16: a light switched
+                                  off came on at every close). on_close "on":
+                                  switched on, the controller's own state
 
 Measured with the acA5472-5gc: the frame after 'on' is fully lit; the frame
 being exposed at the moment of switching is half lit. A Run waits for three
 fresh frames after it starts, so switching on just before the grab is enough.
 """
 import atexit
+import os
+import sys
 import threading
 import time
 from functools import reduce
+
+# The application's light (the last Light made): pictures saved from the
+# camera are tagged with the level it gave them (level_now).
+_APP = None
+_LOGGED_START = False          # log_start() written for this process
+
+
+def level_now():
+    """The brightness the light is giving the camera now (channel 1), or
+    None when it is not under control or not on."""
+    a = _APP
+    if a is None or not a.enabled or a.is_on is not True or a.sent_level is None:
+        return None
+    return int(a.sent_level)
+
+
+def log(msg):
+    """One line to logs/light.log (kept under 1 MB): the exe has no console,
+    and the light's failures and levels were seen nowhere."""
+    try:
+        from vision_station import paths
+        os.makedirs(paths.LOGS, exist_ok=True)
+        f = os.path.join(paths.LOGS, "light.log")
+        if os.path.exists(f) and os.path.getsize(f) > 1_000_000:
+            os.replace(f, f + ".1")
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+def log_start():
+    """The program and build that takes the light, once per start: which
+    exe was running is then in the log beside what it did."""
+    try:
+        from vision_station import paths
+        log("start %s, build %s, PID %d" % (os.path.basename(sys.executable),
+                                             paths.build_stamp(), os.getpid()))
+    except Exception:
+        pass
+
 
 BAUD = 9600
 CHANNELS_MAX = 4
@@ -49,6 +94,7 @@ DEFAULTS = {
     "set_brightness": False,   # False: leave the brightness set on the controller
     "brightness": [255, 255, 255, 255],
     "always_on": True,
+    "on_close": "keep",        # "keep": on/off as left; "on": switched on at close
     # timing: the light switched on this long before a Run's picture is
     # taken, and kept on this long after it
     "on_before_ms": 150,
@@ -87,20 +133,51 @@ def measure(img):
     out is any colour channel at white: one colour can saturate while the
     grey is only
     0.59 of white, and a grey test never saw it."""
-    import cv2
-    import numpy as np
     if img is None or getattr(img, "size", 0) == 0:
         return None
-    small = img[::4, ::4]
-    g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
-    hot = small.max(axis=2) if small.ndim == 3 else small
+    return _measure_now(img)
+
+
+def _measure_now(img):
+    # The same numbers as numpy's max over the colours of a strided view,
+    # three times faster (25 -> 8 ms for 20 MP, on the window's thread every
+    # part): the sample made contiguous once, the brightest colour by OpenCV.
+    import cv2
+    import numpy as np
+    small = np.ascontiguousarray(img[::4, ::4])
+    if small.ndim == 3:
+        g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        b, gg, r = cv2.split(small)[:3]
+        hot = cv2.max(cv2.max(b, gg), r)
+    else:
+        g = hot = small
     return float(g.mean()) / 255.0, float(np.count_nonzero(hot >= CLIP_GREY)) / hot.size
+
+
+_REF_MEASURES = {}      # id(teach picture) -> (weak ref to it, measure)
+
+
+def _measure_reference(reference):
+    """The teach picture's measure, once: it does not change between parts,
+    and target_of and clip_limit each measured it again for every part."""
+    import weakref
+    got = _REF_MEASURES.get(id(reference))
+    if got is not None and got[0]() is reference:
+        return got[1]
+    m = measure(reference)
+    if len(_REF_MEASURES) > 16:
+        _REF_MEASURES.clear()
+    try:
+        _REF_MEASURES[id(reference)] = (weakref.ref(reference), m)
+    except TypeError:                     # not weak-referable: measured each time
+        pass
+    return m
 
 
 def target_of(cfg, reference=None):
     """The mean grey to aim for: the teach picture's, or the fixed one."""
     if cfg.get("target", "reference") == "reference" and reference is not None:
-        m = measure(reference)
+        m = _measure_reference(reference)
         if m is not None:
             return m[0]
     return max(0.02, min(0.95, float(cfg.get("target_percent", 45)) / 100.0))
@@ -113,7 +190,7 @@ def clip_limit(cfg, reference=None):
     setting."""
     base = float(cfg.get("max_clipped", 0.5)) / 100.0
     if cfg.get("target", "reference") == "reference" and reference is not None:
-        m = measure(reference)
+        m = _measure_reference(reference)
         if m is not None:
             return max(base, m[1] * 1.25 + 0.002)
     return base
@@ -227,7 +304,7 @@ def _port_order(name):
 def _open_serial(port, timeout):
     import serial
     return serial.Serial(port, BAUD, bytesize=8, parity="N", stopbits=1,
-                         timeout=timeout, write_timeout=1.0)
+                         timeout=timeout, write_timeout=0.5)
 
 
 class LightController:
@@ -265,8 +342,11 @@ class LightController:
             self.open()
             try:
                 self._s.reset_input_buffer()
+                # write() returns once sent (write_timeout bounds it). No
+                # flush(): pyserial's waits for the out-queue to empty with
+                # no time limit -- a stuck USB adapter held the lock, and the
+                # window waiting on it froze (12-10: 28 s, Write timeout)
                 self._s.write(data)
-                self._s.flush()
                 got = self._s.read(answer_len)
                 if 0 < len(got) < answer_len and got[:1] != b"&":
                     got += self._s.read(answer_len - len(got))
@@ -339,6 +419,9 @@ class Light:
         self.ctl = None
         self.holders = set()
         self.is_on = None             # what was last sent: True, False, None = not yet
+        # on/off as the application last meant it, switched by hand included
+        # (Settings' Light on/off, Live Camera's switch); what a close keeps
+        self.lit = None
         self.on_since = 0.0           # time.perf_counter() when it was last switched on
         self.sent_level = None        # the brightness last sent
         self.error = ""
@@ -349,7 +432,11 @@ class Light:
         self._lock = threading.RLock()
         self.on_change = []           # told (is_on, error) after every change
         self.on_level = []            # told the new brightness when it is changed
+        self._retry_timer = None      # the wanted on/off sent again after a failure
+        self._closed = False
         atexit.register(self.shutdown)
+        global _APP
+        _APP = self
 
     # -- settings ------------------------------------------------------------
     @property
@@ -377,6 +464,7 @@ class Light:
                 if cfg.get("port") != old.get("port"):
                     self.found = {}           # another controller: its own levels
             self.cfg = cfg
+            self._closed = False              # a new setting: in use again (shutdown above)
             self.error = ""
             self._next_try = 0.0
             if self.enabled:
@@ -430,6 +518,13 @@ class Light:
             self._take_home(now)
         self.ctl = c
         self.error = ""
+        if self.sent_level is None and now:
+            self.sent_level = int(now.get(1, next(iter(now.values()))))
+        global _LOGGED_START
+        if not _LOGGED_START:
+            _LOGGED_START = True
+            log_start()
+        log("connected on %s, brightness %s" % (self.cfg.get("port"), now))
         return True
 
     def _take_home(self, now):
@@ -458,6 +553,7 @@ class Light:
         self.is_on = None
         self.sent_level = None
         print("[light] %s" % self.error)
+        log("ERROR %s" % self.error)
 
     def _apply_brightness(self):
         if not self.cfg.get("set_brightness"):
@@ -471,6 +567,26 @@ class Light:
         except LightError as e:
             self._fail(e)
 
+    def _retry_later(self):
+        """The wanted state could not be sent (no answer, port busy): tried
+        again in a few seconds, and again, until it is. Before, nothing sent
+        it again until the next picture -- an 'off' lost to a controller
+        that did not answer left the light on (78 s on the line, 12-10)."""
+        if self._retry_timer is not None or self._closed or not self.enabled:
+            return
+        t = threading.Timer(self.RETRY_S + 0.2, self._retry)
+        t.daemon = True
+        self._retry_timer = t
+        t.start()
+
+    def _retry(self):
+        with self._lock:
+            self._retry_timer = None
+            if self._closed or not self.enabled:
+                return
+            if self.ctl is None or self.is_on != self.wanted():
+                self._update()
+
     def _update(self):
         want = self.wanted()
         if not self.enabled:
@@ -480,21 +596,30 @@ class Light:
             return
         if self.ctl is None:
             if not self._connect():
+                self._retry_later()
                 self._notify()
                 return
             self._apply_brightness()
             if self.ctl is None:
+                self._retry_later()
                 self._notify()
                 return
+        self.lit = want                   # meant, even if lost: the close re-sends it
         try:
             for ch in self.channels():
                 (self.ctl.on if want else self.ctl.off)(ch)
             if want and self.is_on is not True:
                 self.on_since = time.perf_counter()
+            if want != self.is_on:
+                log("%s (for %s), brightness %s" % ("on" if want else "off",
+                                                    ", ".join(sorted(self.holders)) or
+                                                    ("always on" if want else "-"),
+                                                    self.sent_level))
             self.is_on = want
             self.error = ""
         except LightError as e:
             self._fail(e)
+            self._retry_later()
         self._notify()
 
     def _notify(self):
@@ -571,8 +696,47 @@ class Light:
         if lv is None or not self.enabled:
             return None
         if lv != self.sent_level:
-            self.send_level(lv)
+            ok = self.send_level(lv)
+            if not ok:
+                # The controller missed it (12-10 on the line: "Write timeout"
+                # right after "job_1 at level 39"): the picture was then taken
+                # at the last job's level (16-20), too dark for the small R15
+                # print -- NG, and Good on a second run once it had
+                # reconnected. Connected again now and sent again, and the
+                # light switched back on, before the picture.
+                with self._lock:
+                    self._next_try = 0.0
+                ok = self.send_level(lv)
+                if ok:
+                    with self._lock:
+                        if self.wanted() and self.is_on is not True:
+                            self._update()
+                    self.settle()
+            log("job %s at level %d%s" % (pid, lv, "" if ok else
+                                          " NOT SET - the controller did not answer"))
         return lv
+
+    def match_reference(self, reference, grab, progress=None, stop=None):
+        """The level at which the camera's picture is as bright as the
+        reference picture -- for a job whose reference was a file with no
+        light level on it: a teach run and the runs were otherwise taken at
+        whatever the controller had (0 here, so the light looked off). The
+        light is held on meanwhile and left at the level found; None when
+        the light is not under control."""
+        if not self.enabled or reference is None:
+            return None
+        self.hold("match")
+        try:
+            self.settle()
+            cfg = dict(self.cfg, target="reference")
+            lv, mean, clipped, tries = auto_level(
+                self.send_level, grab, target_of(cfg, reference), clip_limit(cfg, reference),
+                progress=progress, stop=stop)
+            log("matched the reference: level %d (grey %.2f, burnt out %.3f, %d tries)" % (
+                lv, mean, clipped, len(tries)))
+            return int(lv)
+        finally:
+            self.release("match")
 
     def forget_job(self, pid):
         """A new teach picture: Keep adjusted starts again from its level."""
@@ -583,16 +747,27 @@ class Light:
             self.cfg["job_levels"] = jl
         self._saved()
 
-    def tune(self, grab, progress=None, stop=None, use_ai=True):
+    def tune(self, grab, progress=None, stop=None, use_ai=True, set_exposure=None,
+             base_ms=None):
         """The clearest light level for a teach picture, from the camera
         (core/light_tuning.py), the light held on meanwhile and left at the
-        level chosen. Returns find_best_level's result."""
+        level chosen. With set_exposure and base_ms, the camera's exposure is
+        then tried at that level too (find_best_exposure) and the result
+        carries "exposure_ms". Returns find_best_level's result."""
         from vision_station.core import light_tuning
         self.hold("teach")
         try:
             self.settle()
-            return light_tuning.find_best_level(self.send_level, grab, use_ai=use_ai,
-                                                progress=progress, stop=stop)
+            got = light_tuning.find_best_level(self.send_level, grab, use_ai=use_ai,
+                                               progress=progress, stop=stop)
+            if set_exposure is not None and base_ms and not (stop is not None and stop()):
+                n = len(light_tuning.LEVELS) + light_tuning.FINE_TRIES
+                got = light_tuning.find_best_exposure(
+                    got, set_exposure, grab, base_ms, use_ai=use_ai, progress=progress,
+                    stop=stop, done=n, total=n + len(light_tuning.EXPOSURE_FACTORS))
+                log("teach: level %d, exposure %g ms (camera's %g ms)" % (
+                    got["level"], got["exposure_ms"], base_ms))
+            return got
         finally:
             self.release("teach")
 
@@ -624,7 +799,7 @@ class Light:
             return None
         m = measure(picture)
         if m is None:
-            return none
+            return None
         target = target_of(self.cfg, reference)
         own = pid is not None and (taught is not None or
                                    pid in (self.cfg.get("job_levels") or {}))
@@ -662,6 +837,8 @@ class Light:
             for ch in self.channels():
                 (self.ctl.on if on else self.ctl.off)(ch)
             self.is_on = None if on != self.wanted() else on
+            self.lit = bool(on)
+            log("%s by hand, brightness %s" % ("on" if on else "off", self.sent_level))
 
     def read(self):
         """{channel: brightness} as the controller has it now."""
@@ -672,12 +849,24 @@ class Light:
 
     # -- the end ---------------------------------------------------------------
     def shutdown(self):
-        """The controller back as it was found: its own brightness, light
-        on -- its state whenever the application is not running. Safe to call
-        twice; also run when Python exits."""
+        """The controller handed back: its own brightness as it was found,
+        and the light on or off as the application left it (on_close
+        "keep") -- or switched on (on_close "on"). Safe to call twice; also
+        run when Python exits.
+
+        12-16: the close always switched the light on, a light the operator
+        had switched off in Vision Station included."""
         with self._lock:
+            if self._closed and self.ctl is None:
+                return                        # handed back already
+            self._closed = True
+            t, self._retry_timer = self._retry_timer, None
+            if t is not None:
+                t.cancel()
+            switch_on = self.cfg.get("on_close", "keep") == "on"
+            restore = self._changed_brightness or getattr(self, "_home_from_saved", False)
             ctl = self.ctl
-            if ctl is None and self.enabled and self.found:
+            if ctl is None and self.enabled and self.found and (switch_on or restore):
                 try:
                     ctl = LightController(self.cfg["port"], self._opener).open()
                 except LightError:
@@ -685,15 +874,27 @@ class Light:
             if ctl is None:
                 return
             handed = False
+            lit = self.lit
             try:
-                if self._changed_brightness or getattr(self, "_home_from_saved", False):
+                if restore:
                     for ch, v in self.found.items():
                         ctl.set_brightness(ch, v)
-                for ch in self.channels():
-                    ctl.on(ch)
+                if switch_on:
+                    for ch in self.channels():
+                        ctl.on(ch)
+                    lit = True
+                elif lit is False:
+                    # a brightness sent while off leaves it off (measured);
+                    # sent once more in case an earlier off was lost
+                    for ch in self.channels():
+                        ctl.off(ch)
                 handed = True
+                log("closed: light %s, brightness %s" % (
+                    {True: "left on", False: "left off", None: "as it was"}[lit],
+                    dict(self.found) if restore else "unchanged"))
             except LightError as e:
                 print("[light] not handed back: %s" % e)
+                log("ERROR at close, not handed back: %s" % e)
             finally:
                 if handed:
                     self.cfg["in_use"] = False      # handed back: nothing owed
@@ -706,6 +907,7 @@ class Light:
                 ctl.close()
                 self.ctl = None
                 self.is_on = None
+                self.lit = None
                 self.sent_level = None
                 self._changed_brightness = False
 

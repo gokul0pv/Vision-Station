@@ -13,8 +13,8 @@ verify or read. On the job's first Run:
                   is a labelled box ("part" or "text"); synthetic copies --
                   shifted, turned, lighter, darker -- teach the network what a
                   line's variation looks like; tiles at the network's size
-    4. train      the training environment's Python (PyTorch, Ultralytics;
-                  core/advanced_worker.py) on the graphics card
+    4. train      Vision on Rust (models/forge/vforge.exe), this application's
+                  own detector, on the graphics card
     5. validate   on the new pictures: is every check's region found, and is a
                   region painted out -- a missing part -- NOT found? A check
                   the network did not learn is left to its classic test.
@@ -42,21 +42,29 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
 
 from vision_station import paths
-from vision_station.core import imio
+from vision_station.core import imio, trainer_guard
 
 ADV = "advanced"
 KINDS = {"presence": "part", "ocv": "text", "ocr": "text"}
 CLASSES = ["part", "text"]
 N_PICTURES = 16             # camera pictures; each is also a good example of every check
 SYNTH_PER = 4               # positions each picture is also shown at, for training only
+                            # (fewer once the good pictures pile up: synth_per)
 SHIFT = 0.06                # up to this share of the picture, either way, the board is put
 TURN = 4.0                  # up to this many degrees turned
 LIGHT_STEPS = (0.0, -0.08, 0.08, -0.04, 0.04)   # the light, around the job's level
+# Teaching in rounds: the board placed (moved, tilted) by hand, then ROUND
+# pictures, one at each light level -- never more than one picture per light
+# level and position, so no picture repeats another. A board tilted more
+# than TURN degrees is only learned from pictures of it tilted.
+ROUND = len(LIGHT_STEPS)
+MAX_GOOD = 60               # good pictures kept across teachings; the oldest go first
 IMGSZ = 1280                # the network's input, as the part finder's
 MIN_SIDE = 6                # px at the network's scale: smaller cannot be learned
 FIT = 0.7                   # a region at most this share of a tile
@@ -99,77 +107,103 @@ def is_pending(spec, project_folder):
     return bool(state_of(spec).get("requested")) and not is_trained(spec, project_folder)
 
 
-def train_python():
-    """The training environment's Python: VS_TRAIN_PYTHON, or the
-    vision-station-train folder in the user's home or local app data."""
-    cands = [os.environ.get("VS_TRAIN_PYTHON", "")]
-    for base in (os.path.expanduser("~"), os.environ.get("LOCALAPPDATA", "")):
-        if base:
-            cands.append(os.path.join(base, "vision-station-train", "Scripts", "python.exe"))
-            cands.append(os.path.join(base, "vision-station-train", "bin", "python"))
-    for c in cands:
+# ---------------------------------------------------------------- the trainer
+# Vision on Rust (vforge.exe, formerly Vision Forge), this application's own
+# detector -- network, training and ONNX export written in Rust on burn
+# (MIT/Apache), trained from scratch on the job's own pictures: no Ultralytics
+# code or weights (AGPL), no Python environment, any graphics card (Vulkan).
+# Measured on two real jobs with the validation below against the YOLO11 it
+# replaced: job A 22/22 learned, 22/22 missing caught (yolo11m the same), test
+# 15 s vs 174 s; job B 31/31 learned (yolo11 30/31), 30/30 missing caught.
+# Models taught by YOLO before still run (Detector reads both output layouts).
+ENGINE = "forge"
+FORGE_IMGSZ = 640           # the 1280 px tiles at half size: the network sees zoom / 2
+FORGE_SIZES = {"small": "n", "medium": "s", "large": "m", "xlarge": "l"}
+FORGE_BATCH = {"n": 16, "s": 8, "m": 4, "l": 2}     # tiles per step on an 8 GB card
+FORGE_EPOCHS = 40
+# A teaching run starts from Vision on Rust's own general parts model (taught
+# on thousands of board pictures; licence-free) when the job has no model of
+# its own yet, as pretrained detectors (RF-DETR, YOLOX, ViDi) are fine-tuned:
+# the network already knows parts and needs a few passes instead of 40 from
+# nothing. Only its class outputs start fresh (it knows "part", not "text").
+FORGE_BASE = {"n": "base_n.vfm"}
+FORGE_EPOCHS_STARTED = 12   # passes from the general model
+FORGE_PATIENCE = 4          # stop when the test score has not improved for this many
+
+
+def synth_per(n_real):
+    """Moved copies of each picture: SYNTH_PER for a first teaching, fewer
+    once good pictures pile up across teachings -- the real pictures already
+    hold the positions, and the training pictures stay about as many as a
+    first teaching's instead of growing with every round."""
+    if n_real <= N_PICTURES:
+        return SYNTH_PER
+    return max(1, int(round(SYNTH_PER * N_PICTURES / float(n_real))))
+
+
+def forge_base(letter):
+    """The general model a network of this size starts from, or None."""
+    name = FORGE_BASE.get(letter)
+    p = paths.model("forge", name) if name else None
+    return p if p and os.path.isfile(p) else None
+
+
+def forge_exe():
+    """vforge.exe: VS_FORGE, or models/forge/vforge.exe."""
+    for c in (os.environ.get("VS_FORGE", ""), paths.model("forge", "vforge.exe")):
         if c and os.path.isfile(c):
             return c
     return None
 
 
-WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "advanced_worker.py")
+def forge_cmd():
+    """The command that starts Vision on Rust, or None."""
+    exe = forge_exe()
+    return [exe] if exe else None
+
+
+def _training_gpu():
+    """(name, GB) of the biggest graphics card of any make, or None."""
+    from vision_station.core import system_profile
+    gpus = sorted(system_profile.current()[0].get("gpus") or [],
+                  key=lambda g: -g.get("vram_gb", 0))
+    if gpus and gpus[0].get("vram_gb", 0) >= system_profile.MIN_VRAM_TRAIN:
+        return gpus[0].get("name") or "the graphics card", float(gpus[0]["vram_gb"])
+    return None
 
 
 def can_train():
     """(True, how) or (False, why not) -- for this PC."""
+    if forge_cmd() is None:
+        return False, "Vision on Rust (models/forge/vforge.exe) is not installed"
     try:
-        from vision_station.core import system_profile
-        _prof, p = system_profile.current()
-        t = p["train"]
+        g = _training_gpu()
     except Exception as e:
         return False, "this PC could not be looked at: %s" % e
-    if not t["possible"]:
-        return False, t["why"]
-    py = train_python()
-    if py is None:
-        return False, ("the training environment (vision-station-train, with PyTorch and "
-                       "Ultralytics) is not installed")
-    if not os.path.isfile(WORKER):
-        return False, "the training worker is missing (%s)" % WORKER
-    return True, t["why"]
+    if g is None:
+        return False, "no graphics card with %.0f GB or more" % _min_vram()
+    return True, "Vision on Rust on %s (%.0f GB)" % g
 
 
-# YOLO11 and YOLO26 (the newest, end-to-end: no overlap removal afterwards),
-# each in four sizes. Bigger learns more, trains longer and runs slower.
-SIZES = {"small": "yolo11s.pt", "medium": "yolo11m.pt", "large": "yolo11l.pt",
-         "xlarge": "yolo11x.pt",
-         "26-small": "yolo26s.pt", "26-medium": "yolo26m.pt", "26-large": "yolo26l.pt",
-         "26-xlarge": "yolo26x.pt"}
-# tiles of 1280 px trained together per step, by graphics memory: the bigger
-# the network, the fewer fit (8 GB: small 4, medium 2, large and extra 1)
-BATCH = {k: ((4, 7.5) if k.endswith("small") else (2, 7.5) if k.endswith("medium")
-             else (1, 7.5)) for k in SIZES}
+def _min_vram():
+    from vision_station.core import system_profile
+    return system_profile.MIN_VRAM_TRAIN
 
 
-def base_weights(size=None):
-    """(starting weights, batch) for a model size -- 'small' (default, this
-    PC's plan), 'medium' or 'large'. models/base/<model>.pt when it is there
-    (no download), else the name: Ultralytics then downloads it."""
+def forge_size(size=None):
+    """(Vision on Rust size letter, batch) for a model size setting (the
+    YOLO26 sizes of earlier settings take the same-sized network)."""
+    key = str(size or "small").replace("26-", "")
+    letter = FORGE_SIZES.get(key, "n")
+    vram = 8.0
     try:
-        from vision_station.core import system_profile
-        t = system_profile.current()[1]["train"]
-        name, batch, vram = t["model"] or "yolo11n.pt", t["batch"] or 2, 8.0
-        gpus = [g for g in system_profile.current()[0].get("gpus") or []
-                if g.get("vendor") == "NVIDIA"]
-        if gpus:
-            vram = max(g.get("vram_gb", 0) for g in gpus)
+        g = _training_gpu()
+        if g is not None:
+            vram = g[1]
     except Exception:
-        name, batch, vram = "yolo11n.pt", 2, 8.0
-    if size in SIZES:
-        name = SIZES[size]
-        per, at = BATCH[size]
-        batch = max(1, int(per * min(2.0, vram / at)))    # more memory, more at once
-    for n in (name,) + (() if size in SIZES else ("yolo11s.pt", "yolo11n.pt")):
-        p = paths.model("base", n)
-        if os.path.isfile(p):
-            return p, batch
-    return name, batch
+        pass
+    # "8 GB" cards report a little under
+    return letter, max(1, int(FORGE_BATCH[letter] * max(0.25, min(2.0, vram / 7.5))))
 
 
 # ---------------------------------------------------------------- regions
@@ -346,9 +380,11 @@ def tile_starts(n, src, offset=0):
     return sorted(set(st))
 
 
-def write_tiles(img, boxes, zoom, out_img, out_lab, stem, rng, keep_empty=0.08):
+def write_tiles(img, boxes, zoom, out_img, out_lab, stem, rng, keep_empty=0.08, pool=None):
     """Tiles of img at the network's size, with YOLO labels. Returns how
-    many were written."""
+    many were written. With a thread pool the PNGs are written side by side
+    (one 1280 px PNG takes ~0.15 s; a teaching run writes thousands)."""
+    pending = []
     if zoom != 1.0:
         img = cv2.resize(img, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_AREA)
         boxes = [(c, x * zoom, y * zoom, w * zoom, h * zoom) for c, x, y, w, h in boxes]
@@ -387,11 +423,18 @@ def write_tiles(img, boxes, zoom, out_img, out_lab, stem, rng, keep_empty=0.08):
             name = "%s_%d_%d" % (stem, x0, y0)
             # lossless: taught on JPEG tiles, the network saw the camera's raw
             # picture differently -- a part 0.93 in a JPEG copy, 0.00 raw
-            cv2.imwrite(os.path.join(out_img, name + ".png"), tile,
-                        [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+            args = (os.path.join(out_img, name + ".png"), tile,
+                    [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+            if pool is None:
+                cv2.imwrite(*args)
+            else:
+                pending.append(pool.submit(cv2.imwrite, *args))
             with open(os.path.join(out_lab, name + ".txt"), "w") as f:
                 f.write("\n".join(lines))
             n += 1
+    for fut in pending:
+        if not fut.result():
+            raise OSError("Could not write a training picture to %s" % out_img)
     return n
 
 
@@ -584,32 +627,42 @@ class Detector:
 
 def warm(projects):
     """Each job's network loaded onto the graphics card and run once, in the
-    background: the first run after opening paid 3 s for it."""
+    background: the first run after opening paid 3 s for it. The thread's
+    `nets_ready` is set once every job's network is built -- building one
+    holds Python for up to 1.5 s, freezing the window; what follows (each
+    job inspected once) does not, and goes on behind the open window."""
+    nets_ready = threading.Event()
+
     def work():
         from vision_station.tools import count
+        try:
+            for p in projects:
+                det = getattr(p, "advanced", None)
+                if det is not None:
+                    try:
+                        det.detect_tile(np.zeros((det.src, det.src, 3), np.uint8), 0, 0)
+                    except Exception:
+                        pass
+        finally:
+            nets_ready.set()
         for p in projects:
-            det = getattr(p, "advanced", None)
-            if det is None:
-                continue
-            try:
-                det.detect_tile(np.zeros((det.src, det.src, 3), np.uint8), 0, 0)
-            except Exception:
-                pass
-            # the part checks' good examples read now, not by the first part:
-            # 8 twenty-megapixel pictures took the first run from 0.8 to 4.3 s
+            # (a job without its own network skipped the rest: nothing was
+            # warmed and the first part took 12-51 s on the line)
+            # every check run once on the job's own teach picture, as the
+            # first part would: its good examples decoded and cut, its text
+            # and surface networks loaded -- the first part then takes what
+            # every part takes (a 2-side line job: 11.6 s -> 2.3 s)
             ref = p.reference
-            for t in p.spec.get("tools", []):
-                roi = (t.get("params") or {}).get("roi")
-                if t.get("type") != "presence" or not roi or ref is None:
-                    continue
+            if ref is not None:
                 try:
-                    x, y, w, h = [int(v) for v in roi]
-                    tpl = count._gray(ref[max(0, y):y + h, max(0, x):x + w])
-                    count.training_examples(p.folder, t["id"], [x, y, w, h], tpl)
+                    p.inspect(ref, source="warm-up", keep_images=False)
                 except Exception:
                     pass
             count.release_pictures()
-    threading.Thread(target=work, name="advanced-warm-up", daemon=True).start()
+    t = threading.Thread(target=work, name="advanced-warm-up", daemon=True)
+    t.nets_ready = nets_ready
+    t.start()
+    return t                      # Station.warming() watches t.nets_ready
 
 
 def load(folder, spec):
@@ -641,6 +694,41 @@ def leeway(type_name, params, region):
     return max(8.0, 0.15 * max(region[2], region[3]))
 
 
+def _run_plan(det, frame, ctx):
+    """Every learned check's region, where the current fixture puts it: their
+    tiles planned once for the whole run."""
+    share = ctx.share
+    plan = share.get("_advanced_plan")
+    if plan is None:
+        regs = {}
+        for t in (getattr(ctx, "tools", None) or {}).values():
+            if t.id in det.tools and t.type_name in KINDS and t.enabled and t.p.get("ai", True):
+                rg = region_in(t, ctx)
+                if rg is not None:
+                    regs[t.id] = rg
+        plan = det.plan(regs, frame.shape[1], frame.shape[0])
+        share["_advanced_plan"] = plan
+    return plan
+
+
+def prefetch(project, tool, frame, ctx):
+    """The run's network tiles found now, before the text checks start side by
+    side: run while those used every core, a 26 ms tile took 250 ms (line job:
+    1.2 s of a 1.4 s run). apply() then reads them from the run's cache."""
+    det = getattr(project, "advanced", None)
+    if det is None or frame is None or tool.id not in det.tools or             "_advanced_plan" in ctx.share:
+        return
+    try:
+        plan = _run_plan(det, frame, ctx)
+        cache = ctx.share.setdefault("_advanced_tiles", {})
+        for tx, ty in sorted(set(plan.values())):
+            k = (id(frame), tx, ty)
+            if k not in cache:
+                cache[k] = det.detect_tile(frame, tx, ty)
+    except Exception:
+        pass                          # apply() finds them itself, and reports
+
+
 def apply(project, tool, r, frame, ctx):
     """A learned check's result, confirmed by the network: it passes only when
     the network also finds its part or text where Align puts it. Returns r,
@@ -655,18 +743,7 @@ def apply(project, tool, r, frame, ctx):
         return r
     share = ctx.share
     cache = share.setdefault("_advanced_tiles", {})
-    plan = share.get("_advanced_plan")
-    if plan is None:
-        # every learned check's region, where the current fixture puts it:
-        # their tiles planned once for the whole run
-        regs = {}
-        for t in (getattr(ctx, "tools", None) or {}).values():
-            if t.id in det.tools and t.type_name in KINDS and t.enabled and t.p.get("ai", True):
-                rg = region_in(t, ctx)
-                if rg is not None:
-                    regs[t.id] = rg
-        plan = det.plan(regs, frame.shape[1], frame.shape[0])
-        share["_advanced_plan"] = plan
+    plan = _run_plan(det, frame, ctx)
     pad = leeway(tool.type_name, tool.p, region)
     try:
         conf, box = det.find(frame, region, det.tools[tool.id], cache, tile=plan.get(tool.id),
@@ -712,16 +789,27 @@ class Session:
     """
 
     def __init__(self, project, grab, light=None, light_level=None, pid=None,
-                 n_pictures=None, epochs=None, python=None, model_size=None):
+                 n_pictures=None, epochs=None, model_size=None,
+                 rounds=False, keep_earlier=True):
         self.project = project
+        # rounds: pictures taken ROUND at a time, each round when the window
+        # says so (take_round), until it says to train (finish_capture)
+        self.rounds = bool(rounds)
+        # the job's good pictures from earlier teachings taught again with
+        # the new ones: positions pile up rather than being replaced
+        self.keep_earlier = bool(keep_earlier)
+        self._take = threading.Event()
+        self._finish = threading.Event()
         self.model_size = model_size
+        self.forge = forge_cmd()
+        self.engine = ENGINE
+        self.net_imgsz = FORGE_IMGSZ  # the network's input: the 1280 tiles at half size
         self.grab = grab
         self.light = light
         self.light_level = light_level
         self.pid = pid
         self.n_pictures = int(n_pictures or N_PICTURES)
         self.epochs = epochs
-        self.python = python or train_python()
         self.folder = project.folder
         self.adv = folder_of(self.folder)
         self.new = os.path.join(self.adv, "new")
@@ -734,9 +822,33 @@ class Session:
                       "detail": "", "started": time.time(), "eta_s": None,
                       "done": False, "ok": False, "cancelled": False, "error": None,
                       "result": None, "can_cancel": True, "train_started": None,
-                      "epoch": 0, "epochs": 0}
+                      "epoch": 0, "epochs": 0, "waiting": False, "round": 0, "taken": 0,
+                      "earlier": 0, "last_picture": None}
 
     # -- the window's side -------------------------------------------------
+    def earlier_pictures(self):
+        """The job's good pictures from earlier teachings, oldest first."""
+        return sorted(glob.glob(os.path.join(self.adv, "good", "good_*.png")),
+                      key=lambda q: (os.path.getmtime(q), q))
+
+    def take_round(self):
+        """Rounds: the board is placed; take its ROUND pictures."""
+        if self.state.get("waiting"):
+            self._set(waiting=False)
+            self._take.set()
+            return True
+        return False
+
+    def finish_capture(self, keep_earlier=None):
+        """Rounds: enough positions; train on them."""
+        if not self.state.get("waiting") or self.state.get("taken", 0) < 1:
+            return False
+        if keep_earlier is not None:
+            self.keep_earlier = bool(keep_earlier)
+        self._set(waiting=False)
+        self._finish.set()
+        return True
+
     def start(self):
         self._thread = threading.Thread(target=self._run, name="advanced-training", daemon=True)
         self._thread.start()
@@ -746,6 +858,7 @@ class Session:
         if not self.state["can_cancel"]:
             return False
         self._cancel.set()
+        self._take.set()                  # a round being waited for ends too
         self._kill()
         return True
 
@@ -798,14 +911,24 @@ class Session:
 
     def _run(self):
         try:
+            # a trainer left running by an app that died would train beside
+            # this one on the same card and folder (3+ hours, 2026-12-11)
+            if self.forge:
+                trainer_guard.stop_stale(self.adv, self.forge[0])
             if os.path.isdir(self.new):
                 shutil.rmtree(self.new, ignore_errors=True)   # a crash's leftovers
             os.makedirs(self.new, exist_ok=True)
             self._preflight()
+            self._set(earlier=len(self.earlier_pictures()))
             pics = self._capture()
+            self._dropped = []
+            if self.keep_earlier:
+                pics = self._earlier(pics) + pics
             fixtures, report = self._check_pictures(pics)
             data, zoom, items, skipped = self._prepare(pics, fixtures)
             onnx, metrics = self._train(data)
+            # the tiles were cut at IMGSZ; a smaller network sees them shrunk
+            zoom = zoom * self.net_imgsz / float(IMGSZ)
             val = self._validate(onnx, pics, fixtures, zoom, items)
             self._set(can_cancel=False)
             result = self._install(onnx, metrics, val, zoom, items, skipped, report, len(pics))
@@ -836,12 +959,13 @@ class Session:
             pass
 
     def _preflight(self):
-        if self.python is None:
-            raise RuntimeError("The training environment is not installed on this PC.")
+        if self.forge is None:
+            raise RuntimeError("The training environment is not installed on this PC "
+                               "(Vision on Rust: models/forge/vforge.exe).")
         items, skip = learnable(self.project.spec)
         if not items:
             raise ValueError("This job has no part or text checks to learn. Mark the parts "
-                             "and text to inspect first (Find parts / text), then Run.")
+                             "and text to inspect first (Find parts (AI) / Find text (AI)), then Run.")
         free = shutil.disk_usage(self.folder).free
         if free < 2 * 1024 ** 3:
             raise OSError("Only %.1f GB free on the disk; training needs about 2 GB."
@@ -849,8 +973,43 @@ class Session:
         if self.project.reference is None:
             raise ValueError("The job has no reference picture.")
 
+    def _earlier(self, new):
+        """Earlier good pictures still fit to teach from: the camera's size
+        unchanged, and no more than MAX_GOOD with the new ones. The rest are
+        deleted when the model is installed."""
+        ref = self.project.reference.shape[:2]
+        fit, self._dropped = [], []
+        for q in self.earlier_pictures():
+            self._check()
+            img = imio.imread(q)
+            (fit if img is not None and img.shape[:2] == ref else self._dropped).append(q)
+        room = max(0, MAX_GOOD - len(new))
+        if len(fit) > room:
+            self._dropped += fit[:len(fit) - room]
+            fit = fit[len(fit) - room:]
+        return fit
+
+    def _wait_round(self):
+        """True: take the next round; False: the pictures are complete."""
+        k = self.state["round"] + 1
+        self._set(waiting=True, eta_s=None,
+                  message="Position %d: place or tilt the board, then take its pictures" % k,
+                  detail="%d picture%s taken" % (self.state["taken"],
+                                                 "" if self.state["taken"] == 1 else "s"))
+        while True:
+            self._check()
+            if self._finish.is_set():
+                return False
+            if self._take.wait(0.1):
+                self._take.clear()
+                self._check()
+                return True
+
     def _capture(self):
-        self._stage("capture", 0.0, "0 of %d" % self.n_pictures)
+        if self.rounds:
+            self._stage("capture", 0.0, "")
+        else:
+            self._stage("capture", 0.0, "0 of %d" % self.n_pictures)
         good = os.path.join(self.new, "good")
         os.makedirs(good, exist_ok=True)
         held = False
@@ -870,9 +1029,23 @@ class Session:
                 base = self.light.job_level(self.pid, self.light_level)                     if self.pid is not None else self.light_level
             except Exception:
                 base = self.light_level
+        now = time.time()
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now)) + "%03d" % (now % 1 * 1000)
         try:
             fails = 0
-            while len(pics) < self.n_pictures:
+            goal = self.n_pictures
+            if self.rounds:
+                if not self._wait_round():
+                    return pics
+                goal = ROUND
+            while True:
+                if len(pics) >= goal:
+                    if not self.rounds:
+                        break
+                    self._set(round=self.state["round"] + 1, taken=len(pics))
+                    if not self._wait_round():
+                        break
+                    goal = len(pics) + ROUND
                 self._check()
                 if base:
                     # the light a little brighter or darker from picture to
@@ -891,12 +1064,19 @@ class Session:
                                          img.shape[1], img.shape[0],
                                          self.project.reference.shape[1],
                                          self.project.reference.shape[0]))
-                p = os.path.join(good, "good_%02d.png" % (len(pics) + 1))
-                if not imio.imwrite(p, img):
+                # named by when it was taken: kept beside earlier teachings'
+                p = os.path.join(good, "good_%s_%02d.png" % (stamp, len(pics) + 1))
+                # tagged with the level it was taken at (imio.read_info)
+                if not imio.imwrite(p, img, info=imio.light_info()):
                     raise OSError("could not write %s" % p)
                 pics.append(p)
-                self._stage("capture", len(pics) / float(self.n_pictures),
-                            "%d of %d" % (len(pics), self.n_pictures))
+                if self.rounds:
+                    self._set(last_picture=p, taken=len(pics),
+                              detail="Position %d: picture %d of %d" % (
+                                  self.state["round"] + 1, len(pics) - (goal - ROUND), ROUND))
+                else:
+                    self._stage("capture", len(pics) / float(self.n_pictures),
+                                "%d of %d" % (len(pics), self.n_pictures))
         finally:
             if held:
                 try:
@@ -958,34 +1138,51 @@ class Session:
                 os.makedirs(os.path.join(ds, sub, sp), exist_ok=True)
         rng = np.random.default_rng(0)
         usable = [p for p in pics if p in fixtures]
-        pose_list = poses((len(usable) + 1) * SYNTH_PER, rng)
+        per = synth_per(len(usable))
+        pose_list = poses((len(usable) + 1) * per, rng)
         n = {"train": 0, "val": 0}
         sources = [(self.project.reference, None, "ref")] + [(None, p, "pic%02d" % i)
                                                             for i, p in enumerate(usable)]
-        total = len(sources) * (1 + SYNTH_PER)
+        # the held-back picture has no copies
+        total = (len(sources) - 1) * (1 + per) + 1
         done = 0
-        for k, (img, path, stem) in enumerate(sources):
-            self._check()
-            if img is None:
-                img = imio.imread(path)
-            M = None if path is None else fixtures[path]
-            bad = self.fail_on.get(os.path.basename(path), set()) if path else set()
-            here = [it for it in items if it["id"] not in bad]
-            boxes = boxes_in(here, M)
-            # the last real picture is held back to measure the training by
-            split = "val" if k == len(sources) - 1 else "train"
-            n[split] += write_tiles(img, boxes, zoom, os.path.join(ds, "images", split),
-                                    os.path.join(ds, "labels", split), stem, rng)
-            done += 1
-            for j in range(SYNTH_PER if split == "train" else 0):
+        t0 = time.time()
+
+        def tick(k):
+            el = time.time() - t0
+            self._stage("prepare", done / float(total), "picture %d of %d, %d tiles" % (
+                k + 1, len(sources), n["train"] + n["val"]))
+            if done:
+                self._set(eta_s=el / done * (total - done))
+
+        pool = ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4) // 2)))
+        try:
+            for k, (img, path, stem) in enumerate(sources):
                 self._check()
-                v, A = variant(img, rng, pose_list[(k * SYNTH_PER + j) % len(pose_list)])
-                vb = move_boxes(boxes, A, img.shape[1], img.shape[0])
-                n["train"] += write_tiles(v, vb, zoom, os.path.join(ds, "images", "train"),
-                                          os.path.join(ds, "labels", "train"),
-                                          "%s_v%d" % (stem, j), rng)
+                tick(k)
+                if img is None:
+                    img = imio.imread(path)
+                M = None if path is None else fixtures[path]
+                bad = self.fail_on.get(os.path.basename(path), set()) if path else set()
+                here = [it for it in items if it["id"] not in bad]
+                boxes = boxes_in(here, M)
+                # the last real picture is held back to measure the training by
+                split = "val" if k == len(sources) - 1 else "train"
+                n[split] += write_tiles(img, boxes, zoom, os.path.join(ds, "images", split),
+                                        os.path.join(ds, "labels", split), stem, rng, pool=pool)
                 done += 1
-                self._stage("prepare", done / float(total))
+                for j in range(per if split == "train" else 0):
+                    self._check()
+                    v, A = variant(img, rng, pose_list[(k * per + j) % len(pose_list)])
+                    vb = move_boxes(boxes, A, img.shape[1], img.shape[0])
+                    n["train"] += write_tiles(v, vb, zoom, os.path.join(ds, "images", "train"),
+                                              os.path.join(ds, "labels", "train"),
+                                              "%s_v%d" % (stem, j), rng, pool=pool)
+                    done += 1
+                    tick(k)
+        finally:
+            pool.shutdown(wait=True)
+        self._set(eta_s=None)
         if n["train"] == 0 or n["val"] == 0:
             raise ValueError("No training pictures could be made from the checks' regions.")
         data = os.path.join(ds, "data.yaml")
@@ -1000,18 +1197,52 @@ class Session:
     def _epochs_for(self, batches):
         if self.epochs:
             return int(self.epochs)
-        # about 2400 steps in all: enough for one board, a few minutes on a GPU
-        return int(max(15, min(60, round(2400.0 / max(1, batches)))))
+        # from scratch, no COCO start: 40 passes (tested on 1132 and 1780 tiles)
+        return FORGE_EPOCHS
+
+    def _warm_start(self, base):
+        """The job's own last model, when it was taught with the same
+        starting network: a re-teach after a few checks changed starts from
+        what the network already knows of this board instead of from COCO,
+        and needs about half the passes. Validation afterwards is the same,
+        so a model that did not learn the changes is still refused."""
+        pt = os.path.join(self.adv, "model.vfm")
+        if self.epochs or not os.path.isfile(pt):
+            return None
+        try:
+            with open(os.path.join(self.adv, "model.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if meta.get("base") != os.path.basename(base) or \
+                meta.get("imgsz") != self.net_imgsz or meta.get("classes") != CLASSES:
+            return None
+        return pt
 
     def _train(self, data):
-        base, batch = base_weights(self.model_size)
+        letter, batch = forge_size(self.model_size)
+        base = "forge-" + letter
+        self.net_imgsz = FORGE_IMGSZ
+        self.base_name = os.path.basename(base)
         batches = max(1, int(np.ceil(self.tiles["train"] / float(batch))))
         epochs = self._epochs_for(batches)
+        warm = self._warm_start(base)
+        patience = None
+        if warm:
+            # the job's own model knows this board better than the general one
+            epochs = FORGE_EPOCHS_STARTED
+            patience = FORGE_PATIENCE
+            self._set(detail="starting from this job's last model")
+        elif not self.epochs and forge_base(letter):
+            warm = forge_base(letter)
+            epochs = FORGE_EPOCHS_STARTED
+            patience = FORGE_PATIENCE
+            self._set(detail="starting from the general parts model")
         for attempt in range(3):
             self._check()
             out = os.path.join(self.new, "runs")
             shutil.rmtree(out, ignore_errors=True)
-            got = self._train_once(data, out, base, epochs, batch)
+            got = self._train_once(data, out, base, epochs, batch, warm, patience)
             if got.get("oom") and batch > 1:
                 batch = max(1, batch // 2)           # too big for this card: smaller steps
                 self._set(detail="graphics memory full - trying again with smaller batches")
@@ -1021,11 +1252,19 @@ class Session:
             return got["onnx"], got.get("metrics") or {}
         raise RuntimeError("Training stopped: the graphics card has too little memory.")
 
-    def _train_once(self, data, out, base, epochs, batch):
+    def _train_once(self, data, out, base, epochs, batch, warm=None, patience=None):
         os.makedirs(out, exist_ok=True)
         err_path = os.path.join(self.new, "worker_stderr.txt")
-        cmd = [self.python, "-u", WORKER, "--data", data, "--out", out, "--model", base,
-               "--epochs", str(epochs), "--imgsz", str(IMGSZ), "--batch", str(batch)]
+        # --reg_max 0: the box head every model so far was taught with (a
+        # warm start takes its starting model's head anyway)
+        cmd = list(self.forge) + [
+            "train", "--data", data, "--out", out, "--size", base.split("-")[-1],
+            "--imgsz", str(self.net_imgsz), "--epochs", str(epochs), "--batch", str(batch),
+            "--reg_max", "0"]
+        if warm:
+            cmd += ["--start", warm]
+        if patience:
+            cmd += ["--patience", str(patience)]
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         for k in ("PYTHONPATH", "PYTHONHOME", "VS_DEVICE"):
             env.pop(k, None)
@@ -1036,6 +1275,8 @@ class Session:
             self._proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=err, cwd=out, env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            trainer_guard.tie_to_app(self._proc)     # dies with the app
+            trainer_guard.write_pid(self.adv, self._proc.pid)
             last = {"precision": None, "recall": None}
             for raw in self._proc.stdout:
                 if self._cancel.is_set():
@@ -1047,7 +1288,7 @@ class Session:
                 t = m.get("t")
                 if t == "start":
                     self._set(epochs=int(m.get("epochs") or epochs))
-                    self._stage("train", 0.0, "on %s" % m.get("device", "the GPU"))
+                    self._stage("train", 0.0, "Vision on Rust, on the graphics card")
                 elif t == "batch":
                     e, b, nb = int(m["epoch"]), int(m["batch"]), max(1, int(m["batches"]))
                     E = max(1, self.state["epochs"])
@@ -1063,9 +1304,14 @@ class Session:
                     self._stage("train", 1.0, "exporting the model")
                 elif t == "done":
                     got = {"onnx": m.get("onnx"), "metrics": m.get("metrics") or last}
+                    if m.get("model"):
+                        got["weights"] = m["model"]
                 elif t == "error":
-                    got = {"error": m.get("message"), "oom": bool(m.get("oom"))}
+                    msg = m.get("message") or ""
+                    got = {"error": msg, "oom": bool(m.get("oom")) or
+                           "out of memory" in msg.lower()}
             self._proc.wait()
+            trainer_guard.clear_pid(self.adv)
         self._check()
         if not got:
             tail = ""
@@ -1095,7 +1341,7 @@ class Session:
         out not found. A check not found everywhere is left to its classic
         test."""
         self._stage("validate", 0.0)
-        meta = {"zoom": zoom, "imgsz": IMGSZ, "min_conf": AI_MIN,
+        meta = {"zoom": zoom, "imgsz": self.net_imgsz, "min_conf": AI_MIN,
                 "tools": {it["id"]: it["cls"] for it in items}}
         det = Detector(self.folder, meta)
         det.path = onnx
@@ -1170,21 +1416,44 @@ class Session:
         tmp = os.path.join(adv, "model.onnx.tmp")
         shutil.copyfile(onnx, tmp)
         os.replace(tmp, model_path(self.folder))
+        # its weights, for the next teaching run to start from (_warm_start)
+        w = os.path.splitext(onnx)[0] + ".vfm"
+        if os.path.isfile(w):
+            shutil.copyfile(w, os.path.join(adv, "model.vfm.tmp"))
+            os.replace(os.path.join(adv, "model.vfm.tmp"), os.path.join(adv, "model.vfm"))
+        old = os.path.join(adv, "model.pt")          # a YOLO teaching's: of no use now
+        if os.path.isfile(old):
+            os.remove(old)
         learned = {it["id"]: it["cls"] for it in items if it["id"] in val["learned"]}
-        meta = {"classes": CLASSES, "zoom": zoom, "imgsz": IMGSZ, "min_conf": AI_MIN,
+        meta = {"classes": CLASSES, "zoom": zoom, "imgsz": self.net_imgsz, "min_conf": AI_MIN,
+                "base": getattr(self, "base_name", ""), "engine": self.engine,
                 "tools": learned, "trained_at": time.time(), "metrics": metrics,
                 "validation": {k: v for k, v in val.items()
                                if k not in ("conf_min", "thresholds")},
                 "thresholds": val.get("thresholds", {}),
                 "skipped": skipped, "pictures": n_pics}
-        with open(os.path.join(adv, "model.json"), "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=1)
-        # the pictures: the new set replaces an older one, as good examples
+        from vision_station.core import atomic
+        atomic.write_json(os.path.join(adv, "model.json"), meta, indent=1)
+        # the pictures, as good examples: added to the earlier teachings'
+        # (keep_earlier) or replacing them
         good_old = os.path.join(adv, "good")
         links = self._unlink_old()
-        if os.path.isdir(good_old):
+        if os.path.isdir(good_old) and not self.keep_earlier:
             shutil.rmtree(good_old, ignore_errors=True)
-        os.replace(os.path.join(self.new, "good"), good_old)
+        for q in getattr(self, "_dropped", []):
+            try:
+                os.remove(q)
+            except OSError:
+                pass
+        os.makedirs(good_old, exist_ok=True)
+        for q in sorted(glob.glob(os.path.join(self.new, "good", "*.png"))):
+            dst = os.path.join(good_old, os.path.basename(q))
+            k = 1
+            while os.path.exists(dst):          # never over an earlier teaching's
+                root, ext = os.path.splitext(os.path.basename(q))
+                dst = os.path.join(good_old, "%s_%d%s" % (root, k, ext))
+                k += 1
+            os.replace(q, dst)
         pics = sorted(glob.glob(os.path.join(good_old, "good_*.png")))
         added = 0
         for t in self.project.spec.get("tools", []):
@@ -1209,9 +1478,8 @@ class Session:
             spec = json.load(f)
         spec["advanced"] = {"requested": True, "trained": True, "model": ADV + "/model.onnx",
                             "trained_at": meta["trained_at"]}
-        with open(pj + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(spec, f, indent=2)
-        os.replace(pj + ".tmp", pj)
+        from vision_station.core import atomic
+        atomic.write_json(pj, spec)                # flushed to disk before it replaces
         clear_cache()
         self._stage("install", 1.0)
         return {"metrics": metrics, "validation": meta["validation"], "learned": len(learned),

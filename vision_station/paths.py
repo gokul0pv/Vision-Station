@@ -30,6 +30,20 @@ LOGS = os.path.join(APP_DIR, "logs")
 DEMO = "demo_led_panel"
 
 
+def build_stamp():
+    """Which build this is: "source" when run from Python, else the stamp
+    packaging/build.py wrote ("<date time> <git commit>"), "unknown" for a
+    build made before stamps. Written to crash.log and light.log at start:
+    an installed exe older than a fix was invisible (12-17, light on at close)."""
+    if not FROZEN:
+        return "source"
+    try:
+        with open(os.path.join(RESOURCES, "build_stamp.txt"), encoding="utf-8") as f:
+            return f.read().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
 def model(*parts):
     """A file under models/, e.g. model("ocr", "det_small.onnx")."""
     return os.path.join(MODELS, *parts)

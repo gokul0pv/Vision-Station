@@ -201,7 +201,7 @@ def summary_lines():
     try:
         from vision_station.core import part_finder
         if not part_finder.available():
-            out.append(("warn", "The Find parts model (models/parts/parts_yoloe26s.onnx) is "
+            out.append(("warn", "The Find parts model (models/parts/parts_general.onnx) is "
                                 "missing, so Find parts (AI) is unavailable."))
     except Exception:
         pass
@@ -249,7 +249,7 @@ def main():
         from vision_station.core import part_finder
         print("  Find parts (AI): %s" % (
             "model available (models/parts)" if part_finder.available()
-            else "unavailable - models/parts/parts_yoloe26s.onnx is missing "
+            else "unavailable - models/parts/parts_general.onnx is missing "
                  "(see scripts/make_part_model.py)"))
     except Exception:
         pass

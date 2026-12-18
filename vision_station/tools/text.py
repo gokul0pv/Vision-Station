@@ -468,6 +468,51 @@ LEGACY_TEXT_SETTINGS = ("upscale", "denoise", "binarize", "adaptive_block", "clo
                         "model", "backend", "precision", "threshold")
 
 
+# What a speck beside a marking is read as. Measured live on a real board: a
+# sideways R15 with dark specks past its '5' read 'R15.' / 'R15,' in 14 of 40
+# frames of one unmoved part, the speck pulling the line's confidence from
+# 0.999 to 0.86-0.98 -- under a 0.99 minimum, and not 'R15' either.
+SPECKS = ".,:;'\"`´‘’“”_-~^°"
+
+
+STRAY_CUT = 0.7          # a letter or digit read less surely than this is a stray mark
+
+
+def without_end_specks(line, specks):
+    """The line with speck characters taken off its ENDS, and its confidence
+    worked out again from the characters left (it is their mean). Inside the
+    line they stay: '1.5' is not '15'. The line itself when nothing goes."""
+    text = line.get("text", "")
+    cc = list(line.get("char_conf") or [])
+    if not specks or not text:
+        return line
+    lo, hi = 0, len(text)
+    while lo < hi and (text[lo] in specks or text[lo] == " "):
+        lo += 1
+    while hi > lo and (text[hi - 1] in specks or text[hi - 1] == " "):
+        hi -= 1
+    if (lo, hi) == (0, len(text)):
+        return line
+    out = dict(line, text=text[lo:hi])
+    if len(cc) == len(text):
+        left = [c for ch, c in zip(text[lo:hi], cc[lo:hi]) if ch != " "] or [0.0]
+        out["char_conf"] = cc[lo:hi]
+        out["confidence"] = round(float(np.mean(left)), 4)
+    if out.get("core"):
+        out["core"] = out["core"].strip(specks + " ") or None
+    return out
+
+
+def _unscaled(line, scale):
+    """A line read on an image enlarged `scale` times, in the coordinates of
+    the image before enlarging."""
+    x, y, w, h = line.get("box") or (0, 0, 0, 0)
+    return dict(line,
+                poly=[[px / scale, py / scale] for px, py in line.get("poly") or []],
+                box=[int(round(x / scale)), int(round(y / scale)),
+                     int(round(w / scale)), int(round(h / scale))])
+
+
 def read_region(tool, image, ctx):
     """Every line of text in the tool's region:
     (lines, unsure, (ox, oy), engine).
@@ -482,7 +527,19 @@ def read_region(tool, image, ctx):
     crop, (ox, oy) = tool.crop(image, ctx)
     if crop is None or crop.size == 0:
         raise ValueError("empty region")
+    # Ocv reads its pieces again as one line, in the region's own coordinates
+    tool._read_crop = crop
     p = tool.p
+    scale = 1
+    if p.get("ai_upscale", False):
+        # Sharpen small text (AI): read a 2x ESPCN enlargement; the lines'
+        # coordinates are brought back to the region's own below
+        from ..core import cv_ai
+        crop, scale = cv_ai.upscale(crop)
+    # set by Ocv: speck characters to take off line ends, and whether a line
+    # whose reading without stray end marks is sure counts as sure
+    specks = getattr(tool, "_specks", "") or ""
+    sure_by_core = bool(getattr(tool, "_sure_by_core", False))
     detail = str(p.get("detail", "auto") or "auto")
     lines = ocr_engine.read(crop, detail)
     min_conf = float(p.get("min_confidence", 0.5) or 0.0)
@@ -492,6 +549,8 @@ def read_region(tool, image, ctx):
         one = ocr_engine.read_single_line(crop)
         if one is not None and one["confidence"] >= max(min_conf, 0.6):
             lines = [one]
+    if scale != 1:
+        lines = [_unscaled(ln, scale) for ln in lines]
     if p.get("ignore_stray_marks", True):
         # pad edges and neighbouring parts read as stray letters, differently
         # on each frame: removed, so one part gives one result every run
@@ -504,13 +563,24 @@ def read_region(tool, image, ctx):
         return _fit_charset(_latin_only(text) if latin else text, charset)
 
     for ln in lines:
+        ln = without_end_specks(ln, specks)
         t = fit(ln["text"])
         if len(t) < min_chars:
             continue
         ln = dict(ln, text=t)
         if ln.get("core"):
             ln["core"] = fit(ln["core"]) or None
-        (kept if ln["confidence"] >= min_conf else unsure).append(ln)
+        sure = ln["confidence"] >= min_conf or (
+            # verifying: the reading without its stray end marks is what is
+            # compared, so its own sureness counts. 'R15. 1' read 0.999 for
+            # R15 and 0.35-0.66 for the speck and stray '1' after it -- 0.75
+            # in all, under a 0.99 minimum, on a perfectly printed part.
+            # Only when what it leaves off is plainly stray (STRAY_CUT): R15
+            # read with its '5' at 0.74 trims to 'R1', and that is a faint
+            # 5, not a speck -- a check expecting R1 must not pass it.
+            sure_by_core and ln.get("core") and ln.get("core_confidence", 0.0) >= min_conf
+            and ln.get("core_cut", 1.0) < STRAY_CUT)
+        (kept if sure else unsure).append(ln)
     return kept, unsure, (ox, oy), ocr_engine.engine_name()
 
 
@@ -526,8 +596,11 @@ def _readings(lines, norm):
 def _unsure_note(unsure, min_conf):
     """Why nothing was accepted, when something was seen."""
     best = max(unsure, key=lambda ln: ln["confidence"])
-    return ("text read with confidence %.2f, below the minimum %.2f: '%s'"
-            % (best["confidence"], min_conf, best["text"][:40]))
+    # rounded down to 3 places: "%.2f" showed 0.987 as "0.99, below the
+    # minimum 0.99" -- the right text, and a reason that read as no reason
+    conf = int(best["confidence"] * 1000) / 1000.0
+    return ("text read with confidence %.3f, below the minimum %.3f: '%s'"
+            % (conf, min_conf, best["text"][:40]))
 
 
 def _common_turn(lines):
@@ -669,6 +742,7 @@ class Ocv(Tool):
 
     def run(self, image, ctx):
         t0 = time.perf_counter()
+        self._specks, self._sure_by_core = self._speck_chars(), True
         try:
             lines, unsure, (ox, oy), engine = read_region(self, image, ctx)
         except Exception as e:
@@ -712,6 +786,30 @@ class Ocv(Tool):
             ok, why = matched is not None, "read '%s' does not match /%s/" % (text[:80], pattern)
         else:
             ok, why = True, ""
+        merged_read = None
+        if ok and matched is not None and len(lines) > 1 and matched == text \
+                and matched not in each and matched not in cores:
+            # Matched only by joining pieces: 'R8' + '5' made 'R85' for a part
+            # printed R15. The pieces read as one line must say the same.
+            from . import ocr_engine
+            try:
+                one = ocr_engine.read_merged(getattr(self, "_read_crop", None), lines)
+            except Exception:
+                one = None
+            if one is not None and one["confidence"] >= 0.9:
+                m2, t2 = self._judge_one(one, norm, exact, pattern)
+                if m2 is None:
+                    ok, matched, merged_read = False, None, t2
+                    why = "pieces '%s' read together as '%s', expected '%s'" % (
+                        text[:40], t2, exact or pattern)
+        if not ok and merged_read is None and (exact or pattern) and (lines or unsure):
+            # The marking may have been cut in pieces ('R8' and '5' for a
+            # stacked 'R15', about one frame in six on a real board): read
+            # once more as one line. It is still a reading -- a part printed
+            # R85 reads R85 and fails -- and must be as sure as any line.
+            matched, merged_read = self._read_as_one(lines + unsure, norm, exact, pattern)
+            if matched is not None:
+                ok, why = True, ""
         st = "pass" if ok else "fail"
         shown = matched if matched is not None else text
         g = self.roi_graphic(ctx, st, shown[:28] or "no read") + _line_graphics(lines, ox, oy, st)
@@ -719,8 +817,86 @@ class Ocv(Tool):
                           {"text": shown, "lines": [ln["text"] for ln in lines],
                            "confidence": round(conf, 3), "engine": engine,
                            "skew_deg": 0.0, "quarter_turn": _common_turn(lines or unsure),
-                           "expected": exact or pattern},
+                           "expected": exact or pattern,
+                           **({"read_as_one": merged_read} if merged_read else {})},
                           g, "" if ok else why, (time.perf_counter() - t0) * 1000)
+
+    def _read_as_one(self, pieces, norm, exact, pattern):
+        """(matched text or None, what was read) for the pieces read again as
+        one line (ocr_engine.read_merged): as found, grown a little along the
+        text, and the whole region. A match passes only when no reading --
+        the first or one of these -- surely says something else."""
+        from . import ocr_engine
+        crop = getattr(self, "_read_crop", None)
+        if any(self._sure_otherwise(ln, norm, exact) for ln in pieces):
+            return None, None
+        # the pieces together, then the whole region: the detector may have
+        # boxed only part of the marking ('in' for the top of 'R15')
+        tries = (lambda: ocr_engine.read_merged(crop, pieces),
+                 lambda: ocr_engine.read_merged(crop, pieces, pad=0.35),
+                 lambda: ocr_engine.read_merged(crop, pieces, pad=0.6),
+                 lambda: ocr_engine.read_single_line(crop))
+        found, seen = [], None
+        for how in tries:
+            try:
+                one = how()
+            except Exception:
+                one = None
+            if one is None:
+                continue
+            matched, t = self._judge_one(one, norm, exact, pattern)
+            if matched is None and self._sure_otherwise(one, norm, exact):
+                return None, t
+            if matched is not None:
+                found.append((one["confidence"], matched, t))
+            seen = seen or t
+        if found:
+            _c, matched, t = max(found)
+            return matched, t
+        return None, seen
+
+    SURE_LINE = 0.95             # a reading this sure, of every character, stands
+
+    def _sure_otherwise(self, line, norm, exact):
+        """Whether a reading is sure and whole (SURE_LINE for each character,
+        as long as the expected text) -- one that no other reading may
+        overrule. Measured live on sideways R15s: a box grown round one read
+        '815' (the 8 at 0.63) and another 'RI' (the I at 0.35), passing
+        checks that expected 815 and R1, while the first reading or the whole
+        region said 'R15' at 0.997-0.999. The rescues are for parts whose
+        readings are all weak fragments ('un', '5', '0') but one."""
+        want = len(exact) if exact else 1
+        ln = without_end_specks(line, getattr(self, "_specks", ""))
+        cc = [c for ch, c in zip(ln["text"], ln.get("char_conf") or []) if ch != " "]
+        return (len(norm(ln["text"])) >= want and ln["confidence"] >= self.SURE_LINE
+                and (not cc or min(cc) >= self.SURE_LINE))
+
+    def _speck_chars(self):
+        """The speck characters (SPECKS) an expected text does not hold. A
+        pattern can mean anything, so with one nothing is taken as a speck."""
+        exact = (self.p.get("expect_text") or "").strip()
+        if not exact or (self.p.get("expect_regex") or "").strip():
+            return ""
+        return "".join(ch for ch in SPECKS if ch not in exact)
+
+    def _judge_one(self, one, norm, exact, pattern):
+        """(matched text or None, text) for one line read as a whole."""
+        one = without_end_specks(one, getattr(self, "_specks", ""))
+        t = _fit_charset(_latin_only(one["text"]) if str(self.p.get("script", "latin")
+                                                         or "latin") != "any" else one["text"],
+                         self.p.get("charset", "") or "")
+        t = norm(t)
+        if not t or one["confidence"] < max(float(self.p.get("min_confidence", 0.5) or 0.0),
+                                            0.6):
+            return None, t or None
+        if exact:
+            same = look_alike(t) == look_alike(exact) if self.p.get("look_alike", True) \
+                else t == exact
+            return (t if same else None), t
+        try:
+            return (t if re.fullmatch(pattern, t) else None), t
+        except re.error:
+            return None, t
 
 
 def _code_variants(crop):
@@ -750,8 +926,10 @@ def _code_variants(crop):
     yield "inverted", 255 - up                 # light code on a dark part
 
 
-def _decode_codes(img, datamatrix, timeout_ms, engines):
-    """Every code the installed decoders find in one image."""
+def _decode_codes(img, datamatrix, timeout_ms, engines, ai_qr=False):
+    """Every code the installed decoders find in one image. ai_qr: OpenCV's
+    WeChat QR reader (core/cv_ai.py) after the classic readers -- a CNN finds
+    the code and a second sharpens it, so blurred and tiny QR codes read."""
     found = []
     try:
         from pyzbar.pyzbar import decode as zdecode
@@ -779,6 +957,16 @@ def _decode_codes(img, datamatrix, timeout_ms, engines):
                     found.append({"data": t, "symbology": str(k)})
         except Exception:
             pass
+    if not found and ai_qr:
+        from ..core import cv_ai
+        try:
+            texts = cv_ai.read_qr(img)
+        except Exception:
+            texts = None              # a broken network is a no-read, not an error
+        if texts is not None:
+            engines.add("wechat_qr")
+            # marked for the caller's 'read_from'; taken off there
+            found.extend({"data": t, "symbology": "QRCODE", "ai": True} for t in texts)
     if not found and datamatrix:
         try:
             from pylibdmtx.pylibdmtx import decode as dmdecode
@@ -809,9 +997,12 @@ class CodeRead(Tool):
         found, engines, how = [], set(), ""
         dm = bool(self.p.get("datamatrix", True))
         budget = int(self.p.get("timeout_ms", 800))
+        ai_qr = bool(self.p.get("ai_qr", True))
         for how, img in _code_variants(crop):
-            found = _decode_codes(img, dm, budget, engines)
+            found = _decode_codes(img, dm, budget, engines, ai_qr)
             if found:
+                if [f.pop("ai") for f in found if "ai" in f]:
+                    how += ", AI QR reader"
                 break
             if (time.perf_counter() - t0) * 1000 > 6 * budget:
                 break                 # a region with no code must not stall the line

@@ -5,7 +5,7 @@ Laid out the way current design tools are (Figma, Illustrator, ArtCraft): the
 image fills the panel edge to edge, and its controls float over it on rounded
 bars rather than taking strips of the window --
 
-    left        the tool rail: select, pan, the drawing tools where a window
+    left        the tool rail: the pointer (which also pans), the drawing tools where a window
                 can use them, zoom in and out, fit, actual size, pixel grid,
                 result graphics, search guides
     top centre  the transform bar, when regions are selected: X, Y, width,
@@ -99,7 +99,7 @@ class VisionDisplay(QWidget):
     recordChanged = Signal(str)
     modeSet = Signal(str)                    # a tool chosen on the rail or by its key
 
-    ICONS = {"Pointer": "pointer", "Pan": "pan", "Zoom in": "zoom_in", "Zoom out": "zoom_out",
+    ICONS = {"Pointer": "pointer", "Zoom in": "zoom_in", "Zoom out": "zoom_out",
              "Fit": "fit", "1:1": "actual", "Grid": "grid", "Graphics": "graphics",
              "Search guides": "guides", "Rectangle": "rect", "Ellipse": "ellipse",
              "Polygon": "polygon"}
@@ -127,11 +127,14 @@ class VisionDisplay(QWidget):
         self._bar = bar
         grp = QActionGroup(self)
         self._mode_group = grp
+        # One pointer: on a region it selects, moves, resizes and rotates; held
+        # down on the picture it is the hand and drags the picture along, as
+        # VisionPro's and the camera makers' displays do. No separate Pan tool.
         self.aPointer = self._act(bar, "Pointer", lambda: self._set_mode("select"),
-                                  "Select, move, resize and rotate regions   (V)", True, grp)
-        self.aPan = self._act(bar, "Pan", lambda: self._set_mode("hand"),
-                              "Drag to move the image   (H, or hold Space; the middle "
-                              "button always pans)", True, grp)
+                                  "Select, move, resize and rotate regions; hold the left "
+                                  "button on the picture to drag it   (V)\n"
+                                  "Shift-drag on the picture selects several regions",
+                                  True, grp)
         self.aPointer.setChecked(True)
         # drawing tools: shown only where the window can use a drawn region
         self.aRect = self._act(bar, "Rectangle", lambda: self._set_mode("draw_rect"),
@@ -227,7 +230,9 @@ class VisionDisplay(QWidget):
         nl.setContentsMargins(12, 3, 4, 3)
         nl.setSpacing(8)
         self.noteText = QLabel("")
-        self.noteText.setObjectName("floatValue")
+        # body text: floatValue is the monospace style for number readouts,
+        # and a sentence set in it looked like a typewriter
+        self.noteText.setObjectName("floatNote")
         self.noteText.setWordWrap(True)
         self.noteBtn = QToolButton()
         self.noteBtn.setObjectName("noteAction")
@@ -461,7 +466,7 @@ class VisionDisplay(QWidget):
         if mode.startswith("draw") and self.before_draw is not None:
             self.before_draw()
         self.modeSet.emit(mode)
-        a = {"select": self.aPointer, "hand": self.aPan, "draw_rect": self.aRect,
+        a = {"select": self.aPointer, "hand": self.aPointer, "draw_rect": self.aRect,
              "draw_ellipse": self.aEllipse, "draw_polygon": self.aPolygon}.get(mode)
         if a is not None and a.isVisible() or mode in ("select", "hand"):
             (a or self.aPointer).setChecked(True)

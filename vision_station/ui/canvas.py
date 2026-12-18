@@ -5,19 +5,22 @@ region to select it, shift-click to add, drag a marquee on empty space to select
 several, then drag them together. Alt-drag duplicates. Arrow keys nudge, shift for
 ten pixels. Edges snap to other regions and to the image centre with pink guides.
 
-Panning: hold space and drag, press H for the hand tool, or middle-drag. Left-drag
-on empty canvas draws a marquee, matching how XD and Figma behave.
+Panning: the pointer is also the hand. Hold the left button on the picture
+(anywhere that is not a region) and drag; the hand cursor shows while it is
+held. Space-drag and middle-drag pan everywhere, over regions too. Shift- or
+Ctrl-drag on empty canvas draws a marquee to select several regions.
 """
 
 import math
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPainter,
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QImage, QPainter,
                            QPainterPath, QPen, QPixmap, QPolygonF)
-from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
-                               QGraphicsRectItem, QGraphicsScene, QGraphicsView)
+from PySide6.QtWidgets import (QApplication, QGraphicsItem, QGraphicsPixmapItem,
+                               QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
+                               QGraphicsView, QWidget)
 
 # Result colours come from core/annotate.py, so the screen, saved result
 # pictures and a line PC's pictures agree: blue OK, red NG, orange warnings.
@@ -155,6 +158,7 @@ def _show_enabled(item, enabled):
     item.setToolTip("" if enabled else "%s - not run (switched off)" % item.tool_id)
 
 
+SYNC_PIXELS = 4_000_000   # larger pictures are reduced on the preview threads (ui/previews.py)
 MANY_SELECTED = 3      # more boxes selected than this: no name and size on each
 
 
@@ -477,6 +481,16 @@ class RegionItem(QGraphicsRectItem):
         pen.setStyle(Qt.SolidLine if (sel or hover or self.status) else Qt.DashLine)
         p.setPen(pen)
         alpha = 30 if sel else 22 if hover else 10
+        if sel:
+            # a soft glow round the selected region, so it stands out of a
+            # board full of outlines
+            p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 60), (width + 5.0) * s))
+            p.setBrush(Qt.NoBrush)
+            if self.region_shape == "ellipse":
+                p.drawEllipse(self.rect())
+            else:
+                p.drawRect(self.rect())
+            p.setPen(pen)
         p.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), alpha)))
         if self.region_shape == "ellipse":
             p.drawEllipse(self.rect())
@@ -1115,6 +1129,69 @@ class PolygonItem(QGraphicsPolygonItem):
         e.accept()
 
 
+class _RoundCorners(QWidget):
+    """The picture's corners, rounded: four small wedges in the page's
+    colour painted over the view's corners (a view cannot clip itself to a
+    rounded shape, and a mask would leave them jagged). Takes no clicks."""
+    RADIUS = 18
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    # what the picture can sit on, and the corner radius each is drawn with
+    # (design.py: QFrame#tile 22, #dockCard 22, #card/#panel/#formGroup 18)
+    HOLDERS = {"tile": 22, "dockCard": 22, "card": 18, "panel": 18, "formGroup": 18}
+
+    def paintEvent(self, _e):
+        """The wedges outside the picture's rounded corners, painted with what
+        is really there: the card's colour inside the card's own rounded
+        edge, the page's outside it. One colour for both left a square of
+        card colour poking past the card's corner."""
+        try:
+            from vision_station.ui import glass, theme
+            holder, w = None, self.parentWidget()
+            while w is not None:
+                if w.objectName() in self.HOLDERS:
+                    holder = w
+                    break
+                w = w.parentWidget()
+
+            def stack(key):
+                # under glass a surface is the window's tint plus its own fill
+                return glass.under(key) if glass.enabled() else [QColor(theme.color(key))]
+            page = stack("bg")
+            card = stack("layer") if holder is not None else page
+        except Exception:
+            return
+        r = QRectF(self.rect())
+        outer = QPainterPath()
+        outer.addRect(r)
+        inner = QPainterPath()
+        inner.addRoundedRect(r, self.RADIUS, self.RADIUS)
+        wedge = outer.subtracted(inner)
+        parts = [(wedge, card)]
+        if holder is not None:
+            at = self.mapFrom(holder, QPoint(0, 0))
+            rad = self.HOLDERS[holder.objectName()]
+            shape = QPainterPath()
+            shape.addRoundedRect(QRectF(at.x(), at.y(), holder.width(), holder.height()), rad, rad)
+            parts = [(wedge.intersected(shape), card), (wedge.subtracted(shape), page)]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        for path, cols in parts:
+            if path.isEmpty():
+                continue
+            p.setCompositionMode(QPainter.CompositionMode_Source)   # replace the picture there
+            p.fillPath(path, cols[0])
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            for c in cols[1:]:
+                p.fillPath(path, c)
+        p.end()
+
+
 class ImageCanvas(QGraphicsView):
     geometryCommitted = Signal(str, list)
     liveGeometry = Signal(str, list)
@@ -1133,6 +1210,7 @@ class ImageCanvas(QGraphicsView):
     lockChanged = Signal(str, bool)     # a region was locked or unlocked
     modeChanged = Signal(str)           # select | hand | draw_* chosen from the keyboard
     escaped = Signal()                  # Esc with nothing being drawn
+    deleteNothing = Signal()            # Delete with no region selected
     arranged = Signal(str)              # align / distribute / match size / rotate, by name
 
     def __init__(self):
@@ -1168,6 +1246,12 @@ class ImageCanvas(QGraphicsView):
         self.setRenderHint(QPainter.Antialiasing)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        # The scene reaches most of a window beyond the image (_pad_scene), so
+        # the point under the pointer can stay under it while zooming at the
+        # image's edge -- and the scroll bars that range would show are off:
+        # the image is moved with the middle button, Space or the hand.
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setMouseTracking(True)
         self.setFrameShape(QGraphicsView.NoFrame)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -1181,6 +1265,10 @@ class ImageCanvas(QGraphicsView):
         self.class_name = lambda i: str(i)
         self._draft = None
         self._draft_origin = None
+        self._line_label = None
+        # 12-17: the text shown beside a line being drawn (draw_line), e.g.
+        # its length in millimetres: f(p0, p1) -> str, or None
+        self.line_text = None
         self.overlay = []
         self.guides = []
         self._slots = {}
@@ -1194,6 +1282,8 @@ class ImageCanvas(QGraphicsView):
         # and what failed, which is what anyone is actually looking for.
         self.label_policy = "smart"     # "smart" | "all" | "none"
         self._pan = None
+        self._left_pan = False       # the pointer held down on the picture: panning
+        self._pan_from = QPointF()
         self._space = False
         self._suppress_band = False
         self._img = None
@@ -1226,6 +1316,7 @@ class ImageCanvas(QGraphicsView):
         # result tags keep a readable size when zoomed far out: re-placed
         # whenever the zoom changes
         self.zoomChanged.connect(lambda _k: self._apply_captions())
+        self._corners = _RoundCorners(self)
 
     def set_chrome_margins(self, left, top, right, bottom):
         """Keep a band round the image for the display's toolbars, so they sit
@@ -1318,25 +1409,62 @@ class ImageCanvas(QGraphicsView):
                     self._fitting = False
             return
         self._shown_src = img
+        self._detail_pending = None
         if scale < 1.0:
             sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
-            small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
-            scale = sw / float(w)
+            if w * h > SYNC_PIXELS:
+                # Reduced on the preview threads (25-40 ms for 20 MP held the
+                # window for every result shown); meanwhile a coarse sample
+                # of the pixels, about 1 ms, holds its place.
+                from PySide6.QtCore import QSize
+                from vision_station.ui import previews
+                pc = previews.cache()
+                if not getattr(self, "_detail_hooked", False):
+                    pc.ready.connect(self._detail_ready)
+                    self._detail_hooked = True
+                key = "canvas/%d/%d/%d" % (id(self), id(img), hash(print_))
+                sharp = pc.request(key, img, QSize(sw, sh), 1.0)
+                if sharp is not None and not sharp.isNull():
+                    small, scale = None, sharp.width() / float(w)
+                    pm = QPixmap.fromImage(sharp)
+                else:
+                    self._detail_pending = key
+                    k = max(2, int(math.ceil(2.0 / scale)))
+                    small = np.ascontiguousarray(img[::k, ::k])
+                    scale = small.shape[1] / float(w)
+            else:
+                small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
+                scale = sw / float(w)
         else:
             scale, small = 1.0, img
+        if small is not None:
+            pm = ndarray_to_qpixmap(small)
 
-        pm = ndarray_to_qpixmap(small)
         self.pix.setPixmap(pm)
         self.pix.setScale(1.0 / scale if scale else 1.0)
         self._pix_scale = scale
         self._scene_size = (w, h)
-        self.sc.setSceneRect(QRectF(0, 0, w, h))
+        self._pad_scene()
         if refit:
             self._fitting = True
             try:
                 self.fit()
             finally:
                 self._fitting = False
+
+    _detail_pending = None
+
+    def _detail_ready(self, key, image):
+        """The sharp picture from the preview threads: it replaces the
+        coarse one, if it is still the frame being shown."""
+        if key != self._detail_pending or self._img is None or image.isNull():
+            return
+        self._detail_pending = None
+        w = self._img.shape[1]
+        scale = image.width() / float(w)
+        self.pix.setPixmap(QPixmap.fromImage(image))
+        self.pix.setScale(1.0 / scale if scale else 1.0)
+        self._pix_scale = scale
 
     def refresh_detail(self):
         """Redraw the backing pixmap at the detail the current zoom needs:
@@ -1349,9 +1477,28 @@ class ImageCanvas(QGraphicsView):
         if need > self._pix_scale * 1.2 or need < self._pix_scale / 2.0:
             self.set_image(self._img, keep_view=True)
 
+    def _pad_scene(self):
+        """The scene: the image and, round it, 90 % of the window at the
+        current zoom. With the scene exactly the image, a view can never
+        scroll past the image's edge, so zooming with the pointer near an
+        edge -- or anywhere while the whole image fitted in the window --
+        could not keep that spot under the pointer: the picture slid away,
+        300-600 image pixels per wheel step."""
+        if self._scene_size is None:
+            return
+        w, h = self._scene_size
+        k = max(1e-6, self.transform().m11())
+        mx = 0.9 * max(1, self.viewport().width()) / k
+        my = 0.9 * max(1, self.viewport().height()) / k
+        r = QRectF(-mx, -my, w + 2 * mx, h + 2 * my)
+        if r != self.sc.sceneRect():
+            self.sc.setSceneRect(r)
+
     def fit(self):
         if not self.pix.pixmap().isNull():
             self.fitInView(self.pix, Qt.KeepAspectRatio)
+            self._pad_scene()
+            self.centerOn(self.pix)
             self.fitted = True
             self.fit_mode = True
             self._refresh_items()
@@ -1371,20 +1518,44 @@ class ImageCanvas(QGraphicsView):
         long_side = max(self._img.shape[1], self._img.shape[0])
         return self.MIN_ON_SCREEN / float(long_side), self.MAX_SCALE
 
-    def zoom(self, f, anchor="centre"):
-        """anchor 'mouse' follows the pointer, for the wheel. Everything else --
-        menu, keys, buttons -- anchors at the view centre: anchoring those under
-        the pointer moved the image away from wherever the operator was looking,
+    def zoom(self, f, anchor="centre", pos=None):
+        """anchor 'mouse' keeps the image point under the pointer where it is,
+        for the wheel; pos is the pointer in viewport pixels (the wheel
+        event's own position -- Qt's AnchorUnderMouse used the last mouse
+        MOVE it had seen, which the canvas's own move handling often skipped,
+        so the zoom went somewhere else). Everything else -- menu, keys,
+        buttons -- anchors at the view centre: anchoring those under the
+        pointer moved the image away from wherever the operator was looking,
         because the pointer was on a menu at the time."""
         lo, hi = self.scale_limits()
         cur = self.transform().m11()
         f = max(lo / cur, min(hi / cur, f))
         if abs(f - 1.0) < 1e-6:
             return
+        vp = self.viewport().rect()
+        if anchor == "mouse":
+            if pos is None:
+                pos = getattr(self, "_last_mouse", None) or                     self.viewport().mapFromGlobal(QCursor.pos())
+            pos = QPointF(pos)
+            if not QRectF(vp).contains(pos):
+                pos = QPointF(vp.center())
+        else:
+            pos = QPointF(vp.center())
+        at = self.mapToScene(pos.toPoint())
+        at = QPointF(at.x() + (pos.x() - pos.toPoint().x()) / cur,
+                     at.y() + (pos.y() - pos.toPoint().y()) / cur)
         old = self.transformationAnchor()
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse if anchor == "mouse"
-                                     else QGraphicsView.AnchorViewCenter)
+        self.setTransformationAnchor(QGraphicsView.NoAnchor)
         self.scale(f, f)
+        self._pad_scene()
+        # put that image point back under the pointer: scroll by how far, in
+        # screen pixels, it now lies from the pointer
+        t = self.transform()
+        now = QPointF(t.m11() * at.x() + t.dx() - self.horizontalScrollBar().value(),
+                      t.m22() * at.y() + t.dy() - self.verticalScrollBar().value())
+        for bar, d in ((self.horizontalScrollBar(), now.x() - pos.x()),
+                       (self.verticalScrollBar(), now.y() - pos.y())):
+            bar.setValue(bar.value() + int(round(d)))
         self.setTransformationAnchor(old)
         self.fit_mode = False
         self._refresh_items()
@@ -1393,7 +1564,10 @@ class ImageCanvas(QGraphicsView):
 
     def zoom_100(self):
         self.fit_mode = False
+        centre = self.mapToScene(self.viewport().rect().center())
         self.resetTransform()
+        self._pad_scene()
+        self.centerOn(centre)
         self._refresh_items()
         self.zoomChanged.emit(self.transform().m11())
         self.refresh_detail()
@@ -1406,6 +1580,8 @@ class ImageCanvas(QGraphicsView):
         for it in items[1:]:
             r = r.united(it.sceneBoundingRect())
         self.fitInView(r.adjusted(-40, -40, 40, 40), Qt.KeepAspectRatio)
+        self._pad_scene()
+        self.centerOn(r.center())
         self.fit_mode = False
         self._refresh_items()
         self.zoomChanged.emit(self.transform().m11())
@@ -2002,6 +2178,9 @@ class ImageCanvas(QGraphicsView):
         if self._draft is not None:
             self.sc.removeItem(self._draft)
             self._draft = None
+        if self._line_label is not None:
+            self.sc.removeItem(self._line_label)
+            self._line_label = None
 
     def set_mode(self, mode):
         if mode != self.mode:
@@ -2083,6 +2262,12 @@ class ImageCanvas(QGraphicsView):
                 self.deleteRequested.emit(ids)
                 e.accept()
                 return
+            if not ids:
+                # a drawn area waiting for its check is no region: the
+                # window removes it (12-16: it could not be deleted at all)
+                self.deleteNothing.emit()
+                e.accept()
+                return
         ctrl = bool(e.modifiers() & Qt.ControlModifier)
         if ctrl and k in (Qt.Key_A, Qt.Key_D, Qt.Key_0, Qt.Key_1, Qt.Key_2, Qt.Key_Equal,
                           Qt.Key_Plus, Qt.Key_Minus) and self.layer == "tools":
@@ -2112,7 +2297,8 @@ class ImageCanvas(QGraphicsView):
             e.accept()
             return
         if k in (Qt.Key_V, Qt.Key_H) and not ctrl:
-            self.set_mode("select" if k == Qt.Key_V else "hand")
+            # one pointer that also pans: H, the old hand key, picks it too
+            self.set_mode("select")
             self.modeChanged.emit(self.mode)
         elif self.draw_keys and k in (Qt.Key_R, Qt.Key_E, Qt.Key_P) and not ctrl:
             self.set_mode({Qt.Key_R: "draw_rect", Qt.Key_E: "draw_ellipse",
@@ -2140,19 +2326,64 @@ class ImageCanvas(QGraphicsView):
                 pen.setCosmetic(True)
                 self._poly_preview = self.sc.addPolygon(QPolygonF(), pen)
                 self._poly_preview.setZValue(70)
+                self._start_ants()
             self._poly_preview.setPolygon(
                 QPolygonF([QPointF(*v) for v in self._poly_pending]))
             return True
+        if e.button() == Qt.LeftButton and self.mode == "draw_line":
+            # 12-17: a measuring line, from press to release
+            self._draft_origin = p
+            pen = QPen(SEL, 1.6, Qt.DashLine)
+            pen.setCosmetic(True)
+            from PySide6.QtCore import QLineF
+            self._draft = self.sc.addLine(QLineF(p, p), pen)
+            self._draft.setZValue(70)
+            self._line_label = self.sc.addSimpleText("")
+            self._line_label.setBrush(QBrush(SEL))
+            f = QFont()
+            f.setPointSizeF(10.5)
+            f.setBold(True)
+            self._line_label.setFont(f)
+            self._line_label.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            self._line_label.setZValue(71)
+            self._start_ants()
+            return True
         if e.button() == Qt.LeftButton:
             self._draft_origin = p
-            pen = QPen(SEL, 0, Qt.DashLine)
+            pen = QPen(SEL, 1.6, Qt.DashLine)
             pen.setCosmetic(True)
-            self._draft = (self.sc.addEllipse(QRectF(p, p), pen)
+            self._draft = (self.sc.addEllipse(QRectF(p, p), pen, QBrush(QColor(124, 92, 255, 30)))
                            if self.mode == "draw_ellipse"
-                           else self.sc.addRect(QRectF(p, p), pen))
+                           else self.sc.addRect(QRectF(p, p), pen, QBrush(QColor(124, 92, 255, 30))))
             self._draft.setZValue(70)
+            self._start_ants()
             return True
         return False
+
+    def _start_ants(self):
+        """Marching ants: the dashes of a box being drawn run round it, as
+        in every drawing program -- a still dashed line read as a region
+        already made. Stops by itself once nothing is being drawn."""
+        from PySide6.QtCore import QTimer
+        t = getattr(self, "_ants", None)
+        if t is None:
+            t = self._ants = QTimer(self)
+            t.setInterval(60)
+            t.timeout.connect(self._march)
+            self._ants_off = 0.0
+        if not t.isActive():
+            t.start()
+
+    def _march(self):
+        items = [i for i in (self._draft, self._poly_preview) if i is not None]
+        if not items:
+            self._ants.stop()
+            return
+        self._ants_off = (self._ants_off - 1.0) % 64.0
+        for it in items:
+            pen = it.pen()
+            pen.setDashOffset(self._ants_off)
+            it.setPen(pen)
 
     def undo_last_point(self):
         """Remove the most recently placed vertex of a trace in progress."""
@@ -2207,11 +2438,63 @@ class ImageCanvas(QGraphicsView):
                 pen.setCosmetic(True)
                 self._draft = self.sc.addRect(QRectF(p, p), pen)
                 self._draft.setZValue(60)
+                self._start_ants()
                 e.accept()
                 return
+        # The pointer is the hand as well. A left press on a region, or on
+        # anything else that takes clicks (a found part, a handle), goes to it
+        # exactly as before. Held down on the picture or empty canvas, the
+        # pointer becomes the hand and drags the picture. The scene never
+        # sees that press, so panning keeps the selection; a click without a
+        # drag clears it, as a click on empty canvas always did. Shift or Ctrl
+        # keeps the marquee.
+        if (e.button() == Qt.LeftButton and self.mode == "select" and not self._space
+                and not (e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier))
+                and not self._takes_press(e.position().toPoint())):
+            self._left_pan = True
+            self._pan = e.position()
+            self._pan_from = QPointF(e.position())
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+            e.accept()
+            return
         super().mousePressEvent(e)
 
+    def _takes_press(self, pos):
+        """Whether a left press at this viewport point belongs to an item:
+        one that can be selected or moved, or that has its own press handler
+        (the Find parts marks). The picture and result graphics do not."""
+        for it in self.items(pos):
+            if not (it.isVisible() and it.isEnabled()
+                    and it.acceptedMouseButtons() & Qt.LeftButton):
+                continue
+            if it.flags() & (QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemIsMovable):
+                return True
+            for k in type(it).__mro__:
+                if (not k.__module__.startswith(("PySide6", "shiboken", "builtins"))
+                        and "mousePressEvent" in vars(k)):
+                    return True
+        return False
+
     def mouseMoveEvent(self, e):
+        self._last_mouse = QPointF(e.position())
+        if self._draft is not None and self.mode == "draw_line":
+            p = self._line_end(e)
+            from PySide6.QtCore import QLineF
+            self._draft.setLine(QLineF(self._draft_origin, p))
+            if self._line_label is not None:
+                o = self._draft_origin
+                txt = None
+                if self.line_text is not None:
+                    try:
+                        txt = self.line_text((o.x(), o.y()), (p.x(), p.y()))
+                    except Exception:
+                        txt = None
+                if txt is None:
+                    txt = "%.1f px" % math.hypot(p.x() - o.x(), p.y() - o.y())
+                self._line_label.setText(txt)
+                self._line_label.setPos(p + QPointF(8 / max(self.transform().m11(), 1e-6), 0))
+            e.accept()
+            return
         if self._draft is not None:
             p = self.mapToScene(e.position().toPoint())
             rect = QRectF(self._draft_origin, p).normalized()
@@ -2237,7 +2520,26 @@ class ImageCanvas(QGraphicsView):
                                  f"     Zoom {self.transform().m11()*100:.0f}%")
         super().mouseMoveEvent(e)
 
+    def _line_end(self, e):
+        """The end of a line being drawn; Shift keeps it level, upright or
+        at 45 degrees."""
+        p = self.mapToScene(e.position().toPoint())
+        if e.modifiers() & Qt.ShiftModifier and self._draft_origin is not None:
+            o = self._draft_origin
+            dx, dy = p.x() - o.x(), p.y() - o.y()
+            L = math.hypot(dx, dy)
+            a = round(math.atan2(dy, dx) / (math.pi / 4)) * (math.pi / 4)
+            p = QPointF(o.x() + L * math.cos(a), o.y() + L * math.sin(a))
+        return p
+
     def mouseReleaseEvent(self, e):
+        if self.mode == "draw_line" and self._draft is not None:
+            o, p = self._draft_origin, self._line_end(e)
+            self.cancel_draw()
+            if math.hypot(p.x() - o.x(), p.y() - o.y()) > 3:
+                self.shapeDrawn.emit("line", {"points": [[o.x(), o.y()], [p.x(), p.y()]]})
+            e.accept()
+            return
         if self.mode in ("draw_rect", "draw_ellipse") and self._draft is not None:
             r = (self._draft.rect() if hasattr(self._draft, "rect")
                  else self._draft.boundingRect()).normalized()
@@ -2269,14 +2571,34 @@ class ImageCanvas(QGraphicsView):
             return
         if e.button() == Qt.MiddleButton:
             self._pan = None
-            self.viewport().setCursor(Qt.OpenHandCursor if self.mode == "hand" else Qt.ArrowCursor)
+            self._rest_cursor()
+            e.accept()
+            return
+        if e.button() == Qt.LeftButton and self._left_pan:
+            self._left_pan = False
+            self._pan = None
+            moved = (e.position() - self._pan_from).manhattanLength()
+            if moved < QApplication.startDragDistance():
+                self.sc.clearSelection()        # a click on the picture
+            self._rest_cursor()
             e.accept()
             return
         super().mouseReleaseEvent(e)
         self.clear_guides()
 
+    def _rest_cursor(self):
+        if self.mode.startswith("draw_"):
+            self.viewport().setCursor(Qt.CrossCursor)
+        elif self.mode == "hand" or self._space:
+            self.viewport().setCursor(Qt.OpenHandCursor)
+        else:
+            self.viewport().setCursor(Qt.ArrowCursor)
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._corners.setGeometry(self.rect())
+        self._corners.raise_()
+        self._pad_scene()
         if self.fit_mode and self._img is not None:
             self.fit()
 
@@ -2319,5 +2641,11 @@ class ImageCanvas(QGraphicsView):
         return x, y, "%d" % int(v[0])
 
     def wheelEvent(self, e):
-        self.zoom(1.16 if e.angleDelta().y() > 0 else 1 / 1.16, anchor="mouse")
+        dy = e.angleDelta().y() or e.angleDelta().x()
+        if not dy:
+            e.accept()
+            return
+        # a precise touchpad sends small steps: zoom by as much as it scrolled
+        steps = max(-4.0, min(4.0, dy / 120.0))
+        self.zoom(1.16 ** steps, anchor="mouse", pos=e.position())
         e.accept()

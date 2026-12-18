@@ -39,6 +39,7 @@ import os
 import re
 import sys
 import time
+import threading
 
 # PaddleOCR checks it can reach its model hosts every time it starts -- over a
 # minute on a line PC with no internet, while the models it wants are already
@@ -47,8 +48,8 @@ os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QActionGroup, QBrush, QColor
+from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget,
                                QListWidgetItem,
                                QDialog, QComboBox, QFrame, QListWidget,
@@ -64,8 +65,8 @@ from vision_station import paths
 HERE = paths.APP_DIR        # projects/ and logs/ are here (beside the .exe when packaged)
 
 from vision_station.core.engine import ProjectStore            # noqa: E402
-from vision_station.core import imio                                 # noqa: E402
-from vision_station.core.schema import LABELS, defaults  # noqa: E402
+from vision_station.core import editor_drafts, imio                  # noqa: E402
+from vision_station.core.schema import LABELS, defaults, deletable  # noqa: E402
 from vision_station.ui.display import VisionDisplay       # noqa: E402
 from vision_station.core import terminals as T                     # noqa: E402
 from vision_station.ui import icons                               # noqa: E402
@@ -85,15 +86,18 @@ def _app_settings():
     return QSettings("VisionStation", "QuickBuild")
 
 
-def apply_theme(app, mode=None):
+def apply_theme(app, mode=None, qs=None):
     """Windows 11 Fluent, light or dark -- following Windows unless the
-    operator chose one under View > Theme. See theme.py."""
-    if mode is None:
-        try:
-            mode = str(_app_settings().value("theme", "system") or "system")
-        except Exception:
-            mode = "system"
-    return theme.apply(app, mode)
+    operator chose one under View > Theme -- with or without the glass look
+    (Settings > General). See theme.py and glass.py."""
+    try:
+        qs = qs if qs is not None else _app_settings()
+        if mode is None:
+            mode = str(qs.value("theme", "system") or "system")
+        on = str(qs.value("glass", "false")).lower() in ("1", "true", "yes")
+    except Exception:
+        mode, on = mode or "system", False
+    return theme.apply(app, mode, glass=on)
 
 
 def tone_of(status):
@@ -128,7 +132,7 @@ def _unique_name(obj, name):
 
 
 # ================================================================ image source
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")
 
 
 def images_in(folder):
@@ -137,6 +141,69 @@ def images_in(folder):
                       if f.lower().endswith(IMAGE_EXTS))
     except OSError:
         return []
+
+
+def oldest_images(folder):
+    """A job folder's images, oldest written first: the order they arrived."""
+    try:
+        with os.scandir(folder) as it:
+            found = [(e.stat().st_mtime, e.name, e.path) for e in it
+                     if e.is_file() and e.name.lower().endswith(IMAGE_EXTS)]
+    except OSError:
+        return []
+    return [p for _t, _n, p in sorted(found)]
+
+
+# A picture written into a job folder less than this long ago may still be
+# being written; its size must hold still for SETTLE_S before it is read.
+SETTLE_S = 0.3
+WRITE_WAIT_S = 3.0
+
+
+def take_image(folder, wait_s=WRITE_WAIT_S, path=None):
+    """(image, path, error) for the oldest picture in a job folder, and the
+    picture deleted from the folder -- it is in memory now, inspected once and
+    never again. A picture still being written is waited for; one that will
+    not load once written in full is renamed '<name>.unreadable', out of the
+    queue, so a bad file cannot hold up every later board. path: that
+    picture, written in full already (the job's camera's, ImageSource._drop)."""
+    own = path is not None
+    if not own:
+        files = oldest_images(folder)
+        if not files:
+            return None, None, "no images in %s" % folder
+        path = files[0]
+    deadline = time.time() + wait_s
+    last = None
+    while True:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None, None, "%s went away" % os.path.basename(path)
+        size = (st.st_size, st.st_mtime)
+        fresh = not own and time.time() - st.st_mtime < SETTLE_S
+        if (not fresh and size == last) or (not fresh and last is None and st.st_size > 0):
+            img = imio.imread(path)
+            if img is not None:
+                break
+        if time.time() >= deadline:
+            img = imio.imread(path)
+            if img is not None:
+                break
+            try:
+                os.replace(path, path + ".unreadable")
+            except OSError:
+                pass
+            return None, None, "could not read %s - renamed .unreadable" % os.path.basename(path)
+        last = size
+        time.sleep(0.05)
+    try:
+        os.remove(path)
+    except OSError as e:
+        # still on disk: it would be inspected again on the next run
+        return None, None, "could not delete %s after reading it: %s" % (
+            os.path.basename(path), e.strerror or e)
+    return img, path, ""
 
 
 class ImageSource:
@@ -159,6 +226,12 @@ class ImageSource:
         self.mode = "reference"
         self.files = []
         self.folder = ""
+        # A job folder: oldest picture first, deleted once taken, so no
+        # picture is inspected twice or for the wrong board (take_image)
+        self.consume = False
+        # ... and the job's camera saves its picture into it first: Capture
+        # takes a picture, it lands in the folder and is taken from there
+        self.camera_feed = False
         self.index = -1
         self.camera = None
         self.camera_index = 0
@@ -169,11 +242,40 @@ class ImageSource:
         # Black and white from one colour channel ('G'...): a job whose light
         # is set so takes its camera pictures so (core/light_tuning.to_mono)
         self.mono = None
+        # Clearer colour (core/picture_colour.py): levels and saturation
+        # measured once from the AI reference image, applied to every camera
+        # picture of the job -- the reference and the runs alike
+        self.colour = None
         # Relative taught paths are relative to the application's folder --
         # the same rule an exported job file applies to its own folder. They
         # were resolved against the current directory, so an application with
         # relative paths found no images when QuickBuild ran from elsewhere.
         self.base = ""
+        # The result-only program (vision_station/results_app) runs a job on
+        # the line: the stored reference picture is no source there
+        self.reference_ok = True
+
+    NOT_SET = "the exact job location is not set"
+
+    def location_problem(self):
+        """Why this job cannot take a picture on this PC before trying: the
+        folder or files it was taught with are not here -- an application
+        exported from another PC whose source was never changed. '' when
+        the source is there (a camera is checked when it is opened)."""
+        if self.mode == "folder":
+            folder = self._abs(self.folder)
+            if not folder or not os.path.isdir(folder):
+                return "%s: folder %s is not on this PC - change the source and run again" % (
+                    self.NOT_SET, self.folder or "(none)")
+        elif self.mode == "files":
+            gone = [f for f in self.files if not os.path.isfile(self._abs(f))]
+            if gone:
+                return "%s: %s is not on this PC - change the source and run again" % (
+                    self.NOT_SET, gone[0] if len(gone) == 1 else
+                    "%s and %d more files" % (gone[0], len(gone) - 1))
+        elif self.mode == "reference" and not self.reference_ok:
+            return "%s: this job has no image source - change the source and run again"                 % self.NOT_SET
+        return ""
 
     def _abs(self, path):
         if not path or os.path.isabs(path) or not self.base:
@@ -185,8 +287,14 @@ class ImageSource:
         out = {"mode": self.mode, "paths": list(self.files) if self.mode == "files" else [],
                "folder": self.folder if self.mode == "folder" else "",
                "camera": int(self.camera_index)}
+        if self.mode == "folder" and self.consume:
+            out["consume"] = True
+            if self.camera_feed:
+                out["camera_feed"] = True
         if self.mono:
             out["mono"] = self.mono
+        if self.colour:
+            out["colour"] = dict(self.colour)
         return out
 
     @classmethod
@@ -199,9 +307,14 @@ class ImageSource:
             src.mode = "files" if src.files else "reference"
         elif mode == "folder" and spec.get("folder"):
             src.mode, src.folder = "folder", spec["folder"]
+            src.consume = bool(spec.get("consume"))
+            src.camera_feed = src.consume and bool(spec.get("camera_feed"))
+            src.camera_index = int(spec.get("camera", 0) or 0)
         elif mode == "camera":
             src.mode, src.camera_index = "camera", int(spec.get("camera", 0))
         src.mono = spec.get("mono") or None
+        from vision_station.core import picture_colour
+        src.colour = picture_colour.clean(spec.get("colour"))
         return src
 
     # ---- choosing ----------------------------------------------------
@@ -220,10 +333,29 @@ class ImageSource:
         self.index = -1
         self.mode = "files" if self.files else "reference"
 
-    def use_folder(self, folder):
+    def use_folder(self, folder, consume=False, camera_feed=False, camera=None):
         self.stop_camera()
         self.folder, self.files, self.index = folder, [], -1
+        self.consume = bool(consume)
+        self.camera_feed = self.consume and bool(camera_feed)
+        if camera is not None:
+            self.camera_index = int(camera)
         self.mode = "folder"
+
+    def fed_by_camera(self):
+        """A job folder the job's own camera saves its pictures into."""
+        return self.mode == "folder" and self.consume and self.camera_feed
+
+    def uses_camera(self):
+        """Takes its pictures with a camera: the light is switched for it."""
+        return self.mode == "camera" or self.fed_by_camera()
+
+    def waiting(self):
+        """A job folder with nothing in it: its next picture has not arrived.
+        One the camera feeds never waits: Capture takes its picture."""
+        return (self.mode == "folder" and self.consume and not self.camera_feed
+                and not self.location_problem()
+                and not oldest_images(self._abs(self.folder)))
 
     def use_camera(self, camera, index=0):
         """camera: anything with get_frame() -- a started CameraThread."""
@@ -241,9 +373,22 @@ class ImageSource:
 
     # ---- acquiring ---------------------------------------------------
     def grab(self):
-        self.last_error = ""
+        self.last_error = self.location_problem()
+        if self.last_error:
+            return None
         img, path = None, None
-        if self.mode in ("files", "folder"):
+        if self.fed_by_camera():
+            frame = self._grab_camera()
+            if frame is not None:
+                dropped, err = self._drop(frame)
+                if err:
+                    self.last_error = err
+                else:
+                    img, path, self.last_error = take_image(self._abs(self.folder),
+                                                            path=dropped)
+        elif self.mode == "folder" and self.consume:
+            img, path, self.last_error = take_image(self._abs(self.folder))
+        elif self.mode in ("files", "folder"):
             if self.mode == "folder" and (not self.files or self.index + 1 >= len(self.files)):
                 # Re-scan to pick up new images, then carry on AFTER the last
                 # one inspected. Restarting from the top re-inspected old parts
@@ -261,22 +406,7 @@ class ImageSource:
                 if img is None:
                     self.last_error = "could not read %s" % os.path.basename(path)
         elif self.mode == "camera":
-            if self.camera is None and self.camera_factory is not None:
-                try:
-                    self.camera = self.camera_factory(self.camera_index)
-                except Exception as e:
-                    self.last_error = "the camera would not open: %s" % e
-            if self.camera is not None:
-                img = self._camera_frame()
-                if img is not None and self.mono:
-                    from vision_station.core.light_tuning import to_mono
-                    img = to_mono(img, self.mono)
-                if img is None:
-                    err = getattr(self.camera, "last_error", None)
-                    self.last_error = ("the camera delivered no image"
-                                       + (": %s" % err if err else ""))
-            elif not self.last_error:
-                self.last_error = "no camera"
+            img = self._grab_camera()
         else:
             img = self.project.reference
             if img is None:
@@ -284,6 +414,61 @@ class ImageSource:
         if img is not None:
             self.current, self.current_path = img, path
         return img
+
+    def _grab_camera(self):
+        """The job's camera's picture, or None with last_error saying why."""
+        img = None
+        cam = self.camera
+        if (cam is not None and self.camera_factory is not None
+                and hasattr(cam, "is_alive") and not cam.is_alive()):
+            # its thread ended (unplugged, network lost, would not open):
+            # kept, every part after it failed until Vision Station restarted
+            self.stop_camera()
+        if self.camera is None and self.camera_factory is not None:
+            try:
+                self.camera = self.camera_factory(self.camera_index)
+            except Exception as e:
+                self.last_error = "the camera would not open: %s" % e
+        if self.camera is not None:
+            img = self._camera_frame()
+            if img is not None and self.colour:
+                from vision_station.core import picture_colour
+                img = picture_colour.apply(img, self.colour)
+            if img is not None and self.mono:
+                from vision_station.core.light_tuning import to_mono
+                img = to_mono(img, self.mono)
+            if img is None:
+                err = getattr(self.camera, "last_error", None)
+                self.last_error = ("the camera delivered no image"
+                                   + (": %s" % err if err else ""))
+        elif not self.last_error:
+            self.last_error = "no camera"
+        return img
+
+    def _drop(self, img):
+        """The camera's picture saved into the job folder: (path, error).
+        BMP -- written and read back in 0.17 s where a 20-megapixel PNG took
+        1.4 s; it is deleted once taken. Written under a temporary name and
+        renamed, so nothing ever reads half a picture."""
+        folder = self._abs(self.folder)
+        name = "camera%d_%s.bmp" % (self.camera_index,
+                                    time.strftime("%Y%m%d_%H%M%S") + "_%03d" % (
+                                        int(time.time() * 1000) % 1000))
+        path = os.path.join(folder, name)
+        part = path + ".part"
+        try:
+            ok, buf = cv2.imencode(".bmp", img)
+            if not ok:
+                raise OSError("could not be encoded")
+            buf.tofile(part)
+            os.replace(part, path)
+        except Exception as e:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            return None, "the camera's picture could not be saved in %s: %s" % (self.folder, e)
+        return path, ""
 
     # Frames to let go by after the trigger. A free-running camera has frames
     # in flight that were exposed before it -- two on the acA5472-5gc -- and at
@@ -306,6 +491,17 @@ class ImageSource:
         # a frame of the part in position; free-running, frames are in flight
         fresh = min(self.FRESH_FRAMES, int(getattr(cam, "fresh_frames", self.FRESH_FRAMES)
                                            or self.FRESH_FRAMES))
+        at = getattr(cam, "frame_at_exposure", None)
+        if callable(at):
+            # the job's own exposure (chosen with its AI reference image), or
+            # the camera's setting -- changed only when it differs
+            spec = getattr(self.project, "spec", None) or {}
+            ms = spec.get("camera_exposure_ms")
+            kw = {}
+            if spec.get("camera_gain") is not None:     # Picture settings
+                kw["gain"] = float(spec["camera_gain"])
+            return at(float(ms) if ms else None, settle=fresh,
+                      timeout_s=max(0.5, deadline - time.time()), **kw)
         return cam.frame_after(None, settle=fresh,
                                timeout_s=max(0.5, deadline - time.time()))
 
@@ -313,13 +509,18 @@ class ImageSource:
         if self.mode == "files":
             return "image files (%d), #%d" % (len(self.files), self.index + 1)
         if self.mode == "folder":
-            return "folder %s" % self.folder
+            if self.fed_by_camera():
+                return "camera %d, through job folder %s" % (self.camera_index, self.folder)
+            return ("job folder %s" if self.consume else "folder %s") % self.folder
         if self.mode == "camera":
             return "camera %d" % self.camera_index
         return "reference image"
 
 
 _shared_cameras = {}          # index -> [CameraThread, users]
+# taken by the window's thread and the camera-grab thread (a dead camera is
+# opened again from there): two opening at once got "held by another connection"
+_shared_lock = threading.RLock()
 # Where Live Camera's exposure and gain are remembered; the main window points
 # this at its own settings (a test's private file, in the tests).
 camera_settings_store = _app_settings
@@ -335,10 +536,11 @@ class SharedCamera:
     camera when the last job lets go."""
 
     def __init__(self, index):
-        entry = _shared_cameras.get(index)
-        if entry is None or not entry[0].is_alive():
-            entry = _shared_cameras[index] = [_new_camera_thread(index), 0]
-        entry[1] += 1
+        with _shared_lock:
+            entry = _shared_cameras.get(index)
+            if entry is None or not entry[0].is_alive():
+                entry = _shared_cameras[index] = [_new_camera_thread(index), 0]
+            entry[1] += 1
         self.index, self._entry, self._released = index, entry, False
 
     @property
@@ -366,13 +568,15 @@ class SharedCamera:
         if self._released:
             return
         self._released = True
-        entry = _shared_cameras.get(self.index)
-        if entry is None or entry is not self._entry:
-            return
-        entry[1] -= 1
-        if entry[1] <= 0:
+        with _shared_lock:
+            entry = _shared_cameras.get(self.index)
+            if entry is None or entry is not self._entry:
+                return
+            entry[1] -= 1
+            if entry[1] > 0:
+                return
             del _shared_cameras[self.index]
-            self.thread.stop()
+        self.thread.stop()                   # outside the lock: waits for the close
 
 
 def _new_camera_thread(index, settings=None):
@@ -394,15 +598,16 @@ def apply_camera_settings(index, settings):
     """New settings for a camera that may be open. Exposure, gain, region,
     trigger... reach the running camera; a new address closes it and opens
     the camera there, and every job's handle follows."""
-    entry = _shared_cameras.get(index)
-    if entry is None:
-        return False
-    cam = entry[0]
-    old = (getattr(cam.settings, "address", "") or "").strip()
-    if (settings.address or "").strip() != old or not cam.is_alive():
-        cam.stop()
-        entry[0] = _new_camera_thread(index, settings)
-        return True
+    with _shared_lock:
+        entry = _shared_cameras.get(index)
+        if entry is None:
+            return False
+        cam = entry[0]
+        old = (getattr(cam.settings, "address", "") or "").strip()
+        if (settings.address or "").strip() != old or not cam.is_alive():
+            cam.stop()
+            entry[0] = _new_camera_thread(index, settings)
+            return True
     cam.update_settings(settings)
     return True
 
@@ -412,12 +617,23 @@ def open_camera(index):
 
 
 # ================================================================ station
+# Longest a run may take before its jobs are reported as not inspected
+# (Station._overdue). Generous: the first run after start may still build GPU
+# sessions. VS_RUN_LIMIT_S overrides it; 0 switches the watchdog off.
+RUN_LIMIT_S = float(os.environ.get("VS_RUN_LIMIT_S", "90") or 0)
+
+
 class _Worker(QObject):
     done = Signal(int, str, object)          # sequence, job id, result
     failed = Signal(int, str, str)
     finished = Signal(int)
     warmed = Signal(float)
 
+    # Slots, declared: PySide runs a connected method that is not a declared
+    # slot in the thread that emitted the signal -- the window's. Every
+    # inspection and every teach preview ran on the window's thread and froze
+    # it for as long as they took; declared, they run on the worker's thread.
+    @Slot()
     def warm_up(self):
         """Initialise the slow engines before the first part arrives. The text
         engine took six seconds to start on the first inspection, and over a
@@ -450,18 +666,21 @@ class _Worker(QObject):
     def _one(self, seq, job):
         pid, project, image, tools = job[:4]
         code = job[4] if len(job) > 4 else None    # the barcode scanned for this part
+        rule = job[5] if len(job) > 5 else None    # the barcode rule, for a code the camera reads
         try:
             res = project.inspect(image, source="quickbuild", keep_images=True, tools=tools,
-                                  barcode=code)
+                                  barcode=code, code_rule=rule)
             self.done.emit(seq, pid, res)
         except Exception as e:
             self.failed.emit(seq, pid, "%s: %s" % (type(e).__name__, e))
 
+    @Slot(int, object)
     def run(self, seq, jobs):
         """jobs: list of (pid, project, image, tools). Runs in the worker thread;
         with more than one worker, jobs run side by side on a thread pool --
         OpenCV and the OCR and inference engines release Python's lock while
         they work, so on a multi-core PC the jobs of one cycle overlap."""
+        self.thread_name = threading.current_thread().name
         n = min(self.workers, len(jobs))
         if n > 1:
             from concurrent.futures import ThreadPoolExecutor
@@ -482,7 +701,9 @@ class _PreviewWorker(QObject):
         super().__init__()
         self.latest = {}                     # pid -> newest request number
 
+    @Slot(str, int, object, object)
     def run(self, pid, seq, project, snapshot):
+        self.thread_name = threading.current_thread().name
         if self.latest.get(pid, seq) != seq:
             return                           # a newer edit is waiting: skip this one
         res = None
@@ -506,8 +727,10 @@ class Station(QObject):
 
     jobResult = Signal(str, object)          # pid, result
     runFinished = Signal()
+    codeRunDone = Signal(str, object)        # code read by the camera, {pid: result}
     runError = Signal(str, str)
     _start = Signal(int, object)
+    _grabbed = Signal(int, object)           # the camera thread's pictures
     _warm = Signal()
     warmedUp = Signal(float)
     # barcode-gated runs: an inspection asked for with no valid code waiting
@@ -520,6 +743,10 @@ class Station(QObject):
         super().__init__()
         self.store = ProjectStore(root)
         self.root = root
+        # identical training pictures made one file again (a copied projects
+        # folder had 40 GB of them, and the first run decoded each)
+        from vision_station.core import dedupe
+        dedupe.link_in_background(root)
         self.app_id = None
         self.jobs = []                       # [{"pid", "name"}]
         self.projects = {}
@@ -565,7 +792,11 @@ class Station(QObject):
         self._worker.failed.connect(self._on_failed)
         self._worker.finished.connect(self._on_finished)
         self._warm.connect(self._worker.warm_up)
+        self._grabbed.connect(self._after_grab, Qt.QueuedConnection)
         self._worker.warmed.connect(self.warmedUp)
+        self._worker.warmed.connect(self._engine_warmed)
+        self._engine_warming = False
+        self._adv_warm = None
         self._thread.start()
         self._pthread = QThread()
         self._pworker = _PreviewWorker()
@@ -574,6 +805,14 @@ class Station(QObject):
         self._pworker.done.connect(self._on_preview)
         self._pseq = 0
         self._pthread.start()
+        # Inspections in a process of their own (vision_station/engine): the
+        # checks' Python code held the window for as long as they ran. VS_ENGINE
+        # "thread" keeps them on the thread above (tests, and the fallback
+        # when no engine process can be started).
+        self.engine_mode = os.environ.get("VS_ENGINE", "process")
+        self.engine_note = ""
+        self._engine = None
+        self._engine_refs = {}
 
     def preview(self, pid):
         """Run job pid on its teach picture, in the background; the result
@@ -621,7 +860,16 @@ class Station(QObject):
         if not entries:
             entries = [x for x in self.store.list() if x["id"] == app_id]
         self.jobs = [{"pid": x["id"], "name": x.get("name", x["id"])} for x in entries]
-        self.projects = {j["pid"]: self.store.reload(j["pid"]) for j in self.jobs}
+        # side by side: each job's 20 MP teach picture took 0.3-0.4 s to
+        # decode one after another (decoding lets the other threads run)
+        pids = [j["pid"] for j in self.jobs]
+        if len(pids) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(min(8, len(pids)), thread_name_prefix="job-load") as ex:
+                loaded = list(ex.map(self.store.reload, pids))
+        else:
+            loaded = [self.store.reload(pid) for pid in pids]
+        self.projects = dict(zip(pids, loaded))
         self._open_logs()
         # each job's taught image source, as saved with it
         self.sources = {pid: ImageSource.from_spec(p) for pid, p in self.projects.items()}
@@ -633,9 +881,76 @@ class Station(QObject):
         self.history.clear()
         self.failures.clear()
         self.counts = {"accept": 0, "reject": 0}
+        self._engine_warming = True
+        if self.engine_mode == "process" and self._engine_open():
+            return                           # the engine loads and warms its own
         self._warm.emit()                    # in the worker thread, not this one
         from vision_station.core import advanced
-        advanced.warm(list(self.projects.values()))   # the jobs' own AI models
+        self._adv_warm = advanced.warm(list(self.projects.values()))   # the jobs' own AI models
+
+    # -------------------------------------------------------- engine process
+    def _engine_open(self):
+        """The application's jobs loaded in the engine process; False (and
+        inspections on this process's thread) when none can be started."""
+        from vision_station.engine.client import EngineClient
+        if self._engine is None:
+            c = EngineClient(workers=self._worker.workers)
+            q = Qt.QueuedConnection          # to the window's thread, always
+            c.done.connect(self._on_done, q)
+            c.failed.connect(self._on_failed, q)
+            c.finished.connect(self._on_finished, q)
+            c.warmed.connect(self.warmedUp, q)
+            c.warmed.connect(self._engine_warmed, q)
+            c.restarted.connect(self._engine_restarted, q)
+            self._engine = c
+        ok = self._engine.load(self.store.root, [j["pid"] for j in self.jobs])
+        if not ok or not self._engine.alive:
+            print("[engine] no engine process: inspecting in the window's process")
+            self._engine.close()
+            self._engine = None
+            self.engine_mode = "thread"
+            self.engine_note = "Engine in window process"
+            return False
+        self._engine_refs = {pid: id(p.reference) for pid, p in self.projects.items()}
+        return True
+
+    def _engine_restarted(self, why):
+        print("[engine] %s - a new engine process was started" % why)
+        self.engine_note = "Engine restarted"
+
+    def _engine_sync(self, pids):
+        """A job whose reference picture was replaced since the engine read it
+        (set as reference, not yet saved) is read again there first."""
+        for pid in pids:
+            p = self.projects.get(pid)
+            if p is not None and self._engine_refs.get(pid) != id(p.reference):
+                self._engine.reload(pid)
+                self._engine_refs[pid] = id(p.reference)
+
+    @Slot(float)
+    def _engine_warmed(self, _s):
+        self._engine_warming = False
+
+    def open_cameras(self):
+        """The jobs' cameras opened now, each on its own thread, rather than
+        by the first part: opening took 2 s of the first part's picture (2.6 s
+        against 0.67 s, live). Called by the programs once they are up."""
+        for src in self.sources.values():
+            if src.camera is None and src.camera_factory is not None and src.uses_camera():
+                try:
+                    src.camera = src.camera_factory(src.camera_index)
+                except Exception as e:           # the first part says why
+                    print("[camera] not opened ahead: %s" % e)
+
+    def warming(self):
+        """The engines and the jobs' networks are still being made ready. A
+        network being built holds Python for up to 1.5 s at a time: a window
+        shown meanwhile froze, and a part inspected meanwhile took twice as
+        long (7.2 s against 3.0 s)."""
+        t = self._adv_warm
+        nets = getattr(t, "nets_ready", None)
+        building = t is not None and t.is_alive() and (nets is None or not nets.is_set())
+        return bool(self._engine_warming or building)
 
     # -- results log -----------------------------------------------------
     def _open_logs(self):
@@ -687,17 +1002,22 @@ class Station(QObject):
     def _load_posted(self):
         """Posted items live with the application: in job.json for a job, in
         project.json for a single model."""
-        from vision_station.core import job as jobmod
         if self.is_job_app():
-            return jobmod.Job(self.app_folder()).posted
+            # job.json alone: a whole Job loads every side's pictures and networks
+            with open(os.path.join(self.app_folder(), "job.json"), encoding="utf-8") as f:
+                return list(json.load(f).get("posted", []))
         p = self.projects.get(self.app_id)
         return list((p.spec if p else {}).get("posted", []))
 
     def set_posted(self, items):
-        from vision_station.core import job as jobmod
+        from vision_station.core import atomic
         self.posted = list(items)
         if self.is_job_app():
-            jobmod.Job(self.app_folder()).set_posted(self.posted)
+            path = os.path.join(self.app_folder(), "job.json")
+            with open(path, encoding="utf-8") as f:
+                spec = json.load(f)
+            spec["posted"] = list(self.posted)
+            atomic.write_json(path, spec)
         else:
             p = self.projects[self.app_id]
             p.spec["posted"] = self.posted
@@ -706,6 +1026,9 @@ class Station(QObject):
     def reload_job(self, pid):
         p = self.store.reload(pid)
         self.projects[pid] = p
+        if self._engine is not None:
+            self._engine.reload(pid)         # saved or retrained: read there too
+            self._engine_refs[pid] = id(p.reference)
         if pid in self.sources:
             self.sources[pid].project = p
         if getattr(p, "advanced", None) is not None:
@@ -714,9 +1037,11 @@ class Station(QObject):
         return p
 
     # -------------------------------------------------------- running
-    def run_once(self, pids=None, gate=True):
+    def run_once(self, pids=None, gate=True, code=None):
         """gate: the barcode rule applies (the Run view, the line). A job
-        editor's run, while teaching, is never held for a barcode."""
+        editor's run, while teaching, is never held for a barcode. code: the
+        board's barcode given outright (a board cycle, core/board_cycle.py):
+        the waiting scan is not taken."""
         if self.running:
             return False
         # a job waiting for its advanced training trains first (the window
@@ -724,7 +1049,10 @@ class Station(QObject):
         before = getattr(self, "before_run", None)
         if before is not None and not before(pids or [j["pid"] for j in self.jobs]):
             return False
-        code = None
+        if code is not None:
+            gate = False                     # this board's code, from its cycle
+        if gate and self.camera_reads_code(pids):
+            gate = False                     # the camera reads the code: no scan asked for
         if gate and self.barcode.enabled:
             code = self.barcode.take()
             if code is None:
@@ -738,43 +1066,186 @@ class Station(QObject):
         # another: the frame being read out when the light switches is lit
         # in one part and dark in the rest. The grab waits for frames
         # exposed after it starts; the settle time is on top of that.
-        cam = any(self.sources[pid].mode == "camera" for pid in pids if pid in self.sources)
-        token = None
-        if cam:
-            self._light_runs = getattr(self, "_light_runs", 0) + 1
-            token = "run %d" % self._light_runs       # its own: a late release
-            self.light.hold(token)                    # never ends the next run's
-            self.light.settle()
+        cam = any(self.sources[pid].uses_camera() for pid in pids if pid in self.sources)
+        self._code_given = not gate and code is not None
+        if cam and self.grab_in_background:
+            # The camera's picture taken on a thread of its own: light on and
+            # settled, three fresh frames at 5 fps, a job's light level -- 0.7
+            # to 1 s a job, and the first run matched the light too. On the
+            # window's thread that froze Vision Station and the result app
+            # (nothing on screen moved, the scanner's code showed late). The
+            # run counts as started now; a grab that gives no picture ends it
+            # with runFinished and no result, as an inspection error does.
+            self._seq += 1
+            seq = self._seq
+            self._codes = {seq: code}
+            self.running = True
+            self._outstanding = {seq: set(pids)}
+            threading.Thread(target=self._grab_thread, args=(seq, pids, code),
+                             name="camera-grab", daemon=True).start()
+            return True
+        token = self._light_on() if cam else None
         try:
             work = self._grab_all(pids, code)
         finally:
-            if token is not None:
-                after = int(self.light.cfg.get("off_after_ms", 0) or 0)
-                if after > 0:
-                    QTimer.singleShot(after, lambda t=token: self.light.release(t))
-                else:
-                    self.light.release(token)
+            self._light_off(token)
         if work is None:
             return False
         self._seq += 1
         self._codes = {self._seq: code}
         self.running = True
-        self._start.emit(self._seq, work)
+        self._begin(self._seq, work)
         return True
+
+    grab_in_background = True
+
+    def _light_on(self):
+        self._light_runs = getattr(self, "_light_runs", 0) + 1
+        token = "run %d" % self._light_runs           # its own: a late release
+        self.light.hold(token)                        # never ends the next run's
+        self.light.settle()
+        return token
+
+    def _light_off(self, token):
+        """On the window's thread (QTimer)."""
+        if token is None:
+            return
+        after = int(self.light.cfg.get("off_after_ms", 0) or 0)
+        if after > 0:
+            QTimer.singleShot(after, lambda t=token: self.light.release(t))
+        else:
+            self.light.release(token)
+
+    def _begin(self, seq, work):
+        self._outstanding = {seq: {w[0] for w in work}}
+        if self._engine is not None:
+            self._engine_sync([w[0] for w in work])
+            self._engine.run(seq, work)
+        else:
+            self._start.emit(seq, work)
+        limit = float(getattr(self, "run_limit_s", RUN_LIMIT_S) or 0)
+        if limit > 0:
+            QTimer.singleShot(int(limit * 1000), lambda s=seq: self._overdue(s))
+
+    def _grab_thread(self, seq, pids, code):
+        token, work = None, []
+        try:
+            token = self._light_on()
+            work = self._grab_work(pids, code)
+        except Exception as e:
+            print("[run] picture not taken: %s" % e)
+            work = []
+        self._grabbed.emit(seq, (token, work, code))
+
+    def _after_grab(self, seq, payload):
+        """Back on the window's thread with the run's pictures."""
+        token, work, code = payload
+        self._light_off(token)
+        if seq != self._seq or not self.running:
+            return                               # stopped / overtaken meanwhile
+        if work:
+            self._begin(seq, work)
+            return
+        self._grab_failed(code)
+        self.running = False
+        self._no_picture = True                  # runFinished: do not re-run at once
+        try:
+            self.runFinished.emit()
+        finally:
+            self._no_picture = False
+
+    def _overdue(self, seq):
+        """Watchdog: a run with no answer in time. Its unanswered jobs are
+        reported as not inspected -- never passed -- the line gets DONE
+        INCOMPLETE, and whatever the stuck inspection returns later is
+        ignored (it belongs to an older run). Continuous mode stops: running
+        again into a stuck worker would only queue behind it."""
+        if seq != self._seq or not self.running:
+            return
+        left = sorted(getattr(self, "_outstanding", {}).get(seq, ()))
+        limit = float(getattr(self, "run_limit_s", RUN_LIMIT_S) or 0)
+        self._seq += 1                         # late results of this run are stale
+        self.continuous = False
+        for pid in left:
+            self.runError.emit(pid, "no result within %.0f s - not inspected" % limit)
+        self.running = False
+        self.runFinished.emit()
+
+    def camera_reads_code(self, pids=None):
+        """A job of this run reads the part's code with the camera (a Read
+        text / Read code check with "Use this as the part's code")."""
+        from vision_station.core import barcode as barcodes
+        pids = pids or [j["pid"] for j in self.jobs]
+        return any(barcodes.reads_code(self.projects[p].spec) for p in pids
+                   if p in self.projects)
+
+    def ensure_light_level(self, pid, grab=None):
+        """A camera job with no light level of its own -- its reference a
+        file with none kept in it -- gets one, once: the level at which the
+        camera's picture is as bright as that reference, kept in its recipe.
+        Without it its teaching run, live test and runs took their pictures
+        at whatever the controller had (0 on the line PC: the light looked
+        off), and the teaching run could not vary the light."""
+        p = self.projects.get(pid)
+        if p is None:
+            return None
+        if p.spec.get("light_level") is not None:
+            return p.spec["light_level"]
+        src = self.sources.get(pid)
+        if (p.reference is None or not self.light.enabled or src is None
+                or not src.uses_camera()
+                or pid in (self.light.cfg.get("job_levels") or {})):
+            return None
+
+        def g():
+            img = (grab or src.grab)()
+            if img is None:
+                raise RuntimeError(getattr(src, "last_error", "") or "no camera picture")
+            return img
+        from vision_station.hardware import light as _light
+        try:
+            lv = self.light.match_reference(p.reference, g)
+        except Exception as e:
+            _light.log("job %s: could not match its reference: %s" % (pid, e))
+            return None
+        if lv is None:
+            return None
+        p.spec["light_level"] = int(lv)
+        write_recipe_keys(p.path, {"light_level": int(lv)})
+        return int(lv)
 
     def _grab_all(self, pids, code):
         """(pid, project, image, tools) for every job that delivered a
         picture; None when none did."""
+        work = self._grab_work(pids, code)
+        if not work:
+            self._grab_failed(code)
+            return None
+        return work
+
+    def _grab_failed(self, code):
+        if code is not None and not getattr(self, "_code_given", False):
+            self.barcode.pending = code          # not used: still this part's code
+        if self.continuous:                      # keep trying: the camera may recover
+            QTimer.singleShot(200, lambda: self.continuous and
+                              self.run_once(getattr(self, "_cont_pids", None),
+                                            getattr(self, "_cont_gate", True)))
+
+    def _grab_work(self, pids, code):
+        """The pictures, any thread. runError said for a job with none."""
         work = []
         for pid in pids:
             p = self.projects.get(pid)
             if p is None:
                 continue
-            if self.sources[pid].mode == "camera":
+            if self.sources[pid].uses_camera():
                 # the job's own light level -- the one its teach picture was
                 # taken at -- before its picture; the grab waits for frames
                 # exposed after the change
+                self.ensure_light_level(pid)
                 self.light.use_job_level(pid, p.spec.get("light_level"))
+            if self.continuous and self.sources[pid].waiting():
+                continue                     # its next picture has not arrived yet
             img = self.sources[pid].grab()
             if img is None:
                 self.acquisition_errors += 1
@@ -784,15 +1255,9 @@ class Station(QObject):
             # in the editors take effect on this run, and the worker never
             # reads a dictionary the window is in the middle of changing.
             snapshot = json.loads(json.dumps(p.spec))
-            work.append((pid, p, img, p.build_tools(snapshot), code))
-        if not work:
-            if code is not None:
-                self.barcode.pending = code      # not used: still this part's code
-            if self.continuous:              # keep trying: the camera may recover
-                QTimer.singleShot(200, lambda: self.continuous and
-                                  self.run_once(getattr(self, "_cont_pids", None),
-                                                getattr(self, "_cont_gate", True)))
-            return None
+            # the engine process builds the tools from the snapshot itself
+            tools = snapshot if self._engine is not None else p.build_tools(snapshot)
+            work.append((pid, p, img, tools, code, dict(self.barcode.cfg)))
         return work
 
     def start_continuous(self, pids=None, gate=True):
@@ -801,7 +1266,7 @@ class Station(QObject):
         self._cont_gate = gate
         # one part after another: the light stays on until Stop rather than
         # flashing for every part
-        if any(src.mode == "camera" for pid, src in self.sources.items()
+        if any(src.uses_camera() for pid, src in self.sources.items()
                if pids is None or pid in pids):
             self.light.hold("continuous")
         if not self.running:
@@ -823,6 +1288,15 @@ class Station(QObject):
     def _on_done(self, seq, pid, res):
         if seq != self._seq:
             return                           # a stale result from an older run
+        getattr(self, "_outstanding", {}).get(seq, set()).discard(pid)
+        if res.get("code"):
+            # the camera read this part's code: it names its folder and XML,
+            # and the run's other jobs' pictures go with it
+            self._codes[seq] = res["code"]
+            self._read_codes = {seq: res["code"]}
+        self._run_results = getattr(self, "_run_results", {}) if seq in getattr(
+            self, "_run_results", {}) else {seq: {}}
+        self._run_results[seq][pid] = res
         code = self._codes.get(seq)
         if code:
             res["barcode"] = code
@@ -843,6 +1317,9 @@ class Station(QObject):
                 cfg = barcodes.result_cfg(base, root, code) if root else {}
                 self.barcode.last = (code, res["verdict"], folder_for(cfg) if root else "")
             saved = self.result_images.submit(res.get("input_image"), res, name, cfg=cfg)
+            if saved:
+                # both pictures it may write: Undo deletes them again
+                res["saved_paths"] = list(self.result_images.last_submitted)
         except Exception as e:                    # saving must never stop the line
             print("[results] %s" % e)
         lg = self.logs.get(pid)
@@ -857,6 +1334,31 @@ class Station(QObject):
             self.failures.append(entry)
         self.jobResult.emit(pid, res)
 
+    def discard(self, pid, res):
+        """Undo: an inspection taken back -- the board was placed the wrong
+        way for this job. Its pictures are deleted, its log row removed, and
+        it leaves the counts and the queues; the job's earlier result is gone
+        from the screen too."""
+        if res is None:
+            return
+        uid = res.get("id")
+        accept = res.get("verdict") == "PASS"
+        key = "accept" if accept else "reject"
+        self.counts[key] = max(0, self.counts.get(key, 0) - 1)
+        for q in (self.history, self.failures):
+            for e in list(q):
+                if e.get("res_id") == uid and e.get("job") == pid:
+                    q.remove(e)
+        if self.last.get(pid) is res:
+            self.last.pop(pid, None)
+        paths = list(res.get("saved_paths") or [])
+        if paths:
+            self.result_images.discard(paths)
+            self.pictures.remove(paths)
+        lg = self.logs.get(pid)
+        if lg is not None and uid:
+            lg.remove_run(uid)
+
     def _keep_light_adjusted(self, pid, res):
         """Settings > Light > Keep adjusted: this part's picture sets the
         light for the next, aiming at the job's teach picture. A job with its
@@ -868,14 +1370,14 @@ class Station(QObject):
         if not (lt.enabled and lt.cfg.get("auto")) or res.get("input_image") is None:
             return
         p = self.projects.get(pid)
-        if p is None or self.sources.get(pid) is None or self.sources[pid].mode != "camera":
+        if p is None or self.sources.get(pid) is None or not self.sources[pid].uses_camera():
             return
         taught = p.spec.get("light_level")
         own = taught is not None or pid in (lt.cfg.get("job_levels") or {})
         if not own:
             first = next((j["pid"] for j in self.jobs
                           if self.sources.get(j["pid"]) is not None
-                          and self.sources[j["pid"]].mode == "camera"
+                          and self.sources[j["pid"]].uses_camera()
                           and self.projects.get(j["pid"]) is not None
                           and self.projects[j["pid"]].spec.get("light_level") is None), None)
             if pid != first:
@@ -888,12 +1390,17 @@ class Station(QObject):
 
     def _on_failed(self, seq, pid, msg):
         if seq == self._seq:
+            getattr(self, "_outstanding", {}).get(seq, set()).discard(pid)
             self.runError.emit(pid, msg)
 
     def _on_finished(self, seq):
         if seq != self._seq:
             return
         self.running = False
+        read = getattr(self, "_read_codes", {}).pop(seq, None)
+        results = getattr(self, "_run_results", {}).pop(seq, {})
+        if read:
+            self.codeRunDone.emit(read, results)
         self.runFinished.emit()
         if self.continuous:
             # Checked again when the timer fires: Stop pressed in between must
@@ -938,11 +1445,15 @@ class Station(QObject):
                 "time": time.strftime("%H:%M:%S"), "job": pid, "verdict": res["verdict"],
                 "failed": [t["tool_id"] for t in res["tools"] if t["status"] != "pass"],
                 "ms": res.get("total_ms", 0.0), "jpg": jpg, "size": size,
-                "tools": res["tools"], "barcode": res.get("barcode", "")}
+                "tools": res["tools"], "barcode": res.get("barcode", ""),
+                "res_id": res.get("id")}
 
     def shutdown(self):
         self.stop()
         self.wait(30)
+        if self._engine is not None:
+            self._engine.close()             # nothing left running after the window
+            self._engine = None
         self.light.shutdown()                # the controller back on its own
         self._close_logs()
         for src in self.sources.values():
@@ -990,7 +1501,8 @@ GEOMETRY_CHANGING = {"affine_transform", "polar_unwrap"}
 
 def apply_drawn_region(t, kind, geom):
     """A shape drawn on the image becomes a tool's region: a rectangle or an
-    ellipse by its box, unturned; a polygon by its points."""
+    ellipse by its box and its turn (the waiting area can be turned); a
+    polygon by its points."""
     if t is None:
         return
     p = t.setdefault("params", {})
@@ -1001,13 +1513,23 @@ def apply_drawn_region(t, kind, geom):
                  roi=[int(min(xs)), int(min(ys)), int(max(xs) - min(xs)), int(max(ys) - min(ys))])
     else:
         p.update(shape="ellipse" if kind == "ellipse" else "rect",
-                 roi=[int(v) for v in geom["roi"]], angle=0.0)
+                 roi=[int(v) for v in geom["roi"]], angle=float(geom.get("angle", 0.0) or 0.0))
         p.pop("points", None)
 FULL_FRAME_RECORDS = ("Reference", "Current.InputImage", "LastRun.InputImage",
                       "LastRun.OutputImage")
 TEACH = "Reference"          # the teach picture: the job's reference image
 QUEUE_PREVIEW_PX = 1600      # long side of a results-queue preview
 RUN_VIEW_ALL_TAGS = 12       # more checks than this: the Run view labels only failures
+
+
+FIXTURE_KEPT = ("%s is the fixture every check follows: it cannot be deleted "
+                "(open it to change it, or switch it off)")
+
+
+def tags_only_failures(n_checks, cfg):
+    """The Run View labels only the failed checks: more than RUN_VIEW_ALL_TAGS
+    checks, unless Settings > Results > OK labels on every check is on."""
+    return n_checks > RUN_VIEW_ALL_TAGS and not bool((cfg or {}).get("ok_tags", False))
 
 
 def same_picture(a, b):
@@ -1275,6 +1797,8 @@ def teach_check(project, t, name=None):
     that text -- it used to expect nothing and so passed whatever was
     printed. Text typed in by hand is never replaced; text taught is
     remembered as taught (expect_auto) so a moved box is read again."""
+    if t is not None and t.get("type") == "measure_length":
+        return teach_length(project, t, name)
     if t is None or t.get("type") != "ocv":
         return None, ""
     name = name or t.get("id", "")
@@ -1297,6 +1821,43 @@ def teach_check(project, t, name=None):
     prm["expect_auto"] = text
     return text, "%s taught: it expects '%s'%s (change it under Settings)" % (
         name, text, "; other text in the box is ignored" if others else "")
+
+
+def teach_length(project, t, name=None):
+    """12-17: a length check learns its nominal from the teach picture --
+    the length it measures there, in mm with the job's scale. A nominal
+    typed in is never replaced; a taught one (nominal_auto) is measured
+    again when the box moves. Without a scale it is left unset: the check
+    then reports the length and judges nothing."""
+    name = name or t.get("id", "")
+    prm = t.setdefault("params", {})
+    nom = float(prm.get("nominal_mm") or 0.0)
+    auto = prm.get("nominal_auto")
+    if nom > 0 and (auto is None or abs(nom - float(auto)) > 1e-9):
+        return None, ""
+    img = project.reference if project is not None else None
+    if img is None or not prm.get("roi"):
+        return None, ""
+    from vision_station.core import scale as _scale
+    from vision_station.core.engine import Context
+    from vision_station.tools import make_tool
+    mm = _scale.for_frame(project.spec, getattr(project, "calibration", None), img)
+    if not mm and not float(prm.get("mm_per_px") or 0):
+        return None, ("%s measures in pixels - set the job's scale with Measure to judge "
+                      "it in mm" % name)
+    q = dict(prm, nominal_mm=0.0)
+    try:
+        res = make_tool({"id": t["id"], "type": "measure_length", "params": q}).run(
+            img, Context(reference=img, mm_per_px=mm))
+    except Exception as e:
+        return None, "%s not measured on the teach picture: %s" % (name, e)
+    got = (res.values or {}).get("length_mm")
+    if got is None:
+        return None, "%s: no two edges found on the teach picture" % name
+    prm["nominal_mm"] = round(float(got), 4)
+    prm["nominal_auto"] = prm["nominal_mm"]
+    txt = "%.4f mm" % prm["nominal_mm"]
+    return txt, "%s taught: nominal %s (change it under Settings)" % (name, txt)
 
 
 def taught_text(img, t):
@@ -1491,14 +2052,193 @@ class ReferenceSourceDialog(QDialog):
         self.accept()
 
 
+class ReferencePickerDialog(QDialog):
+    """The AI reference image's best pictures -- each at its own light level
+    and exposure -- side by side; the person chooses the reference. The one
+    the AI judged clearest comes first and is selected. index: the one
+    chosen. The pictures not chosen are never saved (12-16)."""
+
+    THUMB = 168
+
+    def __init__(self, parent, title, candidates):
+        super().__init__(parent)
+        from PySide6.QtGui import QPixmap
+        from vision_station.ui.previews import to_qimage
+        self.setWindowTitle(title)
+        self.setObjectName("referencePickerDialog")
+        self.candidates = candidates
+        self.index = 0
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
+        head = QLabel("Choose the reference picture")
+        f = head.font()
+        f.setPointSizeF(f.pointSizeF() * 1.2)
+        f.setBold(True)
+        head.setFont(f)
+        lay.addWidget(head)
+        sub = QLabel("Each was taken at its own light level and exposure. Every run of this "
+                     "job takes its picture the way you choose; the other pictures are not kept.")
+        sub.setObjectName("rowHelp")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+        # 12-17: the picture at full size, zoomed with the wheel or the
+        # buttons and dragged as in the editor -- a fixed picture could not
+        # be looked at closely; the same place stays in view between them
+        self.preview = VisionDisplay(records=False)
+        self.preview.setObjectName("referencePreview")
+        self.preview.setMinimumSize(640, 400)
+        self.preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        lay.addWidget(self.preview, 1)
+        self.caption = QLabel()
+        self.caption.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.caption)
+        self.strip = QListWidget()
+        self.strip.setObjectName("referenceStrip")
+        self.strip.setViewMode(QListWidget.IconMode)
+        self.strip.setFlow(QListWidget.LeftToRight)
+        self.strip.setWrapping(False)
+        self.strip.setMovement(QListWidget.Static)
+        self.strip.setResizeMode(QListWidget.Adjust)
+        self.strip.setIconSize(QSize(self.THUMB, int(self.THUMB * 0.68)))
+        self.strip.setSpacing(6)
+        self.strip.setFixedHeight(int(self.THUMB * 0.68) + 70)
+        self.strip.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        # the chosen one outlined, never tinted: the colour is what is judged
+        from vision_station.ui import theme as _theme
+        acc = _theme.color("accent")
+        self.strip.setStyleSheet(
+            "QListWidget#referenceStrip::item { border: 2px solid transparent; "
+            "border-radius: 8px; padding: 4px; }"
+            "QListWidget#referenceStrip::item:selected { background: transparent; "
+            "border: 2px solid %s; }" % acc)
+        from PySide6.QtGui import QIcon
+        self._full = []
+        for i, c in enumerate(candidates):
+            img = c["image"]
+            h, w = img.shape[:2]
+            s = min(1.0, 1280.0 / max(h, w))
+            small = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))),
+                               interpolation=cv2.INTER_AREA) if s < 1.0 else img
+            self._full.append(QPixmap.fromImage(to_qimage(small)))
+            thumb = self._full[-1].scaled(self.THUMB, int(self.THUMB * 0.68),
+                                          Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            icon = QIcon()
+            for m in (QIcon.Normal, QIcon.Selected, QIcon.Active):
+                icon.addPixmap(thumb, m)
+            it = QListWidgetItem(icon, self.label(c, i == 0))
+            it.setTextAlignment(Qt.AlignHCenter | Qt.AlignTop)
+            it.setToolTip(self.label(c, i == 0, long=True))
+            self.strip.addItem(it)
+        self.strip.currentRowChanged.connect(self._select)
+        self.strip.itemDoubleClicked.connect(lambda _it: self.accept())
+        lay.addWidget(self.strip)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        self.useBtn = QPushButton("Use this picture")
+        self.useBtn.setObjectName("primaryButton")
+        self.useBtn.setDefault(True)
+        self.useBtn.clicked.connect(self.accept)
+        row.addWidget(cancel)
+        row.addWidget(self.useBtn)
+        lay.addLayout(row)
+        self.resize(1060, 760)
+        self.strip.setCurrentRow(0)
+        self._select(0)
+        self.strip.setFocus()
+
+    @staticmethod
+    def label(c, best=False, long=False):
+        lv = "Light %d" % int(c["level"])
+        ms = c.get("exposure_ms")
+        exp = ("%g ms" % ms) if ms else "camera exposure"
+        grey = "%.0f%% grey" % (100.0 * float(c.get("mean", 0.0)))
+        if long:
+            bits = [lv, exp, grey]
+            if c.get("clip"):
+                bits.append("%.1f%% burnt out" % (100.0 * float(c["clip"])))
+            if c.get("parts_found"):
+                bits.append("%d components found by the AI" % int(c["parts_found"]))
+            return ("Clearest, chosen by the AI. " if best else "") + ", ".join(bits)
+        return "%s%s, %s\n%s" % ("Clearest: " if best else "", lv, exp, grey)
+
+    def _select(self, i):
+        if not (0 <= i < len(self._full)):
+            return
+        self.index = i
+        self._show_preview()
+        self.caption.setText(self.label(self.candidates[i], i == 0, long=True))
+
+    def _show_preview(self):
+        self.preview.set_records({"Picture": (self.candidates[self.index]["image"], [])})
+
+    def chosen(self):
+        return self.candidates[self.index]
+
+
+# pictures the AI reference image offers to choose from (best first)
+PICK_PICTURES = 5
+
+
+def balance_under_light(light, call, grab):
+    """Balance on a lit white patch, dimming for reflective boards."""
+    from vision_station.hardware.camera import balance_on_white
+    previous = light.sent_level
+    if previous is None:
+        previous = light.found.get(1)
+    level = BALANCE_LEVEL
+
+    def dim():
+        nonlocal level
+        if level <= 1:
+            return False
+        level //= 2
+        return light.send_level(level)
+
+    try:
+        if not light.send_level(level):
+            return False, "the light did not respond"
+        light.settle()
+        grab()  # discard frames exposed before the light came on
+        return balance_on_white(call, grab, dim=dim)
+    finally:
+        if previous is not None and previous != level:
+            light.send_level(previous)
+
+
+def keep_colour_gains(qs, index, call):
+    """The camera's colour gains now, kept in its settings: set again every
+    time it opens (camera.CameraSettings.balance_red / balance_blue)."""
+    from vision_station.hardware.camera import CameraSettings
+    from vision_station.ui.settings_dialog import load_camera_settings, save_camera_settings
+    try:
+        rt = call(lambda pc: pc.balance_ratios() if pc is not None else None)
+        if not rt:
+            return False
+        s = load_camera_settings(qs, index) or CameraSettings()
+        green = rt.get("Green", 1.0)
+        s.balance_red = round(rt["Red"] / green, 3)
+        s.balance_blue = round(rt["Blue"] / green, 3)
+        s.auto_white_balance = False
+        s.neutral_balance = False
+        save_camera_settings(qs, index, s)
+        return True
+    except Exception as e:
+        print("[camera] colour gains not kept: %s" % e)
+        return False
+
+
 def write_recipe_keys(path, keys):
     """These keys written into a recipe file on disk, the rest as it is."""
     try:
         with open(path, "r", encoding="utf-8") as f:
             spec = json.load(f)
         spec.update(keys)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(spec, f, indent=2)
+        from vision_station.core import atomic
+        atomic.write_json(path, spec)
         return True
     except Exception as e:
         print("[recipe] %s not written: %s" % (", ".join(keys), e))
@@ -1829,9 +2569,10 @@ class ToolEditControl(QMainWindow):
             return
         from vision_station.tools import count as C
         x, y, w, h = t["params"]["roi"]
-        tpl = C._gray(p.reference[max(0, y):y + h, max(0, x):x + w])
+        ang = float(t["params"].get("angle", 0.0) or 0.0)
+        tpl = C.upright(p.reference, [x, y, w, h], ang)
         try:
-            ex = C.training_examples(p.folder, t["id"], [x, y, w, h], tpl)
+            ex = C.training_examples(p.folder, t["id"], [x, y, w, h], tpl, ang)
         except Exception:
             return
         alike = [e for e in ex if e[0] == "ng" and C._patch_sim(e[2], tpl) >= 0.97]
@@ -2294,6 +3035,22 @@ class ImageSourceDialog(QDialog):
         self.folderEdit.textEdited.connect(lambda _t: self.rFolder.setChecked(True))
         browse = QPushButton("Browse...")
         browse.clicked.connect(lambda: self._pick_folder())
+        from PySide6.QtWidgets import QCheckBox
+        self.consume = QCheckBox("Job folder: oldest picture first, deleted once taken")
+        self.consume.setToolTip(
+            "Each picture is inspected once and removed from the folder, so a picture is "
+            "never inspected twice or for another board. Keep result pictures on in "
+            "Settings > Results to keep a copy. With barcodes, one job at a time, the "
+            "board's next job is taken as soon as a picture lands in its folder.")
+        self.consume.setChecked(self.src.mode == "folder" and self.src.consume)
+        self.feed = QCheckBox("The camera saves its picture here (Capture takes one; "
+                              "camera number below)")
+        self.feed.setToolTip(
+            "Capture: the camera takes the picture, saves it in this folder, and the job "
+            "inspects it from there; it is deleted once taken, like any job folder picture.")
+        self.feed.setChecked(self.src.fed_by_camera())
+        self.feed.toggled.connect(lambda on: on and self.consume.setChecked(True))
+        self.consume.toggled.connect(lambda on: on or self.feed.setChecked(False))
         self.camIndex = QSpinBox()
         self.camIndex.setRange(0, 16)
         self.camIndex.setValue(self.src.camera_index)
@@ -2329,7 +3086,11 @@ class ImageSourceDialog(QDialog):
         frow = QHBoxLayout()
         frow.addWidget(self.folderEdit, 1)
         frow.addWidget(browse)
-        self.folderBox = indented(frow)
+        fcol = QVBoxLayout()
+        fcol.addLayout(frow)
+        fcol.addWidget(self.consume)
+        fcol.addWidget(self.feed)
+        self.folderBox = indented(fcol)
         lay.addWidget(self.folderBox)
         lay.addWidget(self.rCam)
         crow = QHBoxLayout()
@@ -2349,7 +3110,7 @@ class ImageSourceDialog(QDialog):
         ok_cancel(self, lay, self.apply)
         # Only the chosen source's settings are live: with every field enabled
         # it was unclear which of them the job would actually use.
-        for rb in (self.rRef, self.rFiles, self.rFolder, self.rCam):
+        for rb in (self.rRef, self.rFiles, self.rFolder, self.rCam, self.feed):
             rb.toggled.connect(self._mode_changed)
         self._mode_changed()
         guard_wheel(self)
@@ -2357,11 +3118,12 @@ class ImageSourceDialog(QDialog):
     def _mode_changed(self, *_):
         self.filesBox.setEnabled(self.rFiles.isChecked())
         self.folderBox.setEnabled(self.rFolder.isChecked())
-        self.camBox.setEnabled(self.rCam.isChecked())
+        self.camBox.setEnabled(self.rCam.isChecked() or (
+            self.rFolder.isChecked() and self.feed.isChecked()))
 
     def _add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Images", "",
-                                                "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                                                "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
         for p in paths:
             self.files.addItem(p)
         if paths:
@@ -2389,7 +3151,9 @@ class ImageSourceDialog(QDialog):
             if not os.path.isdir(folder):
                 QMessageBox.warning(self, "Image Source", "That folder does not exist.")
                 return False
-            self.src.use_folder(folder)
+            self.src.use_folder(folder, consume=self.consume.isChecked(),
+                                camera_feed=self.feed.isChecked(),
+                                camera=self.camIndex.value())
         elif self.rCam.isChecked():
             try:
                 cam = self.open_camera(self.camIndex.value())
@@ -2432,6 +3196,20 @@ class JobEditor(QMainWindow):
         # (The continuous toggle stays an action: F6 in this editor uses it.)
         self.aCont = make_action(self, "Run Job Continuously", self.toggle_continuous, "F6",
                                  register_key=False, check=True, icon='run_continuous')
+        # 12-17: every job of the project, to switch to -- Build opened the
+        # first job, and with the jobs list put away there was no way to
+        # reach the others
+        from vision_station.ui.jobs_popup import JobPicker
+        self.jobPick = JobPicker(self)           # opens the jobs popup: switch, rename, delete, add
+        self.jobPick.setObjectName("jobPicker")
+        self.jobPick.setToolTip("The job being edited - click for every job of this project: "
+                                "open, rename, delete or add one")
+        self.jobPick.setMinimumContentsLength(12)
+        self.jobPick.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.jobPick.activated.connect(self._job_picked)
+        bar.addWidget(QLabel(" Job "))
+        bar.addWidget(self.jobPick)
+        bar.addSeparator()
         make_action(bar, "Image Source...", self.image_source, None,
                     "Where this job's images come from - reference, files, a folder "
                     "or a camera", icon='image_source')
@@ -2451,6 +3229,12 @@ class JobEditor(QMainWindow):
         refb.setMenu(rm)
         self._ref_menu = rm
         bar.addWidget(refb)
+        # 12-17: light, exposure, gain and colour of this job's camera
+        # picture, with the live picture -- what the AI chose, editable
+        make_action(bar, "Picture settings...", lambda: self.picture_settings(), None,
+                    "Light level, camera exposure and gain, and the picture's levels "
+                    "and colour for this job - with the camera's live picture",
+                    register_key=False, icon='exposure')
         # Add a tool from here, by category -- the Toolbox panel needs a column
         # of the window to itself, and a small screen cannot spare one
         from vision_station.ui.widgets import fill_tool_menu
@@ -2469,13 +3253,19 @@ class JobEditor(QMainWindow):
         bar.addWidget(addb)
         # every component in an area found by the network on the graphics
         # card, reviewed, and added as Part present checks in one step
-        self.aFindParts = make_action(bar, "Find parts / text (AI)", lambda: self.find_parts(),
-                                      None, "Find every component - or every line of text - "
-                                      "in an area, adjust the boxes, and add a Part present, "
-                                      "Verify text or Read text check for each one you keep",
+        self.aFindParts = make_action(bar, "Find parts (AI)", lambda: self.find_parts(),
+                                      None, "Find every component in an area and read the "
+                                      "text on it, adjust the boxes, and add a Part present, "
+                                      "Verify text and damage check for each part you keep",
                                       register_key=False, icon='sparkle')
+        self.aFindText = make_action(bar, "Find text (AI)", lambda: self.find_text(),
+                                     None, "Read every line of text in an area, adjust the "
+                                     "boxes, and add a Verify text or Read text check for "
+                                     "each one you keep", register_key=False, icon='sparkle')
         self._draw_hook = None
         self._part_finder = None
+        self._side_panel = None          # Picture settings / Find parts, in the side column
+        self._live = None                # (record name, picture) while Picture settings is open
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         bar.addWidget(spacer)
@@ -2525,6 +3315,7 @@ class JobEditor(QMainWindow):
         c.lockChanged.connect(self._canvas_lock)
         c.duplicateRequested.connect(self.duplicate_tools)
         c.deleteRequested.connect(self.delete_tools)
+        c.deleteNothing.connect(self.remove_pending_area)
         c.shapeDrawn.connect(self._canvas_drawn)
         self._from_canvas = False
         self._regions_editable = True
@@ -2532,6 +3323,7 @@ class JobEditor(QMainWindow):
         # adding a check: its kind, while its area is being drawn
         self._armed = None
         c.escaped.connect(self.cancel_add)
+        c.line_text = self._line_text           # a measuring line reads its length
         self.display.modeSet.connect(self._mode_set)
         # the job on its own teach picture: every check's result while it is
         # set up, as the Find parts panel shows what it reads as boxes move
@@ -2686,6 +3478,7 @@ class JobEditor(QMainWindow):
         name = self.qb.job_name(self.pid)
         dirty = " *" if self.pid in self.qb.dirty else ""
         self.setWindowTitle("Job: %s%s" % (name, dirty))
+        self._fill_job_pick()
         self._schedule_preview()
         res = self._run_res()
         shown = res
@@ -2869,9 +3662,10 @@ class JobEditor(QMainWindow):
         if switched and not self._from_canvas:
             prefer = TEACH if tid is not None else ("LastRun.InputImage" if res else None)
         # a region clicked on the image keeps the image that is showing
-        self.display.set_records(records_for(res, tid, current, reference=p.reference,
-                                             teach=self._preview_res()),
-                                 prefer=prefer)
+        recs = records_for(res, tid, current, reference=p.reference, teach=self._preview_res())
+        if self._live is not None:               # Picture settings is open
+            recs[self._live[0]] = (self._live[1], [])
+        self.display.set_records(recs, prefer=prefer)
         self.display.set_spaces(spaces_for(res))
         self._sync_job_regions()
         self._show_properties(tid, res)
@@ -2932,6 +3726,10 @@ class JobEditor(QMainWindow):
     def _props_changed(self):
         """A setting changed in the properties panel."""
         place_barcode_checks(self)
+        t = self.props.tool
+        if t is not None and t.get("type") == "measure_length":
+            if self.known_length_changed(t.get("id")) is not None:
+                self.props.load(t)
         self._from_canvas = True              # keep the selection on the image as it is
         try:
             self._edited()
@@ -3064,6 +3862,16 @@ class JobEditor(QMainWindow):
             self._drawn_popup.close()
         self.display.record.setCurrentText(TEACH)
         self._armed = ty
+        if ty == "measure_length":
+            # 12-17: a line across what is measured, at any angle
+            self.display._set_mode("draw_line")
+            self.display.set_note("Drag a line across what to measure - from just outside "
+                                  "one edge to just outside the other; its ends snap to "
+                                  "the edges. Shift keeps it level. Esc cancels.",
+                                  ("Cancel", self.cancel_add))
+            self.statusBar().showMessage("Draw the line of the new length check", 8000)
+            self.display.canvas.setFocus()
+            return None
         shape = {"ocv": "draw_rect", "ocr": "draw_rect"}.get(ty, "draw_rect")
         self.display._set_mode(shape)
         self.display.aRect.setChecked(True)
@@ -3099,7 +3907,248 @@ class JobEditor(QMainWindow):
             self.props.load(t)
         return text
 
+    def _fill_job_pick(self):
+        """The job picker: every job of the project, this one chosen.
+        Filled again only when the jobs or their names changed."""
+        jobs = [(j["pid"], j["name"] + (" *" if j["pid"] in self.qb.dirty else ""))
+                for j in self.qb.station.jobs]
+        if getattr(self, "_pick_jobs", None) != jobs:
+            self._pick_jobs = jobs
+            self.jobPick.blockSignals(True)
+            self.jobPick.clear()
+            for pid, name in jobs:
+                self.jobPick.addItem(name, pid)
+            self.jobPick.blockSignals(False)
+        i = self.jobPick.findData(self.pid)
+        if i >= 0 and self.jobPick.currentIndex() != i:
+            self.jobPick.blockSignals(True)
+            self.jobPick.setCurrentIndex(i)
+            self.jobPick.blockSignals(False)
+
+    def _job_picked(self, i):
+        pid = self.jobPick.itemData(i)
+        if pid and pid != self.pid:
+            # this job's unsaved edits stay with it, in its own tab
+            ed = self.qb.open_job_editor(pid)
+            if ed is None:
+                self._fill_job_pick()          # not opened: show this job again
+
     # ------------------------------------------------------------ the good reference
+    def picture_settings(self):
+        """The job's picture settings window (ui/picture_settings.py)."""
+        st = self.qb.station
+        src = st.sources.get(self.pid)
+        if src is None or not src.uses_camera():
+            QMessageBox.information(self, "Picture settings", "This job does not take its "
+                                    "picture from the camera - set its Image Source to the "
+                                    "camera first.")
+            return None
+        if st.running:
+            QMessageBox.information(self, "Picture settings", "Stop the inspection first.")
+            return None
+        from vision_station.ui.picture_settings import PictureSettingsPanel
+        cur = self._side_panel
+        if isinstance(cur, PictureSettingsPanel):
+            return cur                           # open already
+        # one at a time in the whole program: two would set one camera two ways
+        for ed in list(self.qb._job_editors.values()):
+            other = getattr(ed, "_side_panel", None)
+            if ed is not self and isinstance(other, PictureSettingsPanel):
+                if not ed.close_side_panel():
+                    return None
+        if not self.close_side_panel():
+            return None
+        panel = PictureSettingsPanel(self)
+        panel.closed.connect(lambda: self._picture_closed(panel))
+        st.runFinished.connect(panel.resume)
+        self._dock_side(panel)
+        return panel
+
+    # ------------------------------------------------------------ measuring
+    def job_mm_per_px(self, img=None):
+        """The job's scale for this picture (the teach picture by default)."""
+        from vision_station.core import scale as _scale
+        p = self.project()
+        if p is None:
+            return 0.0
+        img = p.reference if img is None else img
+        return _scale.for_frame(p.spec, getattr(p, "calibration", None), img)
+
+    def _line_text(self, p0, p1):
+        """Beside a measuring line being drawn: its length, in mm when the
+        job has a scale."""
+        px = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        mm = self.job_mm_per_px(getattr(self.display.canvas, "_img", None))
+        return ("%.3f mm" % (px * mm)) if mm else ("%.1f px" % px)
+
+    def known_length_changed(self, tid):
+        """12-17: "Known length" typed in a Measure length check's Settings:
+        what it measures on the teach picture is that many mm -- the job's
+        scale (pixels to mm). The check expects that length, and every
+        length check of the job whose nominal was taught is taught again
+        in the new scale. 0 takes the scale away again if it came from
+        this check."""
+        from vision_station.core.engine import Context
+        from vision_station.tools import make_tool
+        p = self.project()
+        t = self._tool(tid)
+        if p is None or t is None or t.get("type") != "measure_length":
+            return None
+        prm = t["params"]
+        known = float(prm.get("known_mm") or 0.0)
+        if known == float(prm.get("known_applied") or 0.0):
+            return None
+        prm["known_applied"] = known
+        info = p.spec.get("scale") or {}
+        if known <= 0:
+            if info.get("tool") == tid:
+                p.spec.pop("mm_per_px", None)
+                p.spec.pop("scale", None)
+                self._reteach_lengths(None)
+                self.statusBar().showMessage("The job's scale is taken away - lengths in "
+                                             "pixels", 8000)
+            return 0.0
+        img = p.reference
+        if img is None:
+            return None
+        q = dict(prm, nominal_mm=0.0, mm_per_px=0.0)
+        res = make_tool({"id": tid, "type": "measure_length", "params": q}).run(
+            img, Context(reference=img, mm_per_px=0.0))
+        vals = res.values or {}
+        px = vals.get("length_px")
+        if not px or vals.get("edges_found", 0) < 2:
+            self.statusBar().showMessage("%s: no two edges on the teach picture - the scale "
+                                         "is not set" % self._name_of(tid), 10000)
+            return None
+        mm = known / float(px)
+        p.spec["mm_per_px"] = mm
+        p.spec["scale"] = {"how": "check", "tool": tid, "known_mm": known,
+                           "px": round(float(px), 4),
+                           "image_size": [int(img.shape[1]), int(img.shape[0])]}
+        prm["mm_per_px"] = 0.0                  # this check uses the job's scale
+        prm["nominal_mm"] = known
+        prm["nominal_auto"] = known
+        self._reteach_lengths(t)
+        self.statusBar().showMessage(
+            "Scale set by %s: %.4f mm over %.3f px - 1 px = %.6f mm (%.3f px per mm)" % (
+                self._name_of(tid), known, float(px), mm, 1.0 / mm), 12000)
+        return mm
+
+    def _reteach_lengths(self, but):
+        """Length checks whose nominal was taught, taught again (the scale
+        changed); nominals typed in stay."""
+        p = self.project()
+        for o in self._tools():
+            if o is but or o.get("type") != "measure_length":
+                continue
+            op = o.setdefault("params", {})
+            auto = op.get("nominal_auto")
+            if auto is not None and abs(float(op.get("nominal_mm") or 0) - float(auto)) < 1e-9:
+                op["nominal_mm"] = 0.0
+                op.pop("nominal_auto", None)
+                teach_length(p, o)
+
+    def add_length_check(self, a, b, tolerance_mm=0.05, nominal_mm=None):
+        """A length check along the line a -> b (measure_length, edges near
+        each end). Its nominal is its own length on the teach picture
+        unless given."""
+        if self.qb._locked_out():
+            return None
+        from vision_station.core import scale as _scale
+        tools = self._tools()
+        n = 1
+        while any(t["id"] == "length_%d" % n for t in tools):
+            n += 1
+        tid = "length_%d" % n
+        params = defaults("measure_length")
+        params.update(_scale.check_region(a, b))
+        params.update(min_contrast=4.0, tolerance_mm=float(tolerance_mm), nominal_mm=0.0)
+        if nominal_mm is not None:
+            params["nominal_mm"] = float(nominal_mm)
+        tools.append({"id": tid, "type": "measure_length", "params": params})
+        taught = self._teach(tid, quiet=True)
+        self._edited()
+        self.select_tool(tid)
+        self.statusBar().showMessage(
+            "Added %s - %s, ± %.3f mm (change it under Settings)" % (
+                self._name_of(tid), ("nominal " + taught) if taught else
+                "set its nominal under Settings", float(tolerance_mm)), 10000)
+        return tid
+
+    # ------------------------------------------------------------ the side column
+    def _dock_side(self, w):
+        """w in the place of Layers and Properties (12-17: windows of their
+        own covered the picture)."""
+        sizes = self.split.sizes()
+        w.setWindowFlags(Qt.Widget)
+        self.split.addWidget(w)
+        self.split.setCollapsible(self.split.indexOf(w), False)
+        self.side.hide()
+        self._side_panel = w
+        w.show()
+        width = max(sizes[1] if len(sizes) > 1 else 0, 360)
+        self.split.setSizes([max(200, sum(sizes) - width), 0, width])
+
+    def side_panel_gone(self, w):
+        """A side panel closed itself: Layers and Properties back."""
+        if self._side_panel is not w:
+            return
+        self._side_panel = None
+        try:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+        except RuntimeError:
+            pass
+        self.side.show()
+
+    def close_side_panel(self):
+        """Close what is in the side column; False when the person kept it
+        (unsaved picture settings, Cancel)."""
+        w = self._side_panel
+        if w is None:
+            return True
+        from vision_station.ui.picture_settings import PictureSettingsPanel
+        if isinstance(w, PictureSettingsPanel):
+            if w.changed():
+                a = QMessageBox.question(
+                    self, "Picture settings", "Save the changed picture settings of %s?"
+                    % self.qb.job_name(self.pid),
+                    QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+                    QMessageBox.Save)
+                if a == QMessageBox.Cancel:
+                    return False
+                if a == QMessageBox.Save:
+                    w.apply_to_job()
+            w.close_panel()
+        else:
+            w.close()
+        self.side_panel_gone(w)
+        return True
+
+    def _picture_closed(self, panel):
+        try:
+            self.qb.station.runFinished.disconnect(panel.resume)
+        except (RuntimeError, TypeError):
+            pass
+        self._live = None
+        self.side_panel_gone(panel)
+        try:
+            self._show_selected()
+            if self.display.current_record() not in self.display._records:
+                self.display.record.setCurrentText(TEACH)
+        except RuntimeError:
+            pass                                 # the editor is closing
+
+    def show_live(self, name, img):
+        """The camera's live picture as one of the display's pictures --
+        zoomed and dragged as any; shown first when it first comes."""
+        first = self._live is None
+        self._live = (name, img)
+        recs = dict(self.display._records)
+        recs[name] = (img, [])
+        self.display.set_records(recs, prefer=name if first else None)
+
     def teach_with_best_light(self, wait=True):
         """A new teach picture for this job from its camera, at the light
         level that gives the clearest picture (QuickBuild.ai_reference). The
@@ -3107,7 +4156,7 @@ class JobEditor(QMainWindow):
         is created; kept here for a job that already exists."""
         st = self.qb.station
         src = st.sources.get(self.pid)
-        if src is None or src.mode != "camera":
+        if src is None or not src.uses_camera():
             QMessageBox.information(self, "AI reference image", "This job does not take its "
                                     "picture from the camera - set its image source to the "
                                     "camera first.")
@@ -3121,10 +4170,11 @@ class JobEditor(QMainWindow):
         # the raw camera picture: whether to take it in black and white is
         # decided afresh from it, not from a picture already made so
         keep, src.mono = src.mono, None
+        keep_colour, src.colour = src.colour, None      # measured afresh too
         try:
-            got = self.qb.ai_reference("AI reference image", grab=grab)
+            got = self.qb.ai_reference("AI reference image", grab=grab, camera=src.camera_index)
         finally:
-            src.mono = keep
+            src.mono, src.colour = keep, keep_colour
         if got is None:
             return None
         if not self.set_reference(image=got["image"]):
@@ -3134,8 +4184,14 @@ class JobEditor(QMainWindow):
             p.spec["light_level"] = int(got["level"])
             write_recipe_keys(p.path, {"light_level": int(got["level"])})
             st.light.forget_job(self.pid)
-        if (got.get("mono") or None) != src.mono:
+        if got.get("exposure_ms"):
+            p.spec["camera_exposure_ms"] = float(got["exposure_ms"])
+        else:
+            p.spec.pop("camera_exposure_ms", None)
+        write_recipe_keys(p.path, {"camera_exposure_ms": p.spec.get("camera_exposure_ms")})
+        if (got.get("mono") or None) != src.mono or got.get("colour") != src.colour:
             src.mono = got.get("mono") or None
+            src.colour = got.get("colour")
             p.spec["image_source"] = src.to_spec()
             write_recipe_keys(p.path, {"image_source": p.spec["image_source"]})
         self.statusBar().showMessage(got["message"], 15000)
@@ -3176,6 +4232,18 @@ class JobEditor(QMainWindow):
                                     image.shape[1], image.shape[0], old.shape[1], old.shape[0]))
             return None
         p.set_reference(image.copy())
+        if ask:
+            # a picture saved from the camera carries its light level: that
+            # is the job's level from now on; one without (any other file)
+            # drops the old level, and the light is matched to it before the
+            # next camera picture (Station.ensure_light_level)
+            lv = getattr(self.qb, "_ref_light", None)
+            if lv is not None:
+                p.spec["light_level"] = int(lv)
+            else:
+                p.spec.pop("light_level", None)
+            write_recipe_keys(p.path, {"light_level": p.spec.get("light_level")})
+            self.qb.station.light.forget_job(self.pid)
         if M is not None:
             # The part lies elsewhere on this picture: every region goes with
             # it, by the transform the fixture found, so each stays on its
@@ -3202,21 +4270,45 @@ class JobEditor(QMainWindow):
         pen.setCosmetic(True)
         pen.setWidthF(2.0)
         pen.setStyle(Qt.DashLine)
+        geom = dict(geom)
         if kind == "polygon":
             item = sc.addPolygon(QPolygonF([QPointF(*p) for p in geom["points"]]), pen)
-        elif kind == "ellipse":
-            item = sc.addEllipse(QRectF(*geom["roi"]), pen)
+            item.setZValue(40)
         else:
-            item = sc.addRect(QRectF(*geom["roi"]), pen)
-        item.setZValue(40)
-        item.setToolTip("This area becomes the region of the next check you add")
-        self._pending_area = (kind, dict(geom), item)
+            # Adjustable while it waits for its check: drag to move, drag a
+            # grip to resize, drag just outside a corner to turn. It was a
+            # plain dashed outline -- a box drawn a little off could not be
+            # fixed before choosing the check, only drawn again.
+            from PySide6.QtGui import QBrush
+            from vision_station.ui.part_finder_panel import EditableBox
+
+            def changed(roi, angle):
+                geom["roi"] = [int(v) for v in roi]
+                geom["angle"] = float(angle or 0.0)
+            item = EditableBox(geom["roi"], on_change=changed, z=40,
+                               angle=float(geom.get("angle", 0.0) or 0.0),
+                               ellipse=(kind == "ellipse"), handles=True)
+            item.setPen(pen)
+            item.setBrush(QBrush(QColor(SEL.red(), SEL.green(), SEL.blue(), 26)))
+            sc.addItem(item)
+        item.setToolTip("This area becomes the region of the next check you add - drag it to "
+                        "move it, drag a grip to resize it, drag just outside a corner to turn it")
+        self._pending_area = (kind, geom, item)
 
     def _drop_pending_area(self):
         p = getattr(self, "_pending_area", None)
         self._pending_area = None
         if p is not None and p[2].scene() is not None:
             p[2].scene().removeItem(p[2])
+
+    def remove_pending_area(self):
+        """The drawn area waiting for its check, removed (Delete with no
+        check selected, or the menu's Remove). True when there was one."""
+        if getattr(self, "_pending_area", None) is None:
+            return False
+        self._drop_pending_area()
+        self.statusBar().showMessage("Area removed", 4000)
+        return True
 
     def _take_pending_area(self):
         p = getattr(self, "_pending_area", None)
@@ -3225,8 +4317,13 @@ class JobEditor(QMainWindow):
         self._drop_pending_area()
         return p[0], p[1]
 
-    def find_parts(self):
-        """The Find parts panel beside this editor: one, brought forward."""
+    def find_text(self):
+        """The Find text (AI) panel: the same panel, for text."""
+        return self.find_parts("text")
+
+    def find_parts(self, kind="parts"):
+        """The Find parts (AI) / Find text (AI) panel beside this editor: one,
+        brought forward."""
         from vision_station.ui.part_finder_panel import PartFinderPanel
         # it finds on the teach picture, so that is what is shown under it
         self.display.record.setCurrentText(TEACH)
@@ -3236,12 +4333,15 @@ class JobEditor(QMainWindow):
         except RuntimeError:
             alive = False
         if not alive:
-            p = PartFinderPanel(self)
+            if not self.close_side_panel():      # Picture settings kept open
+                return None
+            self.display.record.setCurrentText(TEACH)
+            p = PartFinderPanel(self, kind)
             p.setAttribute(Qt.WA_DeleteOnClose, True)
             self._part_finder = p
-            g = self.geometry()
-            p.move(self.mapToGlobal(g.topLeft()).x() + max(0, self.width() - p.width() - 30),
-                   self.mapToGlobal(g.topLeft()).y() + 80)
+            self._dock_side(p)
+        else:
+            p.set_kind(kind)
         p.show()
         p.raise_()
         return p
@@ -3271,6 +4371,18 @@ class JobEditor(QMainWindow):
             self._draw_hook = None
             hook(kind, geom)
             return
+        if kind == "line":
+            ty, self._armed = self._armed, None
+            self.display.set_note(None)
+            if self.display.canvas.mode == "draw_line":
+                self.display._after_draw()          # one line: back to the pointer
+            if ty == "measure_length":
+                from vision_station.core import scale as _scale
+                (x0, y0), (x1, y1) = geom["points"]
+                r = _scale.measure_line(getattr(self.display.canvas, "_img", None),
+                                        (x0, y0), (x1, y1))
+                return self.add_length_check(r["a"], r["b"])
+            return None             # a line nobody waits for any more
         if self._armed:
             # the check chosen first: its area is what was just drawn
             ty, self._armed = self._armed, None
@@ -3295,6 +4407,8 @@ class JobEditor(QMainWindow):
                 a.setToolTip(LABELS[ty][1])
                 a.triggered.connect(lambda _c=False, ty=ty: self.add_tool(ty))
         m.addAction(icons.icon("add"), "More checks...", self.pick_check)
+        m.addSeparator()
+        m.addAction(icons.icon("delete"), "Remove this area", self.remove_pending_area)
         tid = self.selected_tool()
         t = self._tool(tid) if tid is not None else None
         if t is not None and t.get("type") not in ("distance", "image_process"):
@@ -3370,10 +4484,16 @@ class JobEditor(QMainWindow):
         if self.qb._locked_out():
             return
         tools = self._tools()
-        tools[:] = [t for t in tools if t["id"] not in ids]
-        self._edited()
-        self.statusBar().showMessage("Deleted %s - Ctrl+Z brings %s back" % (
-            ", ".join(ids), "it" if len(ids) == 1 else "them"), 6000)
+        gone = deletable(tools, ids)
+        kept = [i for i in ids if i not in gone]
+        if gone:
+            tools[:] = [t for t in tools if t["id"] not in gone]
+            self._edited()
+        msg = ("Deleted %s - Ctrl+Z brings %s back" % (
+            ", ".join(gone), "it" if len(gone) == 1 else "them")) if gone else ""
+        if kept:
+            msg = (msg + ". " if msg else "") + FIXTURE_KEPT % ", ".join(kept)
+        self.statusBar().showMessage(msg, 6000)
 
     def _key_tool(self, fn):
         tid = self.selected_tool()
@@ -3489,6 +4609,9 @@ class JobEditor(QMainWindow):
         pending = self._take_pending_area()
         if pending is not None and ty not in ("distance", "image_process"):
             apply_drawn_region(spec, *pending)       # the area drawn before adding
+            r = spec["params"].get("roi")
+            if ty == "measure_length" and r and r[3] > r[2]:
+                spec["params"]["axis"] = "y"         # along the box's long side
         tools.append(spec)
         taught = self._teach(tid, quiet=True)
         self._edited()
@@ -3510,6 +4633,9 @@ class JobEditor(QMainWindow):
 
     def delete_tool(self, tid):
         tools = self._tools()
+        if not deletable(tools, [tid]):
+            self.statusBar().showMessage(FIXTURE_KEPT % tid, 6000)
+            return
         tools[:] = [t for t in tools if t["id"] != tid]
         self._edited()
         self.statusBar().showMessage("Deleted %s - Ctrl+Z brings it back" % tid, 6000)
@@ -3581,6 +4707,13 @@ class JobEditor(QMainWindow):
         self.qb.job_changed(self.pid)
 
     def closeEvent(self, e):
+        # The finder owns graphics items on this editor's canvas; Picture
+        # settings holds the camera and the light
+        if self._side_panel is not None and not self.close_side_panel():
+            e.ignore()
+            return
+        if self._part_finder is not None:
+            self._part_finder.close()
         _save_split(self.qb, self.split, "jobEditor/split2")
         _save_split(self.qb, self.side, "jobEditor/side")
         if self.aCont.isChecked():
@@ -3656,52 +4789,6 @@ class PostedItemsDialog(QDialog):
         self.qb._refresh_queue()
         self.accept()
         return items
-
-
-
-class ResultOutputDialog(QDialog):
-    """Where an exported job file puts each result."""
-
-    def __init__(self, parent, o):
-        super().__init__(parent)
-        from PySide6.QtWidgets import QCheckBox, QLineEdit
-        self.setWindowTitle("Result Output")
-        self.resize(540, 250)
-        self.folder = QLineEdit(o.get("folder", ""))
-        self.folder.setPlaceholderText("folder for annotated result images (empty = none)")
-        browse = QPushButton("Browse...")
-        browse.clicked.connect(self._browse)
-        self.show_cb = QCheckBox("Show each result in a window")
-        self.show_cb.setChecked(bool(o.get("show", True)))
-        self.fail_cb = QCheckBox("Only rejected parts")
-        self.fail_cb.setChecked(bool(o.get("only_failures", False)))
-        intro = QLabel("What an exported job file does with each result it produces.")
-        intro.setObjectName("hint")
-        intro.setWordWrap(True)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 14)
-        lay.setSpacing(8)
-        lay.addWidget(intro)
-        lay.addSpacing(4)
-        lay.addWidget(QLabel("Save annotated result images to:"))
-        row = QHBoxLayout()
-        row.addWidget(self.folder, 1)
-        row.addWidget(browse)
-        lay.addLayout(row)
-        lay.addWidget(self.fail_cb)
-        lay.addSpacing(4)
-        lay.addWidget(self.show_cb)
-        lay.addStretch(1)
-        ok_cancel(self, lay)
-
-    def _browse(self):
-        d = QFileDialog.getExistingDirectory(self, "Result folder")
-        if d:
-            self.folder.setText(d)
-
-    def values(self):
-        return {"folder": self.folder.text().strip(), "show": self.show_cb.isChecked(),
-                "only_failures": self.fail_cb.isChecked()}
 
 
 
@@ -3893,10 +4980,31 @@ class KpiCard(QFrame):
         lay.addWidget(cap)
         lay.addWidget(self.value)
         self.setMinimumWidth(92)
+        self._room = 0
+
+    # the widest a value gets: the card is made that wide once, so "100.0%"
+    # and "706 ms" are never cut to "100.0" and "706 m" when the bar is full
+    WIDEST = ("100.0%", "9999 ms", "88888")
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._make_room()
+
+    def _make_room(self):
+        self.value.ensurePolished()
+        fm = self.value.fontMetrics()
+        need = max(fm.horizontalAdvance(t) for t in self.WIDEST + (self.value.text(),))
+        m = self.layout().contentsMargins()
+        room = need + m.left() + m.right() + 4
+        if room != self._room:
+            self._room = room
+            self.setMinimumWidth(max(92, room))
 
     def set(self, text, tone=None):
         self.value.setText(text)
         theme.set_tone(self, tone or "idle")
+        if self.isVisible():
+            self._make_room()
 
 
 class JobTile(QFrame):
@@ -3908,14 +5016,22 @@ class JobTile(QFrame):
         super().__init__()
         self.setObjectName("tile")
         self.setProperty("tone", "idle")
+        self.setProperty("strip", True)         # the verdict on the left edge (design.py)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(1, 1, 1, 1)
         lay.setSpacing(0)
         head = QWidget()
         head.setObjectName("tileHead")
         h = QHBoxLayout(head)
-        h.setContentsMargins(12, 7, 8, 7)
-        h.setSpacing(8)
+        h.setContentsMargins(14, 7, 8, 7)
+        h.setSpacing(9)
+        # the verdict as a coloured mark and a solid pill: a thick coloured
+        # border round the whole picture was loud and looked unfinished
+        self.edge = QLabel()
+        self.edge.setObjectName("tileEdge")
+        self.edge.setProperty("tone", "idle")
+        self.edge.setFixedSize(4, 18)
+        self.edge.hide()                        # the tile's own strip shows it now
         self.name = QLabel(name)
         self.name.setObjectName("tileName")
         self.status = QLabel("Not run yet")
@@ -3923,7 +5039,7 @@ class JobTile(QFrame):
         self.status.setMinimumWidth(10)
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.badge = QLabel("IDLE")
-        self.badge.setProperty("badge", True)
+        self.badge.setProperty("pill", True)
         self.badge.setProperty("tone", "idle")
         edit = QToolButton()
         self.edit = edit
@@ -3936,6 +5052,7 @@ class JobTile(QFrame):
         edit.setToolTip("Open this job in the Job Editor (or double-click the image)")
         edit.setAutoRaise(True)
         edit.clicked.connect(on_open)
+        h.addWidget(self.edge)
         h.addWidget(self.name)
         h.addWidget(self.status, 1)
         h.addWidget(self.badge)
@@ -3950,7 +5067,44 @@ class JobTile(QFrame):
         self.status.setText(status)
         self.status.setToolTip(status)
         theme.set_tone(self.badge, tone)
+        theme.set_tone(self.edge, tone)
         theme.set_tone(self, tone)
+
+
+class _InspectHolder(QWidget):
+    """The operator's Inspect view (Qt Quick, ui/inspect) in the Run View.
+    The view is made the first time this page is really on screen: Vision
+    Result's hidden window never makes one."""
+
+    def __init__(self, qb):
+        super().__init__()
+        self.qb = qb
+        self.setObjectName("runPage")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self.qb._ensure_inspect)
+
+
+def quick_inspect_wanted(settings):
+    """The Qt Quick Inspect view, unless turned off (Settings key
+    inspect/quick = false, or VS_INSPECT_QUICK=0) or Qt Quick is missing."""
+    env = os.environ.get("VS_INSPECT_QUICK")
+    if env is not None:
+        on = env not in ("0", "false", "False")
+    else:
+        on = str(settings.value("inspect/quick", "true")).lower() not in ("false", "0")
+    if not on:
+        return False
+    try:
+        import PySide6.QtQuick  # noqa: F401
+        return True
+    except Exception:
+        return False
 
 
 class _RunViewFrame(QMdiSubWindow):
@@ -3959,6 +5113,68 @@ class _RunViewFrame(QMdiSubWindow):
 
     def closeEvent(self, e):
         e.ignore()
+
+
+def _fills(sub):
+    """A frameless document of the simple view in sub-window mode: it fills
+    the workspace by its size, not by being maximized."""
+    area = sub.mdiArea()
+    return (area is not None and sub.property("vsFramed") is False
+            and area.viewMode() == QMdiArea.SubWindowView)
+
+
+def _fill(sub):
+    """The document sized to the whole workspace and brought to the front.
+    Qt keeps one maximized document in sub-window mode: maximizing the next
+    one put the one before it back to its normal size, so each switch of
+    view laid two documents out again (55-70 ms with 20 MP pictures). Sized
+    to the workspace, all of them stay laid out; a switch only raises one."""
+    area = sub.mdiArea()
+    if sub.isMaximized():
+        sub.showNormal()
+    r = area.viewport().rect()
+    if sub.geometry() != r:
+        sub.setGeometry(r)
+    if not sub.isVisible():
+        sub.show()
+    sub.raise_()
+
+
+class _FillOnResize(QObject):
+    """Keeps the simple view's frameless documents filling the workspace
+    when the window is resized."""
+
+    def __init__(self, area):
+        super().__init__(area)
+        self.area = area
+        area.viewport().installEventFilter(self)
+
+    def eventFilter(self, _o, e):
+        if e.type() == QEvent.Resize:
+            for sub in self.area.subWindowList():
+                # not hidden by a view switch: isVisible() was False for every
+                # document during the window's first show, the one resize then
+                # was skipped, and the Run View stayed 640 x 480 in a corner
+                if _fills(sub) and not sub.isHidden():
+                    sub.setGeometry(self.area.viewport().rect())
+        return False
+
+
+def _maximize(sub):
+    """Maximized, unless it already is: maximizing again laid the document
+    out again -- most of what switching between Run, Build and History
+    cost. The simple view's frameless documents fill instead (_fill)."""
+    if _fills(sub):
+        _fill(sub)
+        return
+    if sub.isMaximized():
+        if not sub.isVisible():
+            # hidden by a view switch, still maximized: shown as it is. Each
+            # showMaximized here laid the document out again (~20 ms a switch
+            # with 20 MP pictures)
+            sub.show()
+    else:
+        sub.showMaximized()
 
 
 def _set_frame(sub, framed):
@@ -4068,9 +5284,27 @@ class DockTitle(QWidget):
         super().leaveEvent(e)
 
 
+def _card(widget):
+    """A dock's contents as a floating rounded card on the page, with a
+    little of the page round it -- the panels of Vision Glass. Only how it
+    is framed changes; the widget inside is the same one, doing the same."""
+    well = QWidget()
+    well.setObjectName("dockWell")
+    outer = QVBoxLayout(well)
+    outer.setContentsMargins(4, 4, 4, 4)
+    card = QFrame()
+    card.setObjectName("dockCard")
+    inner = QVBoxLayout(card)
+    inner.setContentsMargins(6, 6, 6, 6)
+    inner.addWidget(widget)
+    outer.addWidget(card)
+    well.content = widget
+    return well
+
+
 def _dock(title, name, owner, widget):
     d = _unique_name(QDockWidget(title, owner), name)
-    d.setWidget(widget)
+    d.setWidget(_card(widget))
     d.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable)
     d.setTitleBarWidget(DockTitle(d))
     return d
@@ -4136,6 +5370,17 @@ class _ScanKeys(QObject):
         return False
 
 
+NL = chr(10)
+_NUM = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _lowest_first(row):
+    """Failed checks ordered by their value, lowest first; ones with no
+    number (could not run, nothing found) at the top."""
+    m = _NUM.findall(row[2])
+    return (1, float(m[-1])) if m else (0, 0.0)
+
+
 class QuickBuild(QMainWindow):
     """The application: its jobs, a run display per job, and the queues."""
     # where the window's size and panel layout are kept
@@ -4156,6 +5401,7 @@ class QuickBuild(QMainWindow):
         self.station.jobResult.connect(self._job_result)
         self.station.barcodeNeeded.connect(self._barcode_needed)
         self.station.runFinished.connect(self._run_finished)
+        self.station.codeRunDone.connect(self._camera_code_done)
         self.station.runError.connect(self._job_error)
         self.station.warmedUp.connect(self._warmed_up)
         # while a model is being taught, nothing else runs (the training
@@ -4186,6 +5432,7 @@ class QuickBuild(QMainWindow):
         self._build_menus()
         self._build_simple()
         self._load_barcode()
+        self._load_xml()
         self._load_light()
 
         self._default_state = self.saveState(LAYOUT_VERSION)
@@ -4198,6 +5445,20 @@ class QuickBuild(QMainWindow):
             self.open_application(max(apps, key=lambda a: sizes[a["id"]])["id"])
         else:
             self._build_displays()
+        # live glass needs a window made see-through before it first appears
+        from vision_station.ui import glass
+        glass.prepare(self)
+        # what this PC has (processor, graphics card) is looked up once, in
+        # the background: Settings opened with it ready instead of waiting
+        import threading
+
+        def _profile():
+            try:
+                from vision_station.core import system_profile
+                system_profile.current()
+            except Exception:
+                pass
+        threading.Thread(target=_profile, name="system-profile", daemon=True).start()
 
     # ------------------------------------------------------------ construction
     def _build_command_bar(self):
@@ -4254,6 +5515,13 @@ class QuickBuild(QMainWindow):
                         register_key=False, icon='save'),
             make_action(bar, "Reset Counts", self.reset_counts, None,
                         "Zero the counts and clear the results queue", icon='counts')]
+        # 12-17: a new job from the bar, in both views -- it was only in
+        # File / More, opened every time a job was added
+        self.aAddJob = make_action(bar, "Add job", lambda: self.add_job(), "Ctrl+J",
+                                   "Add a job (an inspection) to this project - a picture of "
+                                   "a good part from the camera or a file", icon='add')
+        bar.widgetForAction(self.aAddJob).setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        bar.widgetForAction(self.aAddJob).setAccessibleName("Add job")
         # Live Camera stays in both views: aiming and focusing is everyone's job
         self.aLive = make_action(bar, "Live Camera", lambda: self.show_live_camera(), None,
                                  "Live Camera - the camera's picture for aiming, positioning "
@@ -4280,19 +5548,18 @@ class QuickBuild(QMainWindow):
             self.addAction(a)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._barSpacer = spacer
         bar.addWidget(spacer)
         self.kpi = {}
         for key, caption, tip in (("accept", "ACCEPTED", "Parts accepted since the counts were reset"),
                                   ("reject", "REJECTED", "Parts rejected since the counts were reset"),
                                   ("yield", "YIELD", "Accepted as a share of all inspected"),
                                   ("cycle", "LAST CYCLE", "Time the last inspection took")):
-            card = KpiCard(caption.title(), tip)
-            self.kpi[key] = card
-            bar.addWidget(card)
-            if key != "cycle":
-                gap = QWidget()
-                gap.setFixedWidth(14)
-                bar.addWidget(gap)
+            # Not on the command bar (2026-12-15 tidy Run view): Accepted and
+            # Rejected sit in the verdict banner (_build_workspace); the last
+            # cycle is in the banner's words, the yield in History.
+            self.kpi[key] = KpiCard(caption.title(), tip)
+        self._kpi_actions = {}
         bar.addSeparator()
         # every setting, in one window (settings_dialog.py) -- as a Mac app's
         # Settings: the camera, result pictures, the line, appearance, security
@@ -4306,6 +5573,46 @@ class QuickBuild(QMainWindow):
         self.commandBar = bar
         self._compact = None
 
+    def _refresh_devices(self):
+        """The command bar's device chips: each camera the jobs use, the
+        light and the scanner when they are on."""
+        if self._closing or not hasattr(self, "deviceChips"):
+            return
+        self.deviceChips.set_devices(self.device_states())
+
+    def device_states(self):
+        """[(key, icon, label, "ok"|"error"|"idle", detail)]: each camera the
+        jobs use, the light and the scanner when they are on."""
+        st, out = self.station, []
+        try:
+            cams = sorted({s.camera_index for s in st.sources.values() if s.uses_camera()})
+            for i in cams:
+                cam = next((s.camera for s in st.sources.values() if s.uses_camera()
+                            and s.camera_index == i and s.camera is not None), None)
+                backend = getattr(cam, "backend", None) if cam is not None else None
+                alive = cam is not None and (not hasattr(cam, "is_alive") or cam.is_alive())
+                err = (getattr(cam, "last_error", "") or "") if cam is not None else ""
+                state = "ok" if backend and alive else "error" if err else "idle"
+                model = ((getattr(cam, "info", None) or {}).get("model", "") if backend else "")
+                out.append(("cam%d" % i, "image_source",
+                            "Camera" if len(cams) == 1 else "Camera %d" % (i + 1), state,
+                            err or model or "Opens with the first part"))
+            lt = st.light
+            if lt.enabled:
+                lvl = lt.sent_level
+                out.append(("light", "light", "Light" + (" · %d" % lvl if lvl is not None else ""),
+                            "error" if lt.error else "ok",
+                            lt.error or "Light controller on %s" % lt.cfg.get("port", "")))
+            if st.barcode.enabled:
+                state, text = self.autoScanner.state
+                port = self.autoScanner.port
+                out.append(("scanner", "barcode", "Scanner" + (" · %s" % port if port else ""),
+                            {"ok": "ok", "error": "error"}.get(state, "idle"),
+                            text or "Barcode scanner"))
+        except Exception as e:                    # a device read must never stop the window
+            print("[devices] %s" % e)
+        return out
+
     def _accent_run_icon(self):
         """Run Once's icon in the same ink as its label. It was always white,
         so on the dark theme's light-blue button the label was black and the
@@ -4317,16 +5624,80 @@ class QuickBuild(QMainWindow):
         super().resizeEvent(e)
         self._fit_command_bar()
 
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        # the theme's stylesheet and typeface change every button's width
+        # without a resize: fitted again once they have taken effect
+        if e.type() in (QEvent.StyleChange, QEvent.FontChange):
+            QTimer.singleShot(0, self._fit_command_bar)
+
     def _fit_command_bar(self):
-        """On a narrow window the secondary commands show their icons only,
-        so the production numbers stay on screen instead of disappearing
-        behind the toolbar's overflow arrow."""
-        compact = self.width() < 1000
-        if compact == self._compact:
+        """The command bar fitted to the window, in steps, as narrow as it
+        must be and no narrower: Continuous and Add job as their icons only,
+        then Yield and Last Cycle left out (they are in History), the views
+        as icons, then the project's name beside the logo (it is in the
+        title bar) and last the program's name. Measured, not guessed: in
+        Advanced mode the extra buttons pushed the numbers into each other
+        ("100.0", "706 m") and Settings off the right edge at 1400 px; with
+        the real typeface the 12-17 Add job button pushed Settings off at
+        1000 px."""
+        bar = getattr(self, "commandBar", None)
+        if bar is None or getattr(self, "_fitting", False) or getattr(self, "_closing", False):
             return
-        self._compact = compact
-        b = self.commandBar.widgetForAction(self.aRunCont)
-        b.setToolButtonStyle(Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon)
+        self._fitting = True
+        try:
+            cont = bar.widgetForAction(self.aRunCont)
+            add = bar.widgetForAction(self.aAddJob) if hasattr(self, "aAddJob") else None
+            spare = [self._kpi_actions.get(k) for k in ("reject_gap", "yield", "yield_gap",
+                                                        "cycle")]
+            modes = getattr(getattr(self, "modeSwitch", None), "buttons", {})
+            brand_app = getattr(self, "brandApp", None)
+            brand_name = getattr(self, "brandName", None)
+            room = self.width()
+            level = 0
+            for level in (0, 1, 2, 3, 4, 5):
+                small = Qt.ToolButtonIconOnly if level >= 1 else Qt.ToolButtonTextBesideIcon
+                cont.setToolButtonStyle(small)
+                if add is not None:
+                    add.setToolButtonStyle(small)
+                for a in spare:
+                    if a is not None:
+                        a.setVisible(level < 2)
+                for b in modes.values():
+                    b.setToolButtonStyle(Qt.ToolButtonIconOnly if level >= 3
+                                         else Qt.ToolButtonTextBesideIcon)
+                if brand_app is not None:
+                    brand_app.setVisible(level < 4 and bool(brand_app.text()))
+                if brand_name is not None:
+                    brand_name.setVisible(level < 5)
+                if self._bar_needs(bar) <= room:
+                    break
+            self._compact = level
+            if modes:
+                # the pill under the chosen view follows the buttons' new size
+                QTimer.singleShot(0, lambda: self.modeSwitch._place_thumb(now=True))
+        finally:
+            self._fitting = False
+
+    def _bar_needs(self, bar):
+        """The command bar's width with every visible item at its own size
+        -- the stretch before the numbers not counted."""
+        lay = bar.layout()
+        sp = lay.spacing() if lay is not None else 6
+        m = bar.contentsMargins()
+        need = m.left() + m.right() + 16           # the handle and the frame
+        for a in bar.actions():
+            if not a.isVisible():
+                continue
+            w = bar.widgetForAction(a)
+            if w is None or w is self._barSpacer:
+                continue
+            if a.isSeparator():
+                need += 9 + sp
+                continue
+            need += max(w.sizeHint().width(), w.minimumWidth(),
+                        w.minimumSizeHint().width()) + sp
+        return need + 24                            # the toolbar's own padding
 
     def _build_docks(self):
         self.jobs = QTreeWidget()
@@ -4340,13 +5711,41 @@ class QuickBuild(QMainWindow):
         hdr.setSectionResizeMode(0, QHeaderView.Stretch)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.jobs.setMinimumWidth(220)
+        self.jobs.setMinimumWidth(160)
         self.jobs.setMinimumHeight(118)          # three jobs visible however small the window
         self.jobs.itemDoubleClicked.connect(
             lambda it, _c: self.open_job_editor(it.data(0, Qt.UserRole)))
         self.jobs.setContextMenuPolicy(Qt.CustomContextMenu)
         self.jobs.customContextMenuRequested.connect(self._jobs_menu)
         self.jobs.setToolTip("Double-click a job to edit it; right-click for more")
+        ren = QAction("Rename job", self.jobs)
+        ren.setShortcut(QKeySequence("F2"))
+        ren.setShortcutContext(Qt.WidgetShortcut)
+        ren.triggered.connect(lambda: self.rename_job())
+        self.jobs.addAction(ren)
+        # 12-17: Add and Rename under the jobs, not only in menus
+        jb = QWidget()
+        jl = QHBoxLayout(jb)
+        jl.setContentsMargins(0, 4, 0, 0)
+        jl.setSpacing(6)
+        self.jobAddBtn = QToolButton()
+        self.jobAddBtn.setText("Add job")
+        self.jobAddBtn.setIcon(icons.icon("add"))
+        self.jobAddBtn.setProperty("vsIcon", "add")
+        self.jobAddBtn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.jobAddBtn.setToolTip("Add a job to this project   (Ctrl+J)")
+        self.jobAddBtn.clicked.connect(lambda: self.add_job())
+        self.jobRenameBtn = QToolButton()
+        self.jobRenameBtn.setText("Rename")
+        self.jobRenameBtn.setIcon(icons.icon("rename"))
+        self.jobRenameBtn.setProperty("vsIcon", "rename")
+        self.jobRenameBtn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.jobRenameBtn.setToolTip("Rename the selected job   (F2)")
+        self.jobRenameBtn.clicked.connect(lambda: self.rename_job())
+        jl.addWidget(self.jobAddBtn)
+        jl.addWidget(self.jobRenameBtn)
+        jl.addStretch(1)
+        self._jobButtons = jb
         # A sidebar, as a Mac app's source list: plain rows under quiet section
         # headings, no table header -- one job does not need a three-column
         # grid with "Job / Result / Cycle" above it.
@@ -4374,7 +5773,8 @@ class QuickBuild(QMainWindow):
         self._secViews, self._secJobs = section("Views"), section("Jobs")
         self.jobsDock = _dock("Sidebar", "jobsDock", self,
                               _panel(self._secViews, self.views, self._secJobs,
-                                     (self.jobs, 1), margins=(8, 6, 8, 8), spacing=2))
+                                     (self.jobs, 1), self._jobButtons,
+                                     margins=(8, 6, 8, 8), spacing=2))
         self.jobsDock.setTitleBarWidget(QWidget())      # the sections are the titles
         self.addDockWidget(Qt.LeftDockWidgetArea, self.jobsDock)
         # One Toolbox for the application, as VisionPro has: it adds to the
@@ -4395,7 +5795,7 @@ class QuickBuild(QMainWindow):
         # sidebar took a small screen's width away from the image.
         self.splitDockWidget(self.jobsDock, self.toolboxDock, Qt.Vertical)
         self.toolboxDock.hide()
-        self.resizeDocks([self.jobsDock], [240], Qt.Horizontal)
+        self.resizeDocks([self.jobsDock], [190], Qt.Horizontal)
 
         self.queue = EmptyStateTable(0, 5, "No inspections yet - press Run Once (F5).")
         self.queue.setHorizontalHeaderLabels(["Time", "Job", "Result", "Cycle", "Failed tools"])
@@ -4418,6 +5818,7 @@ class QuickBuild(QMainWindow):
         # The record preview shows the image, not a toolbar over it: with one,
         # a 4000-pixel frame was shown at 4%, a smudge.
         self.queueDisplay = VisionDisplay(records=False, toolbar=False)
+        self.queueDisplay.installEventFilter(self)      # drawn when shown (eventFilter)
         self.queueDisplay.statusRow.hide()
         self.queueDisplay.set_placeholder("The selected run's image appears here")
         qw = QSplitter(Qt.Horizontal)
@@ -4447,13 +5848,22 @@ class QuickBuild(QMainWindow):
         # its title bar; Window > Tabbed documents switches back for those who
         # want them side by side.
         self.mdi = QMdiArea()
+        self._fillOnResize = _FillOnResize(self.mdi)
         self.mdi.setObjectName("workspace")
         self.mdi.setOption(QMdiArea.DontMaximizeSubWindowOnActivation, True)
         self.mdi.setActivationOrder(QMdiArea.ActivationHistoryOrder)
-        self.mdi.setBackground(QBrush(QColor(theme.color("bg_alt"))))
+        from vision_station.ui import glass
+        self.mdi.setBackground(glass.surface_brush(theme.color("bg")))
         self.setCentralWidget(self.mdi)
         # The Run View: the verdict in words above the jobs' images.
+        # The status row (2026-12-15 Station layout): the verdict block, the
+        # board in the middle, the figures at the right
         self.banner = simple.VerdictBanner()
+        for key in ("accept", "reject", "yield"):
+            self.kpi[key].setObjectName("bannerCount")
+            self.kpi[key].setMinimumWidth(0)
+            self.banner.add_side(self.kpi[key])
+        self.failedPanel = simple.FailedChecks()
         self.runPage = QWidget()
         self.runPage.setObjectName("runPage")
         self.runPage.setAttribute(Qt.WA_StyledBackground, True)
@@ -4462,19 +5872,72 @@ class QuickBuild(QMainWindow):
         rp.setSpacing(0)
         rp.addWidget(self.banner)
         # barcode-gated inspection: what to scan, and what the scan did
-        from vision_station.ui.barcode_panel import BarcodeBar, SerialScanner
+        from vision_station.ui.barcode_panel import BarcodeBar, BoardPanel, SerialScanner
         self.barcodeBar = BarcodeBar()
         self.barcodeBar.scanned.connect(self.barcode_scanned)
         self.barcodeBar.settingsRequested.connect(self.barcode_settings)
         self.barcodeBar.hide()
-        rp.addSpacing(8)
-        rp.addWidget(self.barcodeBar)
+        self.barcodeBar.two_rows()
+        self.banner.add_center(self.barcodeBar)        # the board, in the status row
+        # one scanned board through every job, one picture each (board_cycle)
+        self.boardPanel = BoardPanel()
+        self.boardPanel.captureRequested.connect(self.capture_next)
+        self.boardPanel.undoRequested.connect(self.undo_last_job)
+        self.boardPanel.cancelRequested.connect(self.cancel_board)
+        rp.addSpacing(6)
+        rp.addWidget(self.boardPanel)
+        self.cycle = None                   # the board being taken, or None
+        self.last_cycle = None
+        # a board's job fed from a job folder is taken when its picture lands
+        self._folder_watch = QTimer(self)
+        self._folder_watch.setInterval(300)
+        self._folder_watch.timeout.connect(self._watch_job_folder)
+        self._folder_watch.start()
+        self._folder_tried = None
         self.scanner = SerialScanner(self)
         self.scanner.scanned.connect(self.barcode_scanned)
         self.scanner.error.connect(lambda m: self.statusBar().showMessage("Scanner: " + m, 10000))
-        rp.addWidget(self.grid, 1)
+        # a fixed reader the station triggers while it waits for a board
+        from vision_station.ui.barcode_panel import AutoScanner
+        self.autoScanner = AutoScanner(self)
+        self.autoScanner.scanned.connect(self._auto_scanned)
+        self.autoScanner.stateChanged.connect(self._auto_state)
+        self.autoScanner.found.connect(self._auto_found)
+        self.autoScanner.held.connect(self._auto_held)
+        self.barcodeBar.readAgainRequested.connect(self.read_again)
+        self.barcodeBar.scanRequested.connect(self.scan_now)
+        self._scan_until = 0.0              # Scan pressed: the reader reads until then
+        from PySide6.QtGui import QShortcut, QKeySequence
+        QShortcut(QKeySequence("F6"), self, activated=self.scan_now)
+        self._auto_key = None
+        self._held_seen = False             # the held code was read again since
+        self._busy_refused = None           # a code refused while a board is open (beeped)
+        self._scan_outcome = None           # what barcode_scanned did with the last code
+        self._folder_watch.timeout.connect(self._arm_auto_scanner)
+        main = QHBoxLayout()
+        main.setContentsMargins(0, 0, 0, 0)
+        main.setSpacing(10)
+        main.addWidget(self.grid, 1)
+        side = QVBoxLayout()
+        side.setContentsMargins(0, 10, 10, 10)
+        side.addWidget(self.failedPanel, 1)
+        main.addLayout(side)
+        rp.addLayout(main, 1)
+        # The operator's Inspect view on Qt Quick in front; the widget run
+        # page behind it stays the fallback (no Qt Quick, or turned off)
+        # and keeps the board's logic (barcode bar, counts)
+        from PySide6.QtWidgets import QStackedWidget
+        self.runStack = QStackedWidget()
+        self.runStack.addWidget(self.runPage)
+        self._inspect_view = None
+        self._inspect_container = None
+        self.inspect_model = None
+        self._inspectHolder = _InspectHolder(self)
+        self.runStack.addWidget(self._inspectHolder)
+        if quick_inspect_wanted(self._settings()) and not getattr(self, "results_only", False):
+            self.runStack.setCurrentWidget(self._inspectHolder)
         self.runSub = _RunViewFrame()
-        self.runSub.setWidget(self.runPage)
+        self.runSub.setWidget(self.runStack)
         self.mdi.addSubWindow(self.runSub)
         self.runSub.setWindowTitle("Run View")
         self.runSub.setWindowIcon(icons.icon("job"))
@@ -4525,7 +5988,8 @@ class QuickBuild(QMainWindow):
         f.addAction(icons.icon("output"), "Result Output...", lambda: self.show_settings("results"))
         f.addAction(icons.icon("gear"), "Settings...", lambda: self.show_settings())
         f.addSeparator()
-        f.addAction(icons.icon("job"), "Add Job...", self.add_job)
+        f.addAction(icons.icon("job"), "Jobs...   (add, rename, delete)", lambda: self.jobs_popup())
+        f.addAction(icons.icon("rename"), "Rename Project...", lambda: self.rename_project())
         f.addAction(icons.icon("grid_results"), "Configure Posted Items...", self.configure_posted)
         f.addSeparator()
         f.addAction("Classic editor", self.classic_editor)
@@ -4588,6 +6052,10 @@ class QuickBuild(QMainWindow):
             grp.addAction(a)
             self._theme_actions[key] = a
         self._theme_group = grp
+        try:                                  # "Use Windows setting" follows Windows live
+            QApplication.styleHints().colorSchemeChanged.connect(self.system_scheme_changed)
+        except Exception:
+            pass
         v.addSeparator()
         self.aAdvanced = v.addAction("Advanced mode")
         self.aAdvanced.setCheckable(True)
@@ -4610,6 +6078,30 @@ class QuickBuild(QMainWindow):
         self.modeSwitch.changed.connect(self._mode_chosen)
         self._modeAction = bar.insertWidget(self.aRunOnce, self.modeSwitch)
         self._modeSep = bar.insertSeparator(self.aRunOnce)
+        # the program and the application open, at the left (Station layout)
+        brand = QWidget()
+        brand.setObjectName("brandBox")
+        hb = QHBoxLayout(brand)
+        hb.setContentsMargins(6, 0, 4, 0)
+        hb.setSpacing(7)
+        logo = QLabel()
+        logo.setPixmap(icons.app_icon().pixmap(22, 22))
+        self.brandName = QLabel("Vision Station")
+        self.brandName.setObjectName("brand")
+        title = self.windowTitle()
+        self.brandApp = QLabel(title[:-len(" - Vision Station")]
+                               if title.endswith(" - Vision Station") else "")
+        self.brandApp.setObjectName("brandApp")
+        for w in (logo, self.brandName, self.brandApp):
+            hb.addWidget(w)
+        self._brandAction = bar.insertWidget(self._modeAction, brand)
+        # camera, light and scanner at a glance, before Settings
+        self.deviceChips = simple.DeviceChips()
+        self._chipsAction = bar.insertWidget(self.aSettings, self.deviceChips)
+        self._devTimer = QTimer(self)
+        self._devTimer.setInterval(1000)
+        self._devTimer.timeout.connect(self._refresh_devices)
+        self._devTimer.start()
         for key, mode in (("Ctrl+1", "run"), ("Ctrl+2", "build"), ("Ctrl+3", "history")):
             self.addAction(make_action(self, key, lambda m=mode: self._mode_chosen(m), key))
 
@@ -4628,7 +6120,8 @@ class QuickBuild(QMainWindow):
         m.addAction(icons.icon("open"), "Open project...", self.choose_application)
         m.addAction(icons.icon("save"), "Save all", self.save_all)
         m.addSeparator()
-        m.addAction(icons.icon("job"), "Add an inspection to this project...", self.add_job)
+        m.addAction(icons.icon("job"), "Jobs...   (add, rename, delete)", lambda: self.jobs_popup())
+        m.addAction(icons.icon("rename"), "Rename project...", lambda: self.rename_project())
         m.addAction(icons.icon("counts"), "Reset counts", self.reset_counts)
         m.addSeparator()
         m.addAction(icons.icon("export"), "Export package...", self.export_package)
@@ -4656,13 +6149,21 @@ class QuickBuild(QMainWindow):
         the three views are reached from the switch on the command bar."""
         on = bool(on)
         self.advanced, self.simple = on, not on
+        if on and getattr(self, "_jobs_stood_aside", False) and hasattr(self, "jobsDock"):
+            self._jobs_stood_aside = False
+            self.jobsDock.show()
+        elif not on and hasattr(self, "runSub"):
+            self._jobs_follow(self.mdi.activeSubWindow())
         if self.aAdvanced.isChecked() != on:
             self.aAdvanced.blockSignals(True)
             self.aAdvanced.setChecked(on)
             self.aAdvanced.blockSignals(False)
         self.menuBar().setVisible(on)
-        self.views.setVisible(on)
-        self._secViews.setVisible(on)
+        QTimer.singleShot(0, self._fit_command_bar)   # Advanced has more buttons on the bar
+        # the Views list is never shown: Run | Build | History on the command
+        # bar and the Window menu reach the same views (it said it twice)
+        self.views.setVisible(False)
+        self._secViews.setVisible(False)
         self._secJobs.setText("Jobs" if on else "Inspections")
         self.jobs.setToolTip("Double-click a job to edit it; right-click for more" if on else
                              "Double-click an inspection to set it up in Build")
@@ -4703,6 +6204,10 @@ class QuickBuild(QMainWindow):
             if self.advanced:
                 want_tabs = str(self._settings().value("tabbed", "true")).lower() not in ("false", "0")
                 framed = True
+                if len(subs) <= 1:
+                    # the Run View alone: no tab strip over it (it left a
+                    # blank band above the verdict even hidden)
+                    want_tabs, framed = False, False
             else:
                 want_tabs, framed = tool_open, tool_open
             for sub in subs:
@@ -4710,10 +6215,16 @@ class QuickBuild(QMainWindow):
             if (self.mdi.viewMode() == self.mdi.ViewMode.TabbedView) != want_tabs:
                 self._set_tabbed(want_tabs, save=False)
             if not framed:
-                self.mdi.setOption(QMdiArea.DontMaximizeSubWindowOnActivation, False)
-                for sub in subs:
-                    if not sub.isMaximized():
-                        sub.showMaximized()
+                # frameless documents fill the workspace by size (_fill): Qt
+                # must not maximize one on activation and put the others back
+                self.mdi.setOption(QMdiArea.DontMaximizeSubWindowOnActivation, True)
+                # Only the one in front: Qt maximizes each document as it
+                # comes forward (the option above) and puts the one before it
+                # back -- maximizing all of them again laid every document out
+                # again on every switch of view.
+                front = active if active in subs else (subs[-1] if subs else None)
+                if front is not None:
+                    _maximize(front)
             # Showing windows activates them; the one in front stays in front.
             # A Tool Edit Control that just closed hands back to its job's
             # Build view, not to whichever window Qt picked.
@@ -4769,14 +6280,40 @@ class QuickBuild(QMainWindow):
         jobs = self.station.jobs
         if not jobs:
             self.banner.set("idle", "READY", "Open or start a project to begin.")
+            self.failedPanel.set_rows([])
             return
-        results = [(j, self.station.last.get(j["pid"])) for j in jobs]
+        c = self.cycle or self.last_cycle
+        board = c is not None and self.station.barcode.enabled
+        if board:
+            # one board at a time: only this board's pictures count -- the
+            # last board's results on jobs not taken yet are not this one's
+            results = [(j, c.results.get(j["pid"])) for j in jobs]
+        else:
+            results = [(j, self.station.last.get(j["pid"])) for j in jobs]
         errors = self._job_errors
+        if board and not c.done:
+            cur = c.current()
+            rows = []
+            for j, r in results:
+                if r is not None and r["verdict"] != "PASS":
+                    p = self.station.projects.get(j["pid"])
+                    rows += [(j["name"],) + x for x in
+                             simple.reason_rows(r, p.spec.get("tools", []) if p else [])]
+            say = ("Board %s: taking %s..." % (c.code, c.name_of(c.capturing)) if c.busy else
+                   "Board %s: place it for %s and press Capture." % (c.code, cur["name"]))
+            self.banner.set("fail" if rows else "idle", "JOB %d OF %d" % (c.index + 1, c.total),
+                            say, sub="%d of %d pictures taken" % (c.taken, c.total))
+            self.failedPanel.set_rows(sorted(rows, key=_lowest_first),
+                                      title=str(len(rows)) if rows else "")
+            return
         if all(r is None for _j, r in results) and not errors:
             self.banner.set("idle", "READY", "Press Run (F5) to inspect one part, or Continuous "
-                            "(F6) to inspect every part as it comes.")
+                            "(F6) to inspect every part as it comes.",
+                            sub="%d job%s" % (len(jobs), "" if len(jobs) == 1 else "s"))
+            self.failedPanel.set_rows([])
             return
-        tone, lines, total = "pass", [], 0.0
+        tone, lines, rows, total = "pass", [], [], 0.0
+        checks, failed_jobs = 0, []
         many = len(jobs) > 1
         for j, r in results:
             prefix = (j["name"] + " - ") if many else ""
@@ -4788,17 +6325,28 @@ class QuickBuild(QMainWindow):
             if r is None:
                 continue
             total += float(r.get("total_ms") or 0.0)
+            checks += len(r.get("tools") or [])
             if r["verdict"] != "PASS":
                 tone = "fail"
+                failed_jobs.append(j["name"])
                 tools = self.station.projects[j["pid"]].spec.get("tools", [])
-                lines += simple.reasons(r, tools, prefix)
+                got = simple.reason_rows(r, tools)
+                if not got and r.get("barcode_ng"):
+                    got = [("Barcode", r["barcode_ng"], "")]
+                rows += [(j["name"],) + x for x in got]
         word = {"pass": "ACCEPT", "fail": "REJECT", "warn": "NOT INSPECTED"}[tone]
+        n = len(rows)
         if tone == "pass":
-            reason = "Every check passed."
+            sub = "%s%d checks passed" % (("%d jobs · " % len(jobs)) if many else "", checks)
+        elif tone == "fail":
+            sub = "%s%d of %d checks failed" % (
+                (failed_jobs[0] + " · ") if len(failed_jobs) == 1 else "", n, checks)
         else:
-            reason = "\n".join(lines[:4]) + ("\n+ %d more" % (len(lines) - 4) if len(lines) > 4 else "")
-        meta = "%s\nlast cycle %s" % (time.strftime("%H:%M:%S"), fmt_ms(total))
-        self.banner.set(tone, word, reason, meta)
+            sub = "not inspected"
+        self.banner.set(tone, word, NL.join(lines[:3]), sub=sub, cycle_ms=total)
+        self.failedPanel.set_rows(sorted(rows, key=_lowest_first),
+                                  title=("%s · %d" % (failed_jobs[0], n)) if len(failed_jobs) == 1
+                                  else (str(n) if n else ""))
 
     # ------------------------------------------------------------ workspace modes
     def _set_tabbed(self, on, save=True):
@@ -4822,11 +6370,11 @@ class QuickBuild(QMainWindow):
                 bar.tabMoved.connect(self._pin_run_tab)
                 theme.restyle(bar)
             for sub in self.mdi.subWindowList():
-                sub.showMaximized()
+                _maximize(sub)
             self._pin_run_tab()
         else:
             self.mdi.setViewMode(QMdiArea.SubWindowView)
-            self.runSub.showMaximized()
+            _maximize(self.runSub)
         if save:
             self._settings().setValue("tabbed", bool(on))
         self._sync_window_actions()
@@ -4843,11 +6391,14 @@ class QuickBuild(QMainWindow):
         return next((b for b in self.mdi.findChildren(QTabBar) if b.parent() is self.mdi), None)
 
     def _pin_run_tab(self, *_a):
-        """No close button on the Run View's tab: it is the home tab."""
+        """No close button on the Run View's tab: it is the home tab. And no
+        tab strip at all while it is the only document: a single "Run View"
+        tab under the Run | Build | History switch said the same thing twice."""
         from PySide6.QtWidgets import QTabBar
         bar = self._mdi_tabs()
         if bar is None:
             return
+        bar.setVisible(len(self.mdi.subWindowList()) > 1)
         for i in range(bar.count()):
             if bar.tabText(i) == "Run View":
                 for side in (QTabBar.RightSide, QTabBar.LeftSide):
@@ -4856,12 +6407,66 @@ class QuickBuild(QMainWindow):
                         btn.hide()
                         btn.setFixedSize(0, 0)
 
+    def _ensure_inspect(self):
+        """The Quick Inspect view, made once, when its page is on screen."""
+        if (self._inspect_view is not None or getattr(self, "_closing", False)
+                or getattr(self, "results_only", False)
+                or self.runStack.currentWidget() is not self._inspectHolder
+                or not self._inspectHolder.isVisible()):
+            return self._inspect_view
+        try:
+            from vision_station.ui.inspect import backend, models
+            from vision_station.ui.inspect import view as inspect_view
+            backend.choose(self._settings())
+            self.inspect_model = models.bind(self)
+            v = inspect_view.make_view(self, self.inspect_model)
+            c = QWidget.createWindowContainer(v, self._inspectHolder)
+            c.setFocusPolicy(Qt.StrongFocus)
+            c.setMinimumSize(320, 240)
+            self._inspectHolder.layout().addWidget(c)
+            # added to a page already on screen: shown and laid out now, or
+            # it kept the view's first size in the corner of the Run View
+            c.show()
+            self._inspectHolder.layout().activate()
+            self._inspect_view, self._inspect_container = v, c
+            errs = [e.toString() for e in v.errors()]
+            if errs:
+                raise RuntimeError("; ".join(errs[:3]))
+        except Exception as e:                   # the widget run page stays
+            print("[inspect] Qt Quick view not made: %s" % e)
+            self._drop_inspect()
+            self.runStack.setCurrentWidget(self.runPage)
+        return self._inspect_view
+
+    def _drop_inspect(self):
+        """The Quick view deleted now, before the application ends (a view
+        left to the end crashed the exit, code 139)."""
+        v, c = self._inspect_view, self._inspect_container
+        self._inspect_view = self._inspect_container = None
+        if v is not None:
+            try:
+                v.setSource(QUrl())
+            except Exception:
+                pass
+        if c is not None:
+            import shiboken6
+            # already deleted with its window: setParent raised here, and the
+            # close stopped with a thread still running (crash.log 12-17)
+            if shiboken6.isValid(c):
+                c.setParent(None)
+                shiboken6.delete(c)              # takes the view (its window) with it
+        elif v is not None:
+            import shiboken6
+            if shiboken6.isValid(v):
+                shiboken6.delete(v)
+
     def show_run_view(self):
         if self.mdi.viewMode() != self.mdi.ViewMode.TabbedView:
-            self.runSub.showMaximized()
+            _maximize(self.runSub)
         self.mdi.setActiveSubWindow(self.runSub)
         if not self.advanced:
             self._sync_tabs()
+        self._jobs_follow(self.runSub)
 
     def _load_light(self):
         try:
@@ -4978,19 +6583,10 @@ class QuickBuild(QMainWindow):
                     return
                 apply_camera_settings(index, s)          # continuous balance off
                 lt.hold("balance")
-                lt.send_level(BALANCE_LEVEL)             # lit, not burnt out
-                lt.settle()
-                handle.frame_after(None, settle=3, timeout_s=5)   # lit frames only
-                # balanced on lit frames only: balanced in the dark, every
-                # picture came out pink; with the gains at 1, green
-                handle.call(lambda pc: pc.white_balance_once() if pc else False)
-                t0 = _t.time()                           # Once ends by itself
-                while _t.time() - t0 < 4:
-                    v = handle.call(lambda pc: str(pc.cam.BalanceWhiteAuto.GetValue())
-                                    if pc else "Off")
-                    if v != "Once":
-                        break
-                    _t.sleep(0.2)
+                ok, _msg = balance_under_light(
+                    lt, handle.call, lambda: handle.frame_after(None, settle=3, timeout_s=5))
+                if ok:
+                    keep_colour_gains(self._settings(), index, handle.call)
             except Exception as e:
                 print("[light] white balance once: %s" % e)
             finally:
@@ -5012,13 +6608,33 @@ class QuickBuild(QMainWindow):
         if self._closing:
             return
         try:
+            # a document opened or closed: the tab strip only with two or more
+            QTimer.singleShot(0, self._pin_run_tab)
             self._update_edit_actions()
             self._queue_follows(_sub)
+            self._jobs_follow(_sub)
             if hasattr(self, "modeSwitch"):
                 self.modeSwitch.set_mode(self._current_mode())
                 self._sync_tabs()
         except RuntimeError:
             pass                                 # the window is being torn down
+
+    def _jobs_follow(self, sub):
+        """The jobs sidebar stands aside while the Run view is in front: its
+        pictures name every job and its verdict (2026-12-15 Station layout).
+        Advanced mode keeps the docks as they are set."""
+        if self.advanced or not hasattr(self, "jobsDock"):
+            return
+        run = sub is None or sub is self.runSub
+        if run and self.jobsDock.isVisible():
+            self._jobs_stood_aside = True
+            self.jobsDock.hide()
+        elif not run and not self.jobsDock.isVisible():
+            # 12-17: shown in Build whatever the saved layout says: closed
+            # with the Run View in front, the layout kept it hidden and the
+            # other jobs could not be chosen
+            self._jobs_stood_aside = False
+            self.jobsDock.show()
 
     def _queue_follows(self, sub):
         """The results queue is for watching parts go by. It stands aside
@@ -5042,9 +6658,19 @@ class QuickBuild(QMainWindow):
         """Light, dark, or Windows' own setting -- applied at once, kept for
         next time."""
         self._settings().setValue("theme", mode)
-        apply_theme(QApplication.instance(), mode)
+        apply_theme(QApplication.instance(), mode, self._settings())
         self._reicon()
-        self.mdi.setBackground(QBrush(QColor(theme.color("bg_alt"))))
+        from vision_station.ui import glass
+        self.mdi.setBackground(glass.surface_brush(theme.color("bg_alt")))
+        # the Qt Quick Run View has its own colours (ui/inspect/view.py):
+        # it stayed light after a switch to dark
+        v = getattr(self, "_inspect_view", None)
+        if v is not None:
+            try:
+                from vision_station.ui.inspect import view as inspect_view
+                inspect_view.set_dark(v, theme.is_dark())
+            except Exception as e:
+                print("[theme] Run View not restyled: %s" % e)
         # rows coloured in the old theme's tones are redrawn in the new one's
         self._refresh_jobs()
         self._fill_queue()
@@ -5052,17 +6678,33 @@ class QuickBuild(QMainWindow):
         if a is not None and not a.isChecked():
             a.setChecked(True)
 
+    def system_scheme_changed(self, *_):
+        """Windows switched between light and dark: followed at once when
+        the appearance is "Use Windows setting"; a mode chosen by hand stays."""
+        if getattr(self, "_closing", False):
+            return
+        mode = str(self._settings().value("theme", "system") or "system")
+        if mode not in ("light", "dark"):
+            want = "dark" if theme.system_prefers_dark() else "light"
+            if want != theme.mode():
+                self.set_theme("system")
+
+    def set_glass(self, on):
+        """Settings > General > Glass effect: the liquid-glass look on or
+        off, at once, kept for next time."""
+        qs = self._settings()
+        qs.setValue("glass", bool(on))
+        qs.sync()
+        self.set_theme(str(qs.value("theme", "system") or "system"))
+
+    def glass_on(self):
+        return str(self._settings().value("glass", "false")).lower() in ("1", "true", "yes")
+
     def _reicon(self):
         """Icons are drawn in the theme's ink; redraw them in the new one."""
-        for w in QApplication.allWidgets():
-            for a in w.actions():
-                name = a.property("vsIcon")
-                if name:
-                    a.setIcon(icons.icon(name, on=a.property("vsIconOn") or None))
-            # buttons that are not actions: the display's floating bars
-            name = w.property("vsIcon") if isinstance(w, QToolButton) else None
-            if name and isinstance(name, str):
-                w.setIcon(icons.icon(name))
+        # actions, every button, list/tree rows, bound labels (icons.py);
+        # theme.apply ran it already -- again here for icons made since
+        icons.refresh_all()
         self._accent_run_icon()
         for i in range(self.toolbox.topLevelItemCount()):
             g = self.toolbox.topLevelItem(i)
@@ -5105,7 +6747,9 @@ class QuickBuild(QMainWindow):
             "F2\tRename it\n"
             "Del\tDelete it (Ctrl+Z brings it back)\n\n"
             "On an image - as in a drawing application:\n"
-            "V / H\tSelect / pan (or hold Space, or the middle button)\n"
+            "V\tPointer; hold the left button on the picture to drag it\n"
+            "Space / middle\tDrag the picture, over regions too\n"
+            "Shift-drag\tOn empty picture: select several regions\n"
             "R / E / P\tDraw a rectangle / ellipse / polygon region\n"
             "Drag a handle\tResize; Shift keeps proportions, Alt from the centre\n"
             "Grip or corner\tDrag the round grip, or just outside a corner, to rotate;\n"
@@ -5150,22 +6794,70 @@ class QuickBuild(QMainWindow):
 
     # ------------------------------------------------------------ application
     def choose_application(self):
-        apps = self.station.applications()
-        if not apps:
-            if QMessageBox.question(self, "Open application",
-                                    "There are no applications in %s yet.\n\n"
-                                    "Create one now?" % self.root) == QMessageBox.Yes:
-                self.new_application()
-            return
-        names = ["%s  (%s)" % (a["name"], a["id"]) for a in apps]
-        cur = next((i for i, a in enumerate(apps) if a["id"] == self.station.app_id), 0)
-        pick, ok = QInputDialog.getItem(self, "Open application", "Application:", names, cur, False)
-        if ok:
-            self.open_application(apps[names.index(pick)]["id"])
+        """Open project (ui/open_project.py): this station's projects, ones
+        opened from other folders before, Browse, or a new one."""
+        from vision_station.ui.open_project import OpenProjectDialog
+        dlg = OpenProjectDialog(self)
+        ok = dlg.exec() == QDialog.Accepted
+        chosen = dlg.chosen
+        dlg.deleteLater()
+        if not ok or not chosen:
+            return None
+        kind, val = chosen
+        if kind == "new":
+            return self.new_application()
+        if kind == "folder":
+            return self.open_project_folder(val)
+        return self.open_application(val)
+
+    def open_project_folder(self, folder):
+        """A project folder from anywhere, opened where it is. Vision Station
+        then works from the folder it is in until another is chosen."""
+        from vision_station.ui import open_project
+        folder = os.path.abspath(folder)
+        if not open_project.is_project(folder):
+            QMessageBox.warning(self, "Open project", "%s is not a Vision Station project "
+                                "(no job.json or project.json in it)." % folder)
+            return False
+        parent, app_id = os.path.dirname(folder), os.path.basename(folder)
+        if os.path.normcase(parent) != os.path.normcase(os.path.abspath(self.root)):
+            # what is unsaved belongs to the folder being left: settled first
+            if self.dirty and not self._confirm_discard(revert=True):
+                return False
+            if self._cycle_open() and QMessageBox.question(
+                    self, "Open project", "Board %s is not finished (%d of %d pictures "
+                    "taken). Open another project and drop it?" % (
+                        self.cycle.code, self.cycle.taken, self.cycle.total),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return False
+            self.cycle = None
+            self.set_projects_root(parent)
+        if not self.open_application(app_id):
+            return False
+        open_project.remember(self._settings(), folder)
+        self.statusBar().showMessage("Opened %s from %s" % (app_id, parent), 8000)
+        return True
+
+    def set_projects_root(self, root):
+        """The folder projects are listed from and opened in."""
+        root = os.path.abspath(root)
+        self.station.stop()
+        self.root = root
+        self.station.root = root
+        self.station.store.root = root
+        self.station.store.cache.clear()
 
     def open_application(self, app_id):
         if self.dirty and not self._confirm_discard(revert=False):
             return False
+        if self._cycle_open() and QMessageBox.question(
+                self, "Open application", "Board %s is not finished (%d of %d pictures "
+                "taken). Open another application and drop it?" % (
+                    self.cycle.code, self.cycle.taken, self.cycle.total),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        self.cycle = self.last_cycle = None
+        self.boardPanel.hide()
         for ed in list(self._tool_editors.values()) + list(self._job_editors.values()):
             ed.close()
         h = getattr(self, "_history", None)
@@ -5176,10 +6868,16 @@ class QuickBuild(QMainWindow):
                 sub.close()
             self._history = None
         self.aRunCont.setChecked(False)
+        old_dirty = list(self.dirty)
         self.station.open(app_id)
+        for pid in old_dirty:
+            self._clear_draft(pid)
         self.dirty.clear()
         name = next((a["name"] for a in self.station.applications() if a["id"] == app_id), app_id)
         self.setWindowTitle("%s - Vision Station" % name)
+        if hasattr(self, "brandApp"):
+            self.brandApp.setText(name)
+            self._fit_command_bar()          # a longer name may not fit
         self._build_displays()
         self._refresh_jobs()
         self._refresh_queue()
@@ -5238,7 +6936,36 @@ class QuickBuild(QMainWindow):
             else None
         return simple.WelcomePage(self, demo)
 
+    def _refresh_barcode_mode(self):
+        """A job reading the part's code with the camera: the barcode bar
+        shows it and scanning is off; otherwise as Settings > Barcode says."""
+        if not hasattr(self, "barcodeBar"):
+            return
+        cam = self.station.camera_reads_code()
+        self.barcodeBar.camera_mode(cam)
+        self.barcodeBar.setVisible(bool(cam or self.station.barcode.enabled))
+        if cam:
+            self.barcodeBar.set_rule(self.station.barcode.cfg)
+
+    def _camera_code_done(self, code, results):
+        """A run whose part's code the camera read: its verdict in the bar and
+        its XML -- the same as a scanned board's, named by the code read."""
+        from vision_station.core.board_cycle import BoardCycle
+        jobs = [{"pid": j["pid"], "name": j["name"]} for j in self.station.jobs
+                if j["pid"] in results]
+        if not jobs:
+            return None
+        c = BoardCycle(code, jobs)
+        c.results = dict(results)
+        c.index = len(jobs)
+        c.finished = time.time()
+        verdict = c.verdict()
+        folder = self.station.barcode.last[2] if self.station.barcode.last else ""
+        self.barcodeBar.done(code, verdict, folder)
+        return self._write_xml(c, verdict)
+
     def _refresh_jobs(self):
+        self._refresh_barcode_mode()
         self.jobs.clear()
         for j in self.station.jobs:
             res = self.station.last.get(j["pid"])
@@ -5285,6 +7012,10 @@ class QuickBuild(QMainWindow):
             self.statusBar().showMessage("Still inspecting - the next run starts when "
                                          "this one finishes", 3000)
             return
+        if self._cycle_open():
+            return self.capture_next()       # Run / F5: the board's next job
+        if self._sides_one_by_one():
+            return self.start_board(None)    # barcodes off: one side per Run
         self.station.run_once()
 
     def run_job(self, pid):
@@ -5309,16 +7040,19 @@ class QuickBuild(QMainWindow):
         self.station.stop()
 
     def _job_result(self, pid, res):
+        in_cycle = self._cycle_result(pid, res)
         _title, d = self._displays.get(pid, (None, None))
         tile = self._tiles.get(pid)
-        if d is not None:
+        # Vision Result's window is never shown: drawing each 20 MP result
+        # into its displays cost ~35 ms of every result for nobody
+        if d is not None and not getattr(self, "results_only", False):
             # every inspection is shown whole: a tile zoomed into once kept
             # that zoom, and every later part was shown cut off
             d.canvas.fit_mode = True
             # With many checks the OK tags buried the NG one the operator is
             # looking for (41 "OK" round two "NG"): then only failures are
             # labelled. Every outline stays, blue or red.
-            d.canvas.tags_only_failures = len(res.get("tools", [])) > RUN_VIEW_ALL_TAGS
+            d.canvas.tags_only_failures = self._tags_only_failures(len(res.get("tools", [])))
             d.set_records(records_for(res))
             d.set_spaces(spaces_for(res))
         ok = res["verdict"] == "PASS"
@@ -5338,7 +7072,16 @@ class QuickBuild(QMainWindow):
                                             ("   failed: " + ", ".join(failed)) if failed else ""))
         if res.get("barcode_ng"):
             self.statusBar().showMessage(res["barcode_ng"], 15000)
-        if res.get("barcode") and self.station.barcode.last:
+            if not res.get("barcode") and self.station.camera_reads_code([pid]):
+                self.barcodeBar._say(res["barcode_ng"], "fail")
+        elif res.get("aborted") and not res.get("tools"):
+            # rejected because nothing was checked (no active checks): say why
+            self.statusBar().showMessage("%s: %s" % (self.job_name(pid), res["aborted"]), 15000)
+        lg = getattr(self.station, "logs", {}).get(pid)
+        if lg is not None and lg.problem():
+            # runs not reaching the results log are never kept quiet
+            self.statusBar().showMessage("%s: %s" % (self.job_name(pid), lg.problem()), 15000)
+        if res.get("barcode") and self.station.barcode.last and not in_cycle:
             code, verdict, folder = self.station.barcode.last
             self.barcodeBar.done(code, verdict, folder,
                                  "NG - Barcode not good" if res.get("barcode_ng") else None)
@@ -5354,10 +7097,16 @@ class QuickBuild(QMainWindow):
             ed.refresh()
         for te in self.tool_editors_for(pid):
             te.refresh()
+        if in_cycle:
+            self._cycle_advanced()
 
     def _job_error(self, pid, msg):
         """Shown on the job's own display, in amber: the job was not inspected,
         which is neither a pass nor a fail."""
+        if self.cycle is not None and self.cycle.failed(pid):
+            self.statusBar().showMessage("%s: no picture (%s) - press Capture to try again"
+                                         % (self.job_name(pid), msg), 10000)
+            QTimer.singleShot(0, self._show_cycle)
         self.statusBar().showMessage("%s: %s" % (self.job_name(pid), msg), 8000)
         tile = self._tiles.get(pid)
         if tile is not None:
@@ -5402,26 +7151,256 @@ class QuickBuild(QMainWindow):
             rules.save(self._settings(), cfg)
         self.station.barcode.configure(cfg)
         on = bool(cfg["enabled"])
+        if not on or not cfg.get("one_job_at_a_time", True):
+            # no board is taken one job at a time any more
+            self.cycle = self.last_cycle = None
+        self._show_cycle()
         self.barcodeBar.setVisible(on)
         self.barcodeBar.set_rule(cfg)
         if hasattr(self, "aBarcode"):
             self.aBarcode.setChecked(on)
+        # the scanner on its COM port, both modes (keyboard typing is not used)
         self.scanner.close()
-        if on and cfg["source"] == "serial" and cfg["port"]:
-            if self.scanner.open(cfg["port"], cfg["baud"]):
-                self.statusBar().showMessage("Scanner on %s" % cfg["port"], 5000)
-        app = QApplication.instance()
-        if on and cfg["source"] == "keyboard":
-            if getattr(self, "_scan_keys", None) is None:
-                self._scan_keys = _ScanKeys(self)
-                app.installEventFilter(self._scan_keys)
-        elif getattr(self, "_scan_keys", None) is not None:
-            app.removeEventFilter(self._scan_keys)
+        self._apply_auto_scanner(cfg if on else None)
+        if getattr(self, "_scan_keys", None) is not None:
+            QApplication.instance().removeEventFilter(self._scan_keys)
             self._scan_keys = None
-        if on:
+        if on and not self._cycle_open() and self.autoScanner.held_code() is None:
             self.barcodeBar.waiting()
-            QTimer.singleShot(0, self.barcodeBar.field.setFocus)
+        self._arm_auto_scanner()
         return cfg
+
+    # ------------------------------------------------------------ auto reader
+    _AUTO_KEYS = ("mode", "auto_port", "auto_baud", "auto_parity", "auto_read_ms",
+                  "auto_gap_ms", "auto_on", "auto_off", "auto_noread")
+
+    def _apply_auto_scanner(self, cfg):
+        """The scanner's thread on its COM port, found by itself: Manual
+        listens, Auto triggers the reader too. None stops it. Restarted only
+        when its own settings change."""
+        if not cfg:
+            self._auto_key = None
+            self.autoScanner.stop()
+            return
+        key = tuple(str(cfg.get(k)) for k in self._AUTO_KEYS)
+        if key == self._auto_key and self.autoScanner.reader is not None:
+            self.autoScanner.reader.cfg.update(cfg)
+            return
+        self._auto_key = key
+        light = self.station.light
+
+        def skip():
+            # the light's port, whether or not the light is switched on in
+            # Settings, asked at every search: the scanner starts before the
+            # light's settings are read
+            port = (getattr(light, "cfg", None) or {}).get("port")
+            return [port] if port else []
+        self.autoScanner.start(cfg, skip_ports=skip)
+
+    def _auto_ready(self):
+        """The station waits for the next board: barcodes checked, nothing
+        running, no board open, no code waiting for Run."""
+        st = self.station
+        g = st.barcode
+        if not g.enabled or st.running or st.continuous or st.camera_reads_code():
+            return False
+        if self._cycle_open() or g.pending is not None:
+            return False
+        from vision_station.core import barcode as rules
+        if rules.on_button(g.cfg) and time.monotonic() >= self._scan_until:
+            return False                    # read only after Scan is pressed
+        return not getattr(self, "_closing", False)
+
+    def _arm_auto_scanner(self):
+        """Every 300 ms: the reader armed only while a board is wanted, and
+        the loop strip under the barcode bar brought up to date."""
+        if self._scan_until and time.monotonic() >= self._scan_until:
+            # Scan pressed, no valid code within its time
+            self._scan_until = 0.0
+            if not self._cycle_open():
+                self.barcodeBar._say("No code read - check the label is under the scanner "
+                                     "and press Scan again", "warn")
+                self.statusBar().showMessage("Scan: no barcode read", 6000)
+        if self.autoScanner.reader is not None:
+            self.autoScanner.arm(self._auto_ready())
+        if self.barcodeBar.isVisible():
+            self.barcodeBar.show_loop(self.scan_loop())
+
+    def scan_loop(self):
+        """Where the board loop is -- the same words in Vision Station's
+        barcode bar and the result app:
+
+            Read code -> Take jobs -> Result -> Next board
+
+        stage: off | camera | finding | error | wait | held | board | busy
+        step: the index in that loop (-1 none); can_read_again: the code
+        under the scanner was taken already and Read again would take it."""
+        from vision_station.core import barcode as rules
+        st, g = self.station, self.station.barcode
+        auto = rules.is_auto(g.cfg)
+        held = self.autoScanner.held_code()
+        out = {"stage": "off", "step": -1, "text": "", "held": held, "auto": auto,
+               "can_read_again": False}
+        if not g.enabled:
+            return out
+        if st.camera_reads_code():
+            return dict(out, stage="camera", text="the camera reads each part's code")
+        c = self.cycle
+        if c is not None and not c.done:
+            cur = c.current()
+            if c.busy or st.running:
+                how = "inspecting %s" % (self.job_name(c.capturing) if c.capturing else "")
+            elif cur is not None:
+                src = st.sources.get(cur["pid"])
+                how = ("waiting for %s's picture in its folder" % cur["name"]
+                       if src is not None and src.waiting() else
+                       "place it for %s, then Capture" % cur["name"])
+            else:
+                how = ""
+            return dict(out, stage="board", step=1, text="board %s: %d of %d taken - %s"
+                        % (c.code, c.taken, c.total, how.strip()))
+        if st.running or st.continuous:
+            return dict(out, stage="busy", step=2, text="inspecting")
+        sstate, stext = self.autoScanner.state
+        button = rules.on_button(g.cfg)
+        out["button"] = button
+        if sstate in ("finding", "error"):
+            return dict(out, stage=sstate, step=0,
+                        text="scanner: %s" % stext + ("..." if sstate == "finding" else ""))
+        if g.pending is not None:
+            return dict(out, stage="busy", step=1, text="%s ready - press Run" % g.pending)
+        last = self.last_cycle.code if self.last_cycle is not None else \
+            (g.last[0] if g.last else None)
+        if button:
+            # nothing is read until Scan; Scan also takes the same board again
+            left = self._scan_until - time.monotonic()
+            if left > 0:
+                return dict(out, stage="scanning", step=0, can_scan=False,
+                            text="scanning - %d s left" % max(1, int(left + 0.99)))
+            return dict(out, stage="wait", step=0, can_scan=True,
+                        text="put the board under the scanner and press Scan (F6)%s"
+                        % (" (last: %s)" % last if last else ""))
+        if held and self._held_seen:
+            # the board that was just taken (or cancelled) is still under the reader
+            code = rules.pick_code(held, g.cfg)[0] or held
+            done = self.last_cycle is not None and self.last_cycle.code == code
+            return dict(out, stage="held", step=3, can_read_again=True, text=(
+                "%s is %s - take the board away%s, or Read again to %s"
+                % (code, "done" if done or not self._cycles_on() else "cancelled",
+                   "" if auto else " and scan the next one",
+                   "inspect it again" if done or not self._cycles_on() else "start it again")))
+        if auto:
+            text = "reading - put the next board under the scanner"
+        else:
+            text = "scan the next board's code"
+        if last:
+            text += " (last: %s)" % last
+        return dict(out, stage="wait", step=0, text=text)
+
+    def _auto_scanned(self, code):
+        """A code from the scanner's port (its thread). Manual: as scanned.
+        Auto: only while the station waits for a board. A code the station
+        answered is held: not taken again until the board leaves the
+        reader, another code is read, or Read again (one code, one board)."""
+        from vision_station.core import barcode as rules
+        cfg = self.station.barcode.cfg
+        auto = rules.is_auto(cfg)
+        # a label with two codes: the one the rule wants (a reader in
+        # multi-code mode sends both in one line)
+        pick, why = rules.pick_code(code, cfg)
+        if auto:
+            if not self._auto_ready():
+                return                      # read just as a board started: read again later
+            if pick is None:
+                # the other code on the label, or another part: not an NG --
+                # held, so the reader neither floods the bar nor beeps on
+                self.autoScanner.hold(code, board=False)
+                self.barcodeBar._say("Read %s - not this board's code (%s), reading again"
+                                     % (code, rules.describe(cfg)), "warn")
+                return
+            self.autoScanner.arm(False)
+            self._scan_until = 0.0          # Scan answered
+        outcome = self.barcode_scanned(pick if pick is not None else code, scanner=True)
+        if self._scan_outcome == "taken":
+            self.autoScanner.hold(code)
+            self._held_seen = False
+        elif self._scan_outcome == "refused":
+            self.autoScanner.hold(code, board=False)   # not beeped at again
+        return outcome
+
+    def _auto_held(self, code):
+        """A code the station took is read again (the board still under the
+        reader, a scanner repeating itself): nothing happens, and the strip
+        says why and offers Read again."""
+        self._held_seen = True
+        self._arm_auto_scanner()
+
+    def scan_now(self):
+        """Scan (Read the code: When Scan is pressed): the reader reads for
+        a few seconds. The code under it is taken even when it is the board
+        just inspected -- Scan is the operator asking for it."""
+        from vision_station.core import barcode as rules
+        g = self.station.barcode
+        if not rules.on_button(g.cfg):
+            return False
+        if self._cycle_open():
+            self.statusBar().showMessage("Board %s is not finished - Scan reads the next "
+                                         "board once it is" % self.cycle.code, 6000)
+            return False
+        if self.station.running or self.station.continuous:
+            self.statusBar().showMessage("Still inspecting - press Scan when it is done", 4000)
+            return False
+        if self.autoScanner.state[0] in ("finding", "error"):
+            self.statusBar().showMessage(self.autoScanner.describe() or "No scanner", 8000)
+            return False
+        self.autoScanner.release()
+        self._held_seen = False
+        self._scan_until = time.monotonic() + max(2, int(g.cfg.get("auto_scan_s") or 10))
+        self.barcodeBar._say("Scanning...", "idle")
+        self._arm_auto_scanner()
+        return True
+
+    def read_again(self):
+        """Read again: the code under the scanner is taken once more -- the
+        same board after its result was deleted, or a cancelled board."""
+        if self._cycle_open() or self.station.running:
+            return False
+        held = self.autoScanner.held_code()
+        self.autoScanner.release()
+        self._held_seen = False
+        from vision_station.core import barcode as rules
+        auto = rules.is_auto(self.station.barcode.cfg)
+        self.barcodeBar.waiting("%s - reading again" % held if held and auto else
+                                "Scan the board again" if not auto else "Reading again")
+        self.statusBar().showMessage(
+            "Read again: the next read of %s is taken as a new board" % (held or "the code"),
+            6000)
+        self._arm_auto_scanner()
+        return True
+
+    def _auto_state(self, state, text):
+        msg = self.autoScanner.describe()
+        if msg:
+            self.statusBar().showMessage(msg, 8000 if state != "error" else 15000)
+        dlg = getattr(self, "_barcode_dialog", None)
+        for form in (getattr(dlg, "form", None),
+                     getattr(getattr(getattr(self, "_settings_dialog", None), "barcodePage",
+                                     None), "form", None)):
+            if form is not None:
+                try:
+                    form.show_auto_state(msg)
+                except RuntimeError:        # its window is gone
+                    pass
+
+    def _auto_found(self, found):
+        """Remembered so the next start tries it first."""
+        from vision_station.core import barcode as rules
+        qs = self._settings()
+        cfg = rules.load(qs)
+        if list(cfg.get("auto_found") or []) != list(found):
+            cfg["auto_found"] = list(found)
+            rules.save(qs, cfg)
+            self.station.barcode.cfg["auto_found"] = list(found)
 
     def barcode_settings(self):
         from vision_station.core import barcode as rules
@@ -5430,25 +7409,66 @@ class QuickBuild(QMainWindow):
         qs = self._settings()
         dlg = BarcodeDialog(self, rules.load(qs), self.apply_barcode,
                             load_result_settings(qs).get("folder", ""))
+        dlg.form.show_auto_state(self.autoScanner.describe())
         dlg.show()
         self._barcode_dialog = dlg
         if hasattr(self, "aBarcode"):
             self.aBarcode.setChecked(self.station.barcode.enabled)   # the dialog decides
         return dlg
 
-    def barcode_scanned(self, raw):
-        """A code from the bar, the keyboard scanner or the serial one."""
+    def barcode_scanned(self, raw, scanner=False):
+        """A code from the bar or the scanner's port. self._scan_outcome says
+        what became of it: taken | refused (the rule) | busy (a board is
+        open) | off."""
+        self._scan_outcome = "off"
         gate = self.station.barcode
         if not gate.enabled:
             return False
+        if self.station.camera_reads_code():
+            from vision_station.core import barcode as rules
+            self.statusBar().showMessage(
+                "Barcode %s not used: the camera reads the part's code for this "
+                "application" % rules.clean(raw), 8000)
+            return False
+        from vision_station.core import barcode as rules
+        if self._cycle_open():
+            # this board is not finished: its next job waits, not a new board
+            self._scan_outcome = "busy"
+            c = self.cycle
+            code = rules.clean(raw)
+            if code == c.code:
+                return False                 # the open board's own code again: nothing to say
+            cur = c.current()
+            why = "board %s is not finished - %d of %d pictures taken%s" % (
+                c.code, c.taken, c.total, (", %s next" % cur["name"]) if cur else "")
+            self.barcodeBar.refused(code, why)
+            if self._busy_refused != code:
+                # once per code: a scanner sending it over and over does not
+                # beep on and on
+                self._busy_refused = code
+                QApplication.beep()
+            self.statusBar().showMessage("Barcode %s not taken: %s" % (code, why), 8000)
+            return False
+        self._busy_refused = None
         ok, code, why = gate.scan(raw)
         if not ok:
+            self._scan_outcome = "refused"
             self.barcodeBar.refused(code, why)
             QApplication.beep()
             self.statusBar().showMessage("Wrong barcode %s: %s" % (code, why), 8000)
             return False
+        self._scan_outcome = "taken"
+        if not scanner:
+            # typed or sent by the result app: the scanner's own code is not
+            # held against the next board
+            self.autoScanner.release()
+            self._held_seen = False
         busy = self.station.running
-        auto = gate.cfg.get("auto_run", True)
+        # a fixed reader reads only when a board is wanted: its code starts it
+        auto = gate.cfg.get("auto_run", True) or rules.is_auto(gate.cfg)
+        if self._cycles_on():
+            gate.take()                      # the board's cycle carries its code
+            return self.start_board(code, auto)
         self.barcodeBar.accepted(code, running=auto)
         self.statusBar().showMessage("Barcode %s accepted%s" % (
             code, " - inspecting" if auto and not busy else
@@ -5456,6 +7476,270 @@ class QuickBuild(QMainWindow):
         if auto and not busy:
             self.run_once()
         return True
+
+    # ------------------------------------------------------------ board cycle
+    def _cycles_on(self):
+        """A scan starts a board taken one job at a time: barcodes checked,
+        'One job at a time' on, not a continuous run."""
+        gate = self.station.barcode
+        return (gate.enabled and bool(gate.cfg.get("one_job_at_a_time", True))
+                and bool(self.station.jobs) and not self.station.continuous
+                and not self.station.camera_reads_code())
+
+    def _sides_one_by_one(self):
+        """Barcodes off, 'One job at a time' on, and two or more jobs taken
+        by the same camera: Run takes one job's picture and the next Run the
+        next job's. One camera with a job per side cannot take the front and
+        the back at once. Jobs with pictures of their own (files, job
+        folders, a camera each) are still inspected together by one Run."""
+        gate = self.station.barcode
+        if (gate.enabled or not gate.cfg.get("one_job_at_a_time", True)
+                or self.station.continuous or self.station.camera_reads_code()):
+            return False
+        cams = collections.Counter(
+            int(getattr(src, "camera_index", 0)) for src in self.station.sources.values()
+            if src.uses_camera())
+        return any(n > 1 for n in cams.values())
+
+    def _cycle_open(self):
+        return self.cycle is not None and not self.cycle.done
+
+    def start_board(self, code, capture=True):
+        """A valid scan: the board's cycle over every job, in the jobs' order.
+        capture: job 1's picture is taken at once (Inspect as soon as a valid
+        code is scanned); else it waits for Capture. code None: barcodes are
+        off and Run started it (_sides_one_by_one)."""
+        from vision_station.core.board_cycle import BoardCycle
+        self.cycle = BoardCycle(code, self.station.jobs)
+        # the last board's verdicts off the tiles: nothing on screen is
+        # mistaken for this board's
+        for tile in self._tiles.values():
+            tile.show_verdict("idle", "WAITING", "Board %s" % self.cycle.label)
+        n = self.cycle.total
+        if code is not None:
+            self.barcodeBar.accepted(code, running=capture)
+            self.barcodeBar._say("%s  -  %d job%s to take" % (code, n, "" if n == 1 else "s"),
+                                 "pass")
+        self.statusBar().showMessage("Board %s: %d job%s, one picture each" % (
+            self.cycle.label, n, "" if n == 1 else "s"), 6000)
+        self._show_cycle()
+        first = self.station.sources.get(self.cycle.current()["pid"]) if n else None
+        if first is not None and first.waiting():
+            return True                      # taken when its picture lands (_watch_job_folder)
+        if capture and not self.station.running:
+            self.capture_next()
+        return True
+
+    def capture_next(self):
+        """Capture / F5: the picture for the job the board is on, inspected
+        before the next job can be taken."""
+        c = self.cycle
+        if c is None or c.done:
+            return False
+        if self.station.running or c.busy:
+            self.statusBar().showMessage("Still inspecting - wait for this job's result", 3000)
+            return False
+        pid = c.begin()
+        if pid is None:
+            return False
+        self._show_cycle()
+        started = self.station.run_once([pid], code=c.code)
+        if not started:
+            c.cancel_capture()
+        self._show_cycle()
+        return started
+
+    def _watch_job_folder(self):
+        """The board waits for a job whose pictures come from a job folder
+        (Image Source > Folder, deleted once taken): the picture landing there
+        is the Capture press. A picture that already failed once is not
+        retried until another one arrives."""
+        c = self.cycle
+        if c is None or c.done or c.busy or self.station.running:
+            return
+        cur = c.current()
+        src = self.station.sources.get(cur["pid"]) if cur else None
+        if src is None or src.mode != "folder" or not src.consume or src.camera_feed:
+            return
+        files = oldest_images(src._abs(src.folder))
+        if not files:
+            return
+        try:
+            stamp = os.path.getmtime(files[0])   # a camera may reuse one file name
+        except OSError:
+            return
+        key = (c.code, cur["pid"], files[0], stamp)
+        if key == self._folder_tried:
+            return
+        self._folder_tried = key
+        self.capture_next()
+
+    def _cycle_result(self, pid, res):
+        """True when this result is the board's picture for the job being
+        captured -- and only then is it counted toward the board."""
+        c = self.cycle
+        if c is None or not c.busy or res.get("barcode") != c.code:
+            return False
+        return c.accept(pid, res, res.get("saved_paths"))
+
+    def _cycle_advanced(self):
+        c = self.cycle
+        if c is None:
+            return
+        if c.done:
+            self._finish_board()
+        else:
+            nxt = c.current()
+            src = self.station.sources.get(nxt["pid"])
+            how = ("waiting for its picture in %s" % src.folder
+                   if src is not None and src.mode == "folder" and src.consume
+                   and not src.camera_feed
+                   else "place it for %s and press Capture" % nxt["name"])
+            self.statusBar().showMessage("Board %s: %d of %d taken - %s%s" % (
+                c.code, c.taken, c.total, ("%s " % nxt["name"]) if "waiting" in how else "",
+                how), 10000)
+        self._show_cycle()
+
+    def _show_cycle(self):
+        c = self.cycle or self.last_cycle
+        if c is None or (not self.station.barcode.enabled and c.code is not None):
+            self.boardPanel.hide()
+        else:
+            self.boardPanel.show_cycle(c, busy=self.station.running)
+        self._refresh_banner()
+
+    def undo_last_job(self):
+        """The board was placed the wrong way for the last job: its picture
+        and result are deleted, the earlier jobs kept, and that job is taken
+        again."""
+        c = self.cycle
+        if c is None or self.station.running:
+            return False
+        back = c.undo()
+        if back is None:
+            return False
+        pid, res, _saved = back
+        self.station.discard(pid, res)
+        tile = self._tiles.get(pid)
+        if tile is not None:
+            tile.show_verdict("idle", "UNDONE", "Board %s - take this job again" % c.code)
+        self._refresh_counts()
+        self._refresh_queue()
+        self._refresh_banner()
+        self.statusBar().showMessage("%s taken back - its picture and result are deleted. "
+                                     "Place the board for %s and press Capture" %
+                                     (self.job_name(pid), self.job_name(pid)), 10000)
+        self._show_cycle()
+        return True
+
+    def cancel_board(self, ask=True):
+        c = self.cycle
+        if c is None or c.done or c.busy:
+            return False
+        if ask and QMessageBox.question(
+                self, "Cancel board", "Stop board %s now?\n\n%d of %d pictures were "
+                "taken; they are kept, but no XML is written for this board and the next "
+                "barcode can be scanned." % (c.code, c.taken, c.total),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        self.cycle, self.last_cycle = None, None
+        self.boardPanel.cancelled(c.label)
+        if c.code is None:                   # started by Run: no code to hold
+            return True
+        # its code stays held: a board left under the reader does not start
+        # again by itself -- Read again starts it
+        self.barcodeBar.waiting("Board %s cancelled - take it away for the next board, or "
+                                "Read again to start it again" % c.code)
+        self._held_seen = self.autoScanner.held_code() is not None
+        self._arm_auto_scanner()
+        return True
+
+    def _finish_board(self):
+        """Every job of the board inspected: its verdict, its XML, and the
+        barcode bar ready for the next board."""
+        c = self.cycle
+        verdict = c.verdict()
+        self.last_cycle, self.cycle = c, None
+        if c.code is None:
+            # barcodes off: no serial for an XML, nothing to scan next
+            self.statusBar().showMessage("Board %s - press Run for the next board" % (
+                "ACCEPT" if verdict == "PASS" else "REJECT"), 10000)
+            return
+        folder = self.station.barcode.last[2] if self.station.barcode.last else ""
+        bad = any(r.get("barcode_ng") for r in c.results.values())
+        self.barcodeBar.done(c.code, verdict, folder, "NG - Barcode not good" if bad else None)
+        self.statusBar().showMessage("Board %s %s - scan the next board" % (
+            c.code, "ACCEPT" if verdict == "PASS" else "REJECT"), 10000)
+        self._write_xml(c, verdict)
+
+    # ------------------------------------------------------------ XML
+    def _load_xml(self):
+        from vision_station.core import xml_report
+        try:
+            self.xml_cfg = xml_report.load(self._settings())
+        except Exception as e:
+            print("[settings] XML settings not loaded: %s" % e)
+            self.xml_cfg = dict(xml_report.DEFAULTS)
+        self._purge_xml()
+
+    def apply_xml(self, cfg, save=True):
+        """Settings > XML."""
+        from vision_station.core import xml_report
+        cfg = dict(xml_report.DEFAULTS, **(cfg or {}))
+        cfg["keep_days"] = max(xml_report.MIN_KEEP_DAYS, int(cfg.get("keep_days") or 0))
+        if save:
+            xml_report.save(self._settings(), cfg)
+        self.xml_cfg = cfg
+        self._purge_xml()
+        return cfg
+
+    def _purge_xml(self):
+        """XML files older than the archive's keep time are deleted -- on
+        start, after every board, and every six hours for a PC left running."""
+        from vision_station.core import xml_report
+        cfg = getattr(self, "xml_cfg", None) or {}
+        try:
+            n = xml_report.purge(cfg.get("archive_folder"), cfg.get("keep_days"))
+            if n:
+                print("[xml] %d archived file(s) older than %s days deleted"
+                      % (n, cfg.get("keep_days")))
+        except Exception as e:
+            print("[xml] archive not cleaned: %s" % e)
+        if getattr(self, "_xml_timer", None) is None:
+            self._xml_timer = QTimer(self)
+            self._xml_timer.setInterval(6 * 3600 * 1000)
+            self._xml_timer.timeout.connect(self._purge_xml)
+            self._xml_timer.start()
+
+    def _write_xml(self, cycle, verdict):
+        """The board's XML in the pickup and archive folders (Settings > XML)."""
+        from vision_station.core import xml_report
+        cfg = getattr(self, "xml_cfg", None) or {}
+        self.last_xml = []
+        # what became of this board's XML, for the result app's flow strip:
+        # state "written" | "failed" | "off"
+        self.xml_status = {"code": cycle.code, "state": "off", "paths": [], "error": ""}
+        if not cfg.get("enabled"):
+            return []
+        app = next((a["name"] for a in self.station.applications()
+                    if a["id"] == self.station.app_id), self.station.app_id or "")
+        try:
+            paths, errors = xml_report.write(cfg, cycle.code, verdict, cycle.summary(), app)
+        except Exception as e:                 # never stops the line
+            paths, errors = [], [str(e)]
+        if errors:
+            # paths and errors both: a broken layout, written in the built-in one
+            self.statusBar().showMessage("XML %s: %s" % ("written, but" if paths else "not written",
+                                                         "; ".join(errors)), 15000)
+            print("[xml] %s" % "; ".join(errors))
+        elif paths:
+            self.statusBar().showMessage("Board %s %s - XML written" % (
+                cycle.code, "ACCEPT" if verdict == "PASS" else "REJECT"), 8000)
+        self._purge_xml()
+        self.last_xml = paths
+        self.xml_status = {"code": cycle.code, "state": "written" if paths else "failed",
+                           "paths": list(paths), "error": "; ".join(errors or [])}
+        return paths
 
     def _barcode_needed(self):
         if self.station.continuous:
@@ -5466,9 +7750,18 @@ class QuickBuild(QMainWindow):
                                          "on (Settings > Barcode)", 6000)
 
     def _run_finished(self):
+        c = self.cycle
+        if c is not None and c.busy:
+            # the run ended with no result for the job (an inspection error):
+            # the same job waits for its picture again
+            c.cancel_capture()
+        if c is not None:
+            self._show_cycle()
         gate = self.station.barcode
-        if gate.enabled and gate.pending and gate.cfg.get("auto_run", True):
+        if gate.enabled and gate.pending and gate.cfg.get("auto_run", True)                 and not getattr(self.station, "_no_picture", False):
             # a code scanned during the last inspection: its part is next
+            # (not the code of a run whose camera gave no picture: that is
+            # retried by the operator, not over and over by itself)
             QTimer.singleShot(0, self.run_once)
         if not self.station.continuous:
             self.aRunCont.setChecked(False)
@@ -5542,6 +7835,13 @@ class QuickBuild(QMainWindow):
     def _show_newest_record(self):
         """Until a row is chosen, the queue's display shows the latest run -- it
         used to stay blank. An emptied queue empties it too."""
+        # Off screen (Vision Result's window, or the queue's page not open):
+        # drawn when it is shown -- each result decoded, enlarged to 20 MP
+        # and drew a picture nobody could see (~25 ms a result)
+        if getattr(self, "results_only", False) or not self.queueDisplay.isVisible():
+            self._queue_stale = True
+            return
+        self._queue_stale = False
         if not getattr(self, "_queue_rows", None):
             self.queueDisplay.set_records({})
             return
@@ -5549,18 +7849,46 @@ class QuickBuild(QMainWindow):
             return
         self._show_queue_entry(self._queue_rows[0])
 
+    def eventFilter(self, obj, ev):
+        if (ev.type() == QEvent.Show and obj is getattr(self, "queueDisplay", None)
+                and getattr(self, "_queue_stale", False)):
+            QTimer.singleShot(0, self._show_newest_record)
+        return super().eventFilter(obj, ev)
+
     def _show_queue_entry(self, e):
         """A queue entry's preview, with its results drawn where they were
         found: the preview is enlarged back to the frame's size (nearest
         pixel, a few ms) so the results' full-frame coordinates fit it."""
         if not e.get("jpg"):
             return
-        img = cv2.imdecode(np.frombuffer(e["jpg"], np.uint8), cv2.IMREAD_COLOR)
+        from vision_station.ui.canvas import SYNC_PIXELS
         size = e.get("size")
+        if size and size[0] * size[1] > SYNC_PIXELS:
+            # a 20 MP frame: decoded and enlarged on the preview threads
+            # (tens of ms on the window's thread for every row and result)
+            from vision_station.ui import previews
+            pc = previews.cache()
+            if not getattr(self, "_queue_hooked", False):
+                pc.decoded.connect(self._queue_decoded)
+                self._queue_hooked = True
+            self._queue_wanted = ("queue/%d" % id(e), e)
+            pc.decode(self._queue_wanted[0], e["jpg"], tuple(size))
+            return
+        img = cv2.imdecode(np.frombuffer(e["jpg"], np.uint8), cv2.IMREAD_COLOR)
         if img is not None and size and (img.shape[1], img.shape[0]) != tuple(size):
             img = cv2.resize(img, tuple(size), interpolation=cv2.INTER_NEAREST)
+        self._queue_show(e, img)
+
+    def _queue_decoded(self, key, img):
+        want = getattr(self, "_queue_wanted", None)
+        if want is None or want[0] != key:
+            return                           # an older row: a newer one was chosen
+        self._queue_wanted = None
+        self._queue_show(want[1], img)
+
+    def _queue_show(self, e, img):
         self.queueDisplay.canvas.fit_mode = True
-        self.queueDisplay.canvas.tags_only_failures = len(e["tools"]) > RUN_VIEW_ALL_TAGS
+        self.queueDisplay.canvas.tags_only_failures = self._tags_only_failures(len(e["tools"]))
         self.queueDisplay.set_records({"Record": (img, e["tools"])})
 
     def _queue_selected(self):
@@ -5573,6 +7901,8 @@ class QuickBuild(QMainWindow):
         self.station.counts = {"accept": 0, "reject": 0}
         self.station.history.clear()
         self.station.failures.clear()
+        if getattr(self, "inspect_model", None) is not None:
+            self.inspect_model.reset()           # the Inspect view's shift strip too
         self._refresh_counts()
         self._refresh_queue()
         self._refresh_banner()
@@ -5587,8 +7917,10 @@ class QuickBuild(QMainWindow):
         m = QMenu(self)
         if pid:
             m.addAction("Open Job Editor", lambda: self.open_job_editor(pid))
+            m.addAction(icons.icon("rename"), "Rename...   (F2)", lambda: self.rename_job(pid))
+            m.addAction(icons.icon("exposure"), "Picture settings...",
+                        lambda: self._picture_settings(pid))
             if self.station.is_job_app():
-                m.addAction("Rename...", lambda: self.rename_job(pid))
                 m.addAction("Remove...", lambda: self.remove_job(pid))
             m.addSeparator()
             from vision_station.core import advanced
@@ -5599,11 +7931,19 @@ class QuickBuild(QMainWindow):
                                 "Model teaching run...", lambda: self.teaching_run([pid]))
                 a.setEnabled(not self.station.running)
             if trained:
+                src = self.station.sources.get(pid)
+                a = m.addAction("Live test on camera...", lambda: self.live_test(pid))
+                a.setEnabled(not self.station.running and src is not None
+                             and src.uses_camera())
                 m.addAction("Remove advanced model...", lambda: self.remove_advanced(pid))
             m.addSeparator()
-        a = m.addAction("Add Job...", self.add_job)
+        a = m.addAction(icons.icon("add"), "Add Job...   (Ctrl+J)", self.add_job)
         a.setEnabled(self.station.is_job_app())
         m.exec(self.jobs.viewport().mapToGlobal(pos))
+
+    def _picture_settings(self, pid):
+        ed = self.open_job_editor(pid)
+        return ed.picture_settings() if ed is not None else None
 
     @staticmethod
     def _starter_tools(img):
@@ -5616,13 +7956,15 @@ class QuickBuild(QMainWindow):
 
     def _ask_image(self, title):
         path, _ = QFileDialog.getOpenFileName(self, title, "",
-                                              "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                                              "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
         return path or None
 
     def _read_reference(self, image_path, title):
         """The reference image, or None -- having said why when a file was
         chosen but cannot be read. It used to stop without a word."""
         img = imio.imread(image_path) if image_path else None
+        # the light level a camera picture was saved at (None: unknown)
+        self._ref_light = imio.read_info(image_path).get("light_level") if image_path else None
         if img is None and image_path:
             QMessageBox.warning(self, title, "Could not read %s as an image." %
                                 os.path.basename(image_path))
@@ -5638,9 +7980,10 @@ class QuickBuild(QMainWindow):
 
     def advanced_model_size(self):
         """Settings > General > AI model size: small (default), medium, large."""
-        from vision_station.core.advanced import SIZES
+        from vision_station.core.advanced import FORGE_SIZES
         v = str(self._settings().value("advanced_training/model", "small") or "small")
-        return v if v in SIZES else "small"
+        v = v.replace("26-", "")          # the YOLO26 sizes of before: the same size now
+        return v if v in FORGE_SIZES else "small"
 
     def set_advanced_model_size(self, size):
         self._settings().setValue("advanced_training/model", size)
@@ -5751,11 +8094,17 @@ class QuickBuild(QMainWindow):
                 if img is None:
                     raise RuntimeError(src.last_error or "the camera gave no picture")
                 return img
-        cam = src is not None and src.mode == "camera"
+        cam = src is not None and src.uses_camera()
         kw = dict(session_kw or {})
         kw.setdefault("model_size", self.advanced_model_size())
+        # a camera job is taught in rounds: the board placed and tilted by
+        # hand between them, each round's pictures one per light level
+        kw.setdefault("rounds", cam)
+        if cam:
+            self.station.ensure_light_level(pid, grab)
         sess = advanced.Session(p, grab, light=self.station.light if cam else None,
                                 light_level=p.spec.get("light_level"), pid=pid, **kw)
+        sess.live_test = cam
         self._adv_session = sess
         outcome = run_training(self, sess, self.job_name(pid))
         self._adv_session = None
@@ -5763,6 +8112,8 @@ class QuickBuild(QMainWindow):
             self.reload_job(pid)
             self.statusBar().showMessage("%s: advanced model trained and in use" %
                                          self.job_name(pid), 10000)
+            if getattr(sess, "want_live_test", False):
+                self.live_test(pid)
         else:
             self._adv_postponed.add(pid)
             self.statusBar().showMessage(
@@ -5770,6 +8121,33 @@ class QuickBuild(QMainWindow):
                     self.job_name(pid), "cancelled" if outcome == "cancelled" else "stopped"),
                 10000)
         return outcome
+
+    def live_test(self, pid):
+        """The job's camera picture inspected again and again, every check
+        found or missed with its AI confidence -- for tilting the board by
+        hand after a teaching run. Nothing saved or counted; the light is on
+        at the job's level while it is open."""
+        from vision_station.ui.live_test import LiveTestDialog
+        p = self.station.projects.get(pid)
+        src = self.station.sources.get(pid)
+        if p is None or src is None or not src.uses_camera() or self.station.running:
+            return None
+        light = self.station.light
+        self.station.ensure_light_level(pid)
+        light.use_job_level(pid, p.spec.get("light_level"))
+        light.hold("live test")
+        light.settle()
+
+        def inspect(img):
+            proj = self.station.projects.get(pid) or p
+            return proj.inspect(img, source="live_test", keep_images=True)
+        dlg = LiveTestDialog(self, self.job_name(pid), src.grab, inspect, records_for)
+        try:
+            dlg.start()
+            dlg.exec()
+        finally:
+            light.release("live test")
+        return dlg
 
     def remove_advanced(self, pid, confirm=True):
         """The job's advanced model and the good pictures it added, gone."""
@@ -5837,7 +8215,8 @@ class QuickBuild(QMainWindow):
         # out green or pink; balanced under the lit light: blue 171, green
         # 175, red 176 on a grey part, a true colour picture.
         job = {"stop": False, "done": False, "result": None, "image": None,
-               "error": None, "progress": None, "balance": None}
+               "error": None, "progress": None, "balance": None, "balance_note": "",
+               "candidates": []}
         tuned = lt.enabled and lt.ctl is not None or (lt.enabled and lt._connect())
         if tuned and self.hold_exposure(camera):
             t0 = time.time()                        # the camera takes the change
@@ -5850,27 +8229,61 @@ class QuickBuild(QMainWindow):
         else:                                      # the job's camera: one more handle
             bal_handle = open_camera(camera)
             cam_call = getattr(bal_handle, "call", None)
+        # 12-16: the camera's exposure is tried as well as the light, at the
+        # level the light found: full light still too dark, or the lowest
+        # level already burning out shiny parts, is then answered by the
+        # camera. A job keeps the exposure chosen (camera_exposure_ms) and
+        # every run of it takes its picture at it.
+        cam = handle if handle is not None else bal_handle
+        at = getattr(cam, "frame_at_exposure", None) if cam is not None else None
+        from vision_station.ui.settings_dialog import load_camera_settings as _lcs
+        _cs = _lcs(self._settings(), camera)
+        base_ms = (float(_cs.exposure_ms) if _cs is not None and not _cs.auto_exposure
+                   and _cs.exposure_ms else None)
+        exp = {"ms": None}
+        if callable(at) and base_ms and tuned:
+            def grab():                            # noqa: F811 -- at the exposure tried
+                img = at(exp["ms"], settle=3, timeout_s=6.0)
+                if img is None:
+                    raise RuntimeError(getattr(cam, "last_error", "") or
+                                       "the camera gave no picture")
+                return img
+
+            def set_exposure(ms):
+                exp["ms"] = float(ms)
+        else:
+            set_exposure = None
+
+        from vision_station.ui.settings_dialog import load_camera_settings
+        saved = load_camera_settings(self._settings(), camera)
+        kept_gains = (saved is not None and not saved.auto_white_balance
+                      and float(saved.balance_red or 0) > 0
+                      and float(saved.balance_blue or 0) > 0)
 
         def balance_first():
-            """White balanced once under the lit light, then held."""
+            """White balanced once under the lit light, then held -- only for
+            a camera with no colour gains kept yet. 12-16: balanced again at
+            every AI reference image, on whatever board was under the camera,
+            the camera's colour changed with each new job and the jobs taught
+            before no longer matched their pictures. Gains measured on a
+            white card (Settings > Camera > Reset camera color) are put back
+            on the camera instead."""
             if cam_call is None:
+                return
+            if kept_gains:
+                try:
+                    cam_call(lambda pc: pc is not None and pc.set_balance_ratios(
+                        float(saved.balance_red), float(saved.balance_blue)))
+                except Exception as e:
+                    print("[camera] kept colour gains not set: %s" % e)
                 return
             lt.hold("teach")
             try:
-                # a moderate level: a burnt-out picture cannot be balanced
-                lt.send_level(BALANCE_LEVEL)
-                lt.settle()
-                grab()                                 # frames from before the change
-                if not cam_call(lambda pc: pc.white_balance_once() if pc else False):
-                    return                             # no such camera: as it is
-                t0 = time.time()                       # Once ends by itself
-                while time.time() - t0 < 6:
-                    v = cam_call(lambda pc: str(pc.cam.BalanceWhiteAuto.GetValue())
-                                 if pc else "Off")
-                    if v != "Once":
-                        break
-                    time.sleep(0.2)
-                job["balance"] = "once"
+                ok, note = balance_under_light(lt, cam_call, grab)
+                if ok:
+                    job["balance"] = keep_colour_gains(self._settings(), camera, cam_call)
+                else:
+                    job["balance_note"] = " White balance unchanged. " + note
             finally:
                 lt.release("teach")
 
@@ -5881,12 +8294,31 @@ class QuickBuild(QMainWindow):
                 if tuned:
                     job["result"] = lt.tune(
                         grab, stop=lambda: job["stop"],
-                        progress=lambda i, n, row: job.__setitem__("progress", (i, n, row)))
+                        progress=lambda i, n, row: job.__setitem__("progress", (i, n, row)),
+                        set_exposure=set_exposure, base_ms=base_ms)
                 if not job["stop"]:
                     lt.hold("teach")              # the picture, at the level chosen
                     try:
                         lt.settle()
-                        job["image"] = grab()
+                        result = job["result"]
+                        tops = (light_tuning.top_settings(result, PICK_PICTURES)
+                                if result is not None else [])
+                        if len(tops) > 1:
+                            # 12-16: the best few, each taken again at its own
+                            # light and exposure, for the person to choose from
+                            cands = []
+                            for row in tops:
+                                if job["stop"]:
+                                    break
+                                lt.send_level(int(row["level"]))
+                                if set_exposure is not None:
+                                    set_exposure(row.get("exposure_ms") or base_ms)
+                                cands.append(dict(row, image=grab()))
+                            job["candidates"] = cands
+                            if cands:
+                                job["image"] = cands[0]["image"]
+                        else:
+                            job["image"] = grab()
                     finally:
                         lt.release("teach")
             except Exception as e:
@@ -5894,9 +8326,12 @@ class QuickBuild(QMainWindow):
             finally:
                 job["done"] = True
 
-        n = len(light_tuning.LEVELS) if tuned else 1
-        dlg = QProgressDialog(("Trying the light at %d levels; the AI looks at each picture..."
-                               % n) if tuned else "Taking the picture...", "Stop", 0, n + 1, self)
+        n = len(light_tuning.LEVELS) + light_tuning.FINE_TRIES if tuned else 1
+        if tuned and set_exposure is not None:
+            n += len(light_tuning.EXPOSURE_FACTORS)
+        dlg = QProgressDialog(("Trying the light and the camera's exposure, %d pictures; the AI "
+                               "looks at each..." % n) if tuned else "Taking the picture...",
+                              "Stop", 0, n + 1, self)
         dlg.setWindowTitle(title)
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
@@ -5915,13 +8350,19 @@ class QuickBuild(QMainWindow):
                         ai = ", the AI finds %d components" % row.get("parts_found", 0)
                     if row.get("text") is not None:
                         ai += " and reads %d characters" % int(row["text"])
-                    dlg.setLabelText("Light level %d: %.0f %% grey%s." % (
-                        row["level"], 100 * row["mean"], ai))
+                    dlg.setLabelText("Light level %d%s: %.0f %% grey%s." % (
+                        row["level"], (", exposure %g ms" % row["exposure_ms"])
+                        if row.get("exposure_ms") else "", 100 * row["mean"], ai))
                 QApplication.processEvents()
                 time.sleep(0.03)
         finally:
             dlg.setValue(n + 1)
             dlg.close()
+            if exp["ms"] is not None and cam is not None:
+                try:                               # the camera's own exposure back
+                    cam.update_settings(cam.base_settings)
+                except Exception as e:
+                    print("[camera] exposure not put back: %s" % e)
             if handle is not None:
                 handle.stop()
             if bal_handle is not None:
@@ -5933,6 +8374,34 @@ class QuickBuild(QMainWindow):
             self.statusBar().showMessage("Stopped - no picture taken", 8000)
             return None
         result = job["result"]
+        cands, job["candidates"] = job["candidates"], []
+        # 12-17: clearer colour -- the raw Bayer picture is flat (no colour
+        # matrix); each candidate is shown with its own levels and colour,
+        # and the one chosen becomes the job's (core/picture_colour.py)
+        from vision_station.core import picture_colour
+        vivid = self.vivid_pictures()
+        if vivid and len(cands) > 1:
+            for c in cands:
+                c["raw"] = c["image"]
+                c["image"] = picture_colour.apply(c["image"], picture_colour.measure(c["image"]))
+        raw = job["image"]
+        if len(cands) > 1:
+            pick = ReferencePickerDialog(self, title, cands)
+            ok = pick.exec() == QDialog.Accepted
+            chosen = pick.chosen() if ok else None
+            pick.deleteLater()
+            del cands                               # the others: never saved
+            if chosen is None:
+                self.statusBar().showMessage("No picture chosen - none taken", 8000)
+                return None
+            job["image"] = chosen.pop("image")
+            raw = chosen.pop("raw", job["image"])
+            if (int(chosen["level"]), chosen.get("exposure_ms")) !=                     (int(result["level"]), result.get("exposure_ms")):
+                result = dict(result, level=int(chosen["level"]), best=chosen,
+                              exposure_ms=chosen.get("exposure_ms") or result.get("exposure_ms"),
+                              chosen_by="person")
+            if lt.enabled:
+                lt.send_level(int(result["level"]))
         if result is not None:
             msg = light_tuning.describe(result) + " Every run of this job uses it."
             level = int(result["level"])
@@ -5942,8 +8411,70 @@ class QuickBuild(QMainWindow):
             level = None
         if job["balance"]:
             self._keep_balance(camera)
-        return {"image": job["image"], "level": level, "result": result, "message": msg,
+        colour = None
+        if vivid:
+            # the colour lift the AI reads this board best at, judged on the
+            # picture chosen; the measured default without the AI
+            colour, note = self._ai_colour(title, raw, judged=tuned)
+            job["image"] = picture_colour.apply(raw, colour)
+            msg += note
+        colour = picture_colour.clean(colour)
+        ms = result.get("exposure_ms") if result is not None else None
+        return {"image": job["image"], "level": level, "result": result,
+                "colour": colour,
+                "message": msg + job["balance_note"],
+                # None: the camera's own exposure
+                "exposure_ms": float(ms) if ms and base_ms and abs(ms - base_ms) > 1e-3
+                else None,
                 "mono": None}
+
+    def _ai_colour(self, title, raw, judged=True):
+        """(colour params, message) for the AI reference image's picture:
+        picture_colour.choose with the application's AI, on a thread of
+        its own, a progress window meanwhile."""
+        import threading
+        from PySide6.QtWidgets import QProgressDialog
+        from vision_station.core import light_tuning, picture_colour
+        if not judged:
+            return picture_colour.measure(raw), ""
+        box = {"done": False, "stop": False, "out": None}
+
+        def work():
+            try:
+                box["out"] = picture_colour.choose(raw, light_tuning.ai_stats,
+                                                   stop=lambda: box["stop"])
+            except Exception as e:
+                print("[colour] AI choice failed: %s" % e)
+            finally:
+                box["done"] = True
+        dlg = QProgressDialog("The AI compares the picture's colour settings...", "Skip", 0, 0,
+                              self)
+        dlg.setWindowTitle(title)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(300)
+        dlg.canceled.connect(lambda: box["done"] or box.__setitem__("stop", True))
+        threading.Thread(target=work, name="ai-colour", daemon=True).start()
+        try:
+            while not box["done"]:
+                QApplication.processEvents()
+                time.sleep(0.03)
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+        params, rows = box["out"] or (None, [])
+        if params is None:
+            return picture_colour.measure(raw), ""
+        best = next((r for r in rows if r["saturation"] == params["saturation"]), None)
+        if best is not None and best.get("score") is not None:
+            return params, " Colour x%.2f, the AI read the board best at it." % (
+                params["saturation"])
+        return params, ""
+
+    def vivid_pictures(self):
+        """Settings > Camera: the AI reference image sets clearer levels and
+        colour for the job's pictures (core/picture_colour.py). On unless
+        switched off."""
+        return str(self._settings().value("vivid_pictures", "true")).lower()             not in ("0", "false", "no")
 
     def _keep_balance(self, camera):
         """The white balance the AI reference image set, held: automatic
@@ -5976,14 +8507,21 @@ class QuickBuild(QMainWindow):
                                       "camera": 0}}
             if got.get("mono"):
                 extra["image_source"]["mono"] = got["mono"]
+            if got.get("colour"):
+                extra["image_source"]["colour"] = got["colour"]
             if got["level"] is not None:
                 extra["light_level"] = got["level"]
+            if got.get("exposure_ms"):
+                extra["camera_exposure_ms"] = float(got["exposure_ms"])
             self.statusBar().showMessage(got["message"], 15000)
             return got["image"], extra
         image_path = image_path or self._ask_image(
             "Picture of a GOOD part - every part is compared with it")
         img = self._read_reference(image_path, title)
-        return (img, {}) if img is not None else (None, None)
+        if img is None:
+            return None, None
+        lv = getattr(self, "_ref_light", None)
+        return img, ({"light_level": int(lv)} if lv is not None else {})
 
     def new_application(self, name=None, image_path=None, source=None):
         """A new application: a job folder with a first job made from a
@@ -6013,6 +8551,8 @@ class QuickBuild(QMainWindow):
 
     def add_job(self, name=None, image_path=None, source=None):
         from vision_station.core import job as jobmod
+        if self._locked_out():
+            return None
         if not self.station.is_job_app():
             QMessageBox.information(self, "Add job", "This application is a single model. "
                                     "Use File > New Application for a multi-job application.")
@@ -6023,40 +8563,191 @@ class QuickBuild(QMainWindow):
             name, ok = QInputDialog.getText(self, "Add job", "Job name:")
             if not ok or not name.strip():
                 return None
+        if not name.strip() or self._job_name_taken(name, "Add job"):
+            return None
         img, extra = self._first_picture("Add job", image_path, source)
         if img is None:
             return None
         j = jobmod.Job(self.station.app_folder())
         sid = j.unique_side_id(name)
-        j.add_side(sid, name.strip(), img, self._starter_tools(img))
-        extra = self._advanced_request(extra)
-        if extra:
-            write_recipe_keys(os.path.join(self.station.app_folder(), "sides", sid,
-                                           "project.json"), extra)
+        try:
+            j.add_side(sid, name.strip(), img, self._starter_tools(img))
+            extra = self._advanced_request(extra)
+            if extra:
+                write_recipe_keys(os.path.join(self.station.app_folder(), "sides", sid,
+                                               "project.json"), extra)
+        except OSError as e:
+            QMessageBox.warning(self, "Add job", "%s could not be added:\n%s" % (name.strip(), e))
+            return None
+        for dirty_pid in self.dirty:
+            self._clear_draft(dirty_pid)
         self.dirty.clear()
         self.open_application(self.station.app_id)
-        return "%s/%s" % (self.station.app_id, sid)
+        pid = "%s/%s" % (self.station.app_id, sid)
+        m = getattr(self, "inspect_model", None)
+        if m is not None:
+            # a job added again under a deleted one's folder name: a new picture
+            # address, or the Run View shows the deleted job's cached picture
+            m.bump(pid)
+        return pid
 
-    def rename_job(self, pid, name=None):
+    def jobs_popup(self, pos=None):
+        """Every job of the project in one popup: open, rename (pencil),
+        delete (bin), add (ui/jobs_popup.py)."""
+        if self._locked_out():
+            return None
+        from vision_station.ui.jobs_popup import JobsPopup
+        cur = None                     # the job in front, if any -- never asked
+        sub = self.mdi.activeSubWindow() if hasattr(self, "mdi") else None
+        if sub is not None and isinstance(sub.widget(), JobEditor):
+            cur = sub.widget().pid
+        elif getattr(self, "jobs", None) is not None and self.jobs.currentItem() is not None:
+            cur = self.jobs.currentItem().data(0, Qt.UserRole)
+        p = JobsPopup(self, current=cur)
+        self._jobs_popup = p
+        if pos is None:
+            bar = self.menuBar() if self.menuBar().isVisible() else self
+            pos = bar.mapToGlobal(QPoint(12, bar.height() if bar is not self else 60))
+        return p.show_at(pos)
+
+    def rename_job(self, pid=None, name=None):
+        """A job's name -- the folder and its results stay as they are.
+        pid None: the job in front, or the only one."""
         from vision_station.core import job as jobmod
+        if pid is None:
+            pid = self._job_in_front()
+        if not pid or self._locked_out():
+            return
         if name is None:
-            name, ok = QInputDialog.getText(self, "Rename job", "Name:", text=self.job_name(pid))
+            name, ok = QInputDialog.getText(self, "Rename job", "New name for this job:",
+                                            text=self.job_name(pid))
             if not ok or not name.strip():
                 return
+        if not name.strip() or ("/" in pid and self._job_name_taken(name, "Rename job", pid)):
+            return
+        if "/" not in pid:
+            # a single model: its name is in its recipe, and it is the
+            # project's name too
+            p = self.station.projects.get(pid)
+            if p is not None:
+                p.spec["name"] = name.strip()
+                write_recipe_keys(p.path, {"name": name.strip()})
+            self.rename_project(name.strip())
+            return self.rename_job_done(pid, name)
         jobmod.Job(self.station.app_folder()).rename_side(pid.split("/", 1)[1], name.strip())
+        return self.rename_job_done(pid, name)
+
+    def _job_in_front(self):
+        sub = self.mdi.activeSubWindow() if hasattr(self, "mdi") else None
+        w = sub.widget() if sub is not None else None
+        if isinstance(w, JobEditor):
+            return w.pid
+        it = self.jobs.currentItem() if hasattr(self, "jobs") else None
+        if it is not None:
+            return it.data(0, Qt.UserRole)
+        if len(self.station.jobs) == 1:
+            return self.station.jobs[0]["pid"]
+        if self.station.jobs:
+            names = [j["name"] for j in self.station.jobs]
+            pick, ok = QInputDialog.getItem(self, "Rename job", "Which job?", names, 0, False)
+            if ok:
+                return self.station.jobs[names.index(pick)]["pid"]
+        return None
+
+    def rename_project(self, name=None):
+        """The open project's name, as the window and Open project show it.
+        Its folder keeps its name: packages, results and the line refer to it."""
+        from vision_station.core import atomic
+        if not self.station.app_id or self._locked_out():
+            return
+        cur = next((a["name"] for a in self.station.applications()
+                    if a["id"] == self.station.app_id), self.station.app_id)
+        if name is None:
+            name, ok = QInputDialog.getText(self, "Rename project", "New name for this project:",
+                                            text=cur)
+            if not ok or not name.strip():
+                return
+        name = name.strip()
+        if self.station.is_job_app():
+            path = os.path.join(self.station.app_folder(), "job.json")
+            with open(path, encoding="utf-8") as f:
+                spec = json.load(f)
+            spec["name"] = name
+            atomic.write_json(path, spec)
+        else:
+            p = self.station.projects.get(self.station.app_id)
+            if p is not None and p.spec.get("name") != name:
+                p.spec["name"] = name
+                write_recipe_keys(p.path, {"name": name})
+        self.setWindowTitle("%s - Vision Station" % name)
+        if hasattr(self, "brandApp"):
+            self.brandApp.setText(name)
+            self._fit_command_bar()          # a longer name may not fit
+        self.statusBar().showMessage("Project renamed to %s" % name, 5000)
+
+    def rename_job_done(self, pid, name):
         for j in self.station.jobs:
             if j["pid"] == pid:
                 j["name"] = name.strip()
         self._refresh_jobs()
         self._build_displays()
+        for other in list(self._job_editors.values()):
+            other._fill_job_pick()               # every open editor's Job dropdown names it
+        ed = self._job_editors.get(pid)
+        if ed is not None:
+            ed.refresh()                         # its title names the job
+        if getattr(self, "inspect_model", None) is not None:
+            try:
+                self._refresh_banner()           # the Run View's panels name it too
+            except Exception as e:
+                print("[jobs] Run View not renamed: %s" % e)
+        self.statusBar().showMessage("Job renamed to %s" % name.strip(), 5000)
+
+    def _job_name_taken(self, name, title, pid=None):
+        """Another job of the project already has this name (any letter case):
+        said, and True. Two jobs of one name could not be told apart in the
+        Run View, the XML or Vision Result."""
+        key = name.strip().casefold()
+        other = next((j for j in self.station.jobs
+                      if j["pid"] != pid and j["name"].strip().casefold() == key), None)
+        if other is None:
+            return False
+        QMessageBox.information(self, title, "This project already has a job called %s.\n"
+                                "Choose another name." % other["name"])
+        return True
 
     def remove_job(self, pid, confirm=True):
+        """Every question first, then the folder moved to removed/, then the
+        project read again. 12-18: the unsaved-edits and unfinished-board
+        questions came after the folder had moved, and Cancel left the window
+        listing a job that was gone; the right-click menu removed the last
+        job; a folder still being read by the engine was left half deleted."""
         from vision_station.core import job as jobmod
+        if self._locked_out() or pid not in self.station.projects or "/" not in pid \
+                or not self.station.is_job_app():
+            return False
+        name = self.job_name(pid)
+        if len(self.station.jobs) <= 1:
+            QMessageBox.information(self, "Remove job", "%s is the only job of this project. "
+                                    "A project keeps at least one job." % name)
+            return False
         if confirm and QMessageBox.question(
                 self, "Remove job", "Remove %s from the application?\n\nIts folder is kept "
-                "under removed/ and can be moved back." % self.job_name(pid)) != QMessageBox.Yes:
+                "under removed/ and can be moved back." % name) != QMessageBox.Yes:
             return False
+        if self._cycle_open() and QMessageBox.question(
+                self, "Remove job", "Board %s is not finished (%d of %d pictures taken). "
+                "Remove %s and drop the board?" % (self.cycle.code, self.cycle.taken,
+                                                   self.cycle.total, name),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        # this job's own unsaved edits go with it; the others are asked about
+        mine = pid in self.dirty
         self.dirty.discard(pid)
+        if self.dirty and not self._confirm_discard(revert=False):
+            if mine:
+                self.dirty.add(pid)
+            return False
         # Its results database is open, and Windows will not move a folder
         # holding an open file: removing a job failed with "Access is denied".
         self.station.stop()
@@ -6076,7 +8767,22 @@ class QuickBuild(QMainWindow):
         ed = self._job_editors.get(pid)
         if ed is not None:
             ed.close()
-        jobmod.Job(self.station.app_folder()).remove_side(pid.split("/", 1)[1])
+        try:
+            jobmod.Job(self.station.app_folder()).remove_side(pid.split("/", 1)[1])
+        except OSError as e:
+            self.station._open_logs()            # nothing changed: keep logging it
+            if mine:
+                self.dirty.add(pid)
+            self._refresh_jobs()
+            QMessageBox.warning(
+                self, "Remove job", "%s was not removed: another program is using its "
+                "folder.\n\n%s\n\nClose Vision Result or any window showing that folder, "
+                "wait a moment and try again. Nothing was changed." % (name, e))
+            return False
+        for p in [pid] + list(self.dirty):       # answered above: not asked again
+            self._clear_draft(p)
+        self.dirty.clear()
+        self.cycle = self.last_cycle = None
         self.station.store.cache.pop(pid, None)
         self.open_application(self.station.app_id)
         return True
@@ -6120,7 +8826,11 @@ class QuickBuild(QMainWindow):
         if not c.get("enabled"):
             self.sComms.setText("")
             return None
-        self.line = LineServer(self.station, c.get("port", 3000), c.get("broadcast", False))
+        # host / max_clients / idle_s: optional keys in the application's
+        # "comms" settings (default: every network card, 8 clients, no timeout)
+        self.line = LineServer(self.station, c.get("port", 3000), c.get("broadcast", False),
+                               host=c.get("host", ""), max_clients=c.get("max_clients", 8),
+                               idle_s=c.get("idle_s", 0))
         self.line.clientsChanged.connect(self._line_status)
         self.line.codeScanned.connect(lambda c: self.barcodeBar.accepted(c, running=False))
         if not self.line.start():
@@ -6189,31 +8899,36 @@ class QuickBuild(QMainWindow):
     def _output_spec_holder(self):
         """(spec dict, save function) for the application's settings: job.json
         for a multi-job application, project.json for a single model."""
-        from vision_station.core import job as jobmod
         if self.station.is_job_app():
-            j = jobmod.Job(self.station.app_folder())
-            return j.spec, j.save
+            # job.json alone: a whole Job loads every side's pictures and
+            # networks (6.7 s at start-up, on the window's thread, to read
+            # the line settings)
+            from vision_station.core import atomic
+            path = os.path.join(self.station.app_folder(), "job.json")
+            with open(path, encoding="utf-8") as f:
+                spec = json.load(f)
+            return spec, lambda: atomic.write_json(path, spec)
         p = self.station.projects[self.station.app_id]
         return p.spec, lambda: p.save(p.spec)
 
     def result_output(self, folder=None, show=None, only_failures=None):
         """Where an exported job file puts its results: a folder of annotated
-        images, a window, or both -- taught here, saved with the application."""
+        images, a window, or both -- saved with the application. Set in
+        Settings > Results (File > Result Output opens it); called with no
+        values, it opens that page. It had a dialog of its own as well, the
+        same three settings twice."""
         spec, save = self._output_spec_holder()
         o = dict(spec.get("output") or {"folder": "results", "show": True,
                                         "only_failures": False})
         if folder is None and show is None and only_failures is None:
-            dlg = ResultOutputDialog(self, o)
-            if not dlg.exec():
-                return None
-            o = dlg.values()
-        else:
-            if folder is not None:
-                o["folder"] = folder
-            if show is not None:
-                o["show"] = bool(show)
-            if only_failures is not None:
-                o["only_failures"] = bool(only_failures)
+            self.show_settings("results")
+            return None
+        if folder is not None:
+            o["folder"] = folder
+        if show is not None:
+            o["show"] = bool(show)
+        if only_failures is not None:
+            o["only_failures"] = bool(only_failures)
         spec["output"] = o
         save()
         return o
@@ -6241,6 +8956,9 @@ class QuickBuild(QMainWindow):
         self._posted_dialog = dlg
         return dlg
 
+    def _tags_only_failures(self, n_checks):
+        return tags_only_failures(n_checks, getattr(self.station.result_images, "cfg", None))
+
     # ------------------------------------------------------------ editors
     def _locked_out(self):
         if getattr(self, "operator_mode", False):
@@ -6253,6 +8971,8 @@ class QuickBuild(QMainWindow):
             return None
         ed = self._job_editors.get(pid)
         if ed is None:
+            if pid not in self.dirty and not self._offer_draft(pid):
+                return None
             ed = JobEditor(self, pid)
             self._job_editors[pid] = ed
         self.present(ed, (1100, 700))
@@ -6300,19 +9020,48 @@ class QuickBuild(QMainWindow):
             alive = dlg is not None and dlg.isVisible()
         except RuntimeError:
             alive = False
-        if not alive:
-            dlg = SettingsDialog(self, self._settings(), open_camera=open_camera,
-                                 on_camera=apply_camera_settings,
-                                 on_results=self.station.result_images.configure,
-                                 page=page, qb=self)
-            dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+        from vision_station.ui import glass
+        kept = getattr(self, "_settings_kept", None)
+        try:
+            usable = kept is not None and kept.property("_vsGlassBuilt") == glass.live()
+        except RuntimeError:                    # deleted
+            usable = False
+        if alive:
+            dlg.show_page(page)
+        elif usable:
+            # kept from last time: shown again, not built again (0.9 s)
+            dlg = kept
+            dlg.reload(page)
             self._settings_dialog = dlg
         else:
-            dlg.show_page(page)
+            if kept is not None:
+                try:
+                    kept.deleteLater()
+                except RuntimeError:
+                    pass
+            dlg = SettingsDialog(self, self._settings(), open_camera=open_camera,
+                                 on_camera=apply_camera_settings,
+                                 # looked up when applied: the Run View hooks
+                                 # configure (OK labels, colours) after this
+                                 # dialog may have been made and kept
+                                 on_results=lambda d: self.station.result_images.configure(d),
+                                 page=page, qb=self)
+            # made see-through (or not) when built: built again if that changes
+            dlg.setProperty("_vsGlassBuilt", glass.live())
+            self._settings_dialog = self._settings_kept = dlg
+        try:
+            dlg.barcodePage.form.show_auto_state(self.autoScanner.describe())
+        except (AttributeError, RuntimeError):
+            pass
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
         return dlg
+
+    def _live_angle_changed(self, index, angle):
+        dlg = getattr(self, "_settings_dialog", None)
+        if dlg and dlg.isVisible() and dlg.cameraPage.slot.value() == index:
+            dlg.cameraPage.rotation.setValue(angle)
 
     def show_live_camera(self, index=None):
         """The Live Camera window: one, brought forward if already open."""
@@ -6326,6 +9075,7 @@ class QuickBuild(QMainWindow):
             w = LiveCameraWindow(open_camera, self._settings(),
                                  index=0 if index is None else index, parent=self)
             w.setAttribute(Qt.WA_DeleteOnClose, True)
+            w.angleChanged.connect(self._live_angle_changed)
             self._live_camera = w
             # aiming and focusing need the part lit: the light is on while
             # Live Camera is open
@@ -6366,7 +9116,7 @@ class QuickBuild(QMainWindow):
                 self.runSub.showNormal()         # so new windows are not hidden behind it
                 self.mdi.tileSubWindows()
         if tabbed:
-            sub.showMaximized()
+            _maximize(sub)
         else:
             sub.show()
         widget.show()
@@ -6395,6 +9145,8 @@ class QuickBuild(QMainWindow):
                                          5000)
             return None
         ed = self.open_job_editor(pid)
+        if ed is None:
+            return None
         return ed.begin_add(ty) if draw else ed.add_tool(ty)
 
     def active_window(self):
@@ -6506,7 +9258,7 @@ class QuickBuild(QMainWindow):
                 te.close()                     # its tool no longer exists
             else:
                 te.props.tool = None           # editors follow the restored recipe objects
-        self.dirty.add(pid)
+        self.mark_dirty(pid)
         self.job_changed(pid)
         self._update_edit_actions()
         self.statusBar().showMessage("%s %s" % ("Undid" if which == "undo" else "Redid", label),
@@ -6529,6 +9281,43 @@ class QuickBuild(QMainWindow):
     def mark_dirty(self, pid):
         self._record(pid)
         self.dirty.add(pid)
+        p = self.station.projects.get(pid)
+        if p is not None:
+            try:
+                editor_drafts.write(self.root, pid, p)
+            except (OSError, TypeError, ValueError) as exc:
+                self.statusBar().showMessage("Recovery copy failed. Save your job now. %s" % exc)
+
+    def _clear_draft(self, pid):
+        try:
+            editor_drafts.clear(self.root, pid)
+        except OSError as exc:
+            self.statusBar().showMessage("Could not remove recovery copy. %s" % exc)
+
+    def _offer_draft(self, pid):
+        p = self.station.projects[pid]
+        draft = editor_drafts.read(self.root, pid, p)
+        if draft is None:
+            return True
+        spec, note = draft
+        answer = QMessageBox.question(
+            self, "Recover job edits",
+            "Restore the draft of %s for review?\n\n%s"
+            "Yes opens the edits as unsaved changes. Save after reviewing them.\n"
+            "No deletes the draft and opens the saved job.\n"
+            "Cancel keeps the draft for later." % (self.job_name(pid), note + "\n\n" if note else ""),
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer == QMessageBox.No:
+            self._clear_draft(pid)
+        elif answer == QMessageBox.Yes:
+            p.spec = spec
+            for te in self.tool_editors_for(pid):
+                te.props.tool = None
+            self.mark_dirty(pid)
+            self.job_changed(pid)
+        else:
+            return False
+        return True
 
     def job_changed(self, pid, source=None):
         """A job's recipe changed: redraw every window that shows it."""
@@ -6550,6 +9339,7 @@ class QuickBuild(QMainWindow):
             QMessageBox.warning(self, "Save", "Could not save %s:\n%s" % (self.job_name(pid), e))
             return False
         self.dirty.discard(pid)
+        self._clear_draft(pid)
         self.reload_job(pid)
         self.statusBar().showMessage("Saved %s" % self.job_name(pid), 3000)
         return True
@@ -6593,6 +9383,7 @@ class QuickBuild(QMainWindow):
         Undo can still bring the edits back."""
         for pid in list(self.dirty):
             self.dirty.discard(pid)
+            self._clear_draft(pid)
             if pid in self.station.projects:
                 self.reload_job(pid)
         self._refresh_jobs()
@@ -6782,17 +9573,46 @@ class QuickBuild(QMainWindow):
             e.ignore()
             return
         self._closing = True
+        for pid in self.dirty:
+            self._clear_draft(pid)
         if getattr(self, "_queue_stood_aside", False):
             self.queueDock.show()          # saved as the person left it, not as an editor hid it
         s = self._settings()
-        s.setValue(self.LAYOUT_KEYS[0], self.saveGeometry())
-        s.setValue(self.LAYOUT_KEYS[1], self.saveState(LAYOUT_VERSION))
+        if not getattr(self, "results_only", False):
+            # the result program's hidden window never saves over this one's
+            s.setValue(self.LAYOUT_KEYS[0], self.saveGeometry())
+            s.setValue(self.LAYOUT_KEYS[1], self.saveState(LAYOUT_VERSION))
         for ed in list(self._tool_editors.values()) + list(self._job_editors.values()):
             ed.close()
         if self.line is not None:
             self.line.stop()
+        self.autoScanner.stop()
+        self.scanner.close()
+        self._drop_inspect()
         self.station.shutdown()
         super().closeEvent(e)
+
+
+class _CrashNote(QObject):
+    """An exception's one line for the status bar, brought to the window's
+    thread whichever thread raised it."""
+    say = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.say.connect(self.show)
+
+    @Slot(str)
+    def show(self, text):
+        try:
+            w = next((w for w in QApplication.topLevelWidgets() if isinstance(w, QuickBuild)), None)
+            if w is not None:
+                w.statusBar().showMessage(text, 10000)
+        except Exception:
+            pass
+
+
+_crash_note = None
 
 
 def _crash_log():
@@ -6815,8 +9635,9 @@ def _crash_log():
         f = open(os.path.join(folder, "crash.log"), "a", encoding="utf-8", buffering=1)
     except OSError:
         return None
-    f.write("\n==== started %s  (Python %s, PID %d)\n" % (
-        datetime.datetime.now().isoformat(timespec="seconds"), sys.version.split()[0], os.getpid()))
+    f.write("\n==== started %s  (Python %s, PID %d, %s, build %s)\n" % (
+        datetime.datetime.now().isoformat(timespec="seconds"), sys.version.split()[0], os.getpid(),
+        os.path.basename(sys.executable), paths.build_stamp()))
     faulthandler.enable(file=f, all_threads=True)
 
     from PySide6.QtCore import QtMsgType, qInstallMessageHandler
@@ -6829,22 +9650,193 @@ def _crash_log():
             sys.__stderr__ and sys.__stderr__.write(msg + "\n")
     qInstallMessageHandler(qt_messages)
 
+    import threading
+    lock = threading.Lock()
+    global _crash_note
+    _crash_note = _CrashNote()
+
     def excepthook(et, ev, tb):
         text = "".join(traceback.format_exception(et, ev, tb))
-        f.write("[exception %s]\n%s" % (datetime.datetime.now().strftime("%H:%M:%S"), text))
-        f.flush()
+        with lock:                         # threads' tracebacks not interleaved
+            f.write("[exception %s]\n%s" % (datetime.datetime.now().strftime("%H:%M:%S"), text))
+            f.flush()
         sys.__stderr__ and sys.__stderr__.write(text)
         try:
-            w = next((w for w in QApplication.topLevelWidgets() if isinstance(w, QuickBuild)), None)
-            if w is not None:
-                w.statusBar().showMessage("Something went wrong: %s: %s  (details in logs/crash.log)"
-                                          % (et.__name__, ev), 10000)
+            # a signal: raised on a worker thread, the status bar used to be
+            # written from that thread (widgets belong to the window's thread)
+            _crash_note.say.emit("Something went wrong: %s: %s  (details in logs/crash.log)"
+                                 % (et.__name__, ev))
         except Exception:
             pass
     sys.excepthook = excepthook
-    import threading
     threading.excepthook = lambda a: excepthook(a.exc_type, a.exc_value, a.exc_traceback)
     return f
+
+
+def wait_until_warm(station, cap_s=20.0, on_wait=None):
+    """Until the station's engines and networks are ready (Station.warming),
+    at most cap_s; the window's events are handled meanwhile. True when
+    ready."""
+    t0 = time.time()
+    while station.warming():
+        if time.time() - t0 >= cap_s:
+            return False
+        if on_wait is not None:
+            on_wait(time.time() - t0)
+        QApplication.processEvents()
+        time.sleep(0.03)
+    return True
+
+
+SPLASH_STEPS = ("Open the jobs", "Get the networks ready", "Open the window")
+
+
+def show_splash(app, title, icon, steps=SPLASH_STEPS,
+                subtitle="Printed circuit board inspection"):
+    """Shown at once while the window is built and its networks made ready
+    (behind it, the window appears ready: no freezes, the first part as
+    fast as the rest).
+
+    The start-up steps are shown as what they are, a sequence: done ones
+    ticked, the current one ringed, the rest waiting, with a thin progress
+    line along the bottom edge. sp.step(i) moves to step i, sp.progress(f)
+    sets the line (0-1), sp.say(text) sets the note under the steps."""
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
+    from PySide6.QtWidgets import QSplashScreen
+    C = {"bg": "#15181C", "line": "#2B3037", "text": "#ECEFF3", "muted": "#8A93A0",
+         "busy": "#3D8BFD", "pass": "#1FA35B", "dim": "#3A4048"}
+
+    def font(px, weight=QFont.Normal, display=False):
+        f = QFont("Segoe UI Variable Display" if display else "Segoe UI Variable Text")
+        f.setPixelSize(px)
+        f.setWeight(weight)
+        return f
+    f_title, f_sub = font(26, QFont.DemiBold, True), font(14)
+    f_step, f_now, f_note = font(14), font(14, QFont.DemiBold), font(13)
+    pad, gap, mark = 32, 26, 22
+    # equal slots: the steps read as one even sequence, and nothing moves
+    # when the current one turns bold
+    slot = max(mark + QFontMetrics(f_now).horizontalAdvance(s) + gap for s in steps)
+    widths = [slot] * len(steps)
+    w = int(max(520, pad * 2 + slot * len(steps) - gap))
+    h = 210
+    rects = {"logo": QRectF(pad, 34, 52, 52), "title": QRectF(pad + 68, 32, w - pad * 2 - 68, 32),
+             "subtitle": QRectF(pad + 68, 64, w - pad * 2 - 68, 22),
+             "steps": QRectF(pad, 124, slot * len(steps) - gap, 22),
+             "note": QRectF(pad, 156, w - pad * 2, 20), "bar": QRectF(0, h - 4, w, 4)}
+
+    class Splash(QSplashScreen):
+        def __init__(self):
+            blank = QPixmap(w, h)
+            blank.fill(Qt.transparent)
+            super().__init__(blank)
+            self.setFixedSize(w, h)
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+            self.current, self.frac, self.note = 0, 0.04, ""
+            self.layout_rects = rects
+            self.steps = tuple(steps)
+
+        def paintEvent(self, _e):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setRenderHint(QPainter.TextAntialiasing)
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 14, 14)
+            p.fillPath(path, QColor(C["bg"]))
+            p.setPen(QColor(C["line"]))
+            p.drawPath(path)
+            p.setClipPath(path)
+            p.drawPixmap(rects["logo"].toRect(), icon.pixmap(52, 52))
+            p.setPen(QColor(C["text"]))
+            p.setFont(f_title)
+            p.drawText(rects["title"], Qt.AlignLeft | Qt.AlignVCenter, title)
+            p.setPen(QColor(C["muted"]))
+            p.setFont(f_sub)
+            p.drawText(rects["subtitle"], Qt.AlignLeft | Qt.AlignVCenter, subtitle)
+            x, y = rects["steps"].x(), rects["steps"].y()
+            for i, (s, sw) in enumerate(zip(self.steps, widths)):
+                done, now = i < self.current, i == self.current
+                c = QColor(C["pass"] if done else C["busy"] if now else C["dim"])
+                ctr = QPointF(x + 7, y + 11)
+                if done:                          # a filled tick
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(c)
+                    p.drawEllipse(ctr, 7, 7)
+                    pen = QPen(QColor(C["bg"]), 1.8)
+                    pen.setCapStyle(Qt.RoundCap)
+                    p.setPen(pen)
+                    p.drawPolyline([QPointF(x + 3.8, y + 11.2), QPointF(x + 6.2, y + 13.6),
+                                    QPointF(x + 10.4, y + 8.6)])
+                elif now:                         # ringed, with a dot
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(c, 2))
+                    p.drawEllipse(ctr, 6, 6)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(c)
+                    p.drawEllipse(ctr, 2.6, 2.6)
+                else:                             # still to come
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(c, 1.5))
+                    p.drawEllipse(ctr, 6, 6)
+                p.setPen(QColor(C["text"] if (done or now) else C["muted"]))
+                p.setFont(f_now if now else f_step)
+                p.drawText(QRectF(x + mark, y, sw - mark - gap, 22),
+                           Qt.AlignLeft | Qt.AlignVCenter, s)
+                x += sw
+            if self.note:
+                p.setPen(QColor(C["muted"]))
+                p.setFont(f_note)
+                note = QFontMetrics(f_note).elidedText(self.note, Qt.ElideRight,
+                                                        int(rects["note"].width()))
+                p.drawText(rects["note"], Qt.AlignLeft | Qt.AlignVCenter, note)
+            bar = rects["bar"]
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(C["line"]))
+            p.drawRect(bar)
+            p.setBrush(QColor(C["busy"]))
+            p.drawRect(QRectF(bar.x(), bar.y(), bar.width() * self.frac, bar.height()))
+            p.end()
+
+        def _show_now(self):
+            self.repaint()
+            QApplication.processEvents()
+
+        def step(self, i, note=None):
+            self.current = max(0, min(int(i), len(self.steps)))
+            self.frac = max(self.frac, min(1.0, self.current / float(len(self.steps)) + 0.04))
+            if note is not None:
+                self.note = note
+            self._show_now()
+
+        def progress(self, frac):
+            self.frac = max(self.frac, min(1.0, float(frac)))
+            self._show_now()
+
+        def say(self, text):
+            self.note = (text or "").strip()
+            self.showMessage(self.note)          # message() keeps it, for callers
+            self._show_now()
+
+        def drawContents(self, painter):         # the note is drawn by paintEvent
+            pass
+
+    sp = Splash()
+    sp.show()
+    sp.step(0)
+    return sp
+
+
+def warm_progress(splash, cap_s=20.0):
+    """on_wait for wait_until_warm: the line creeps through the networks
+    step (fast at first, slower as it goes; it never claims to be done)."""
+    import math
+    n = float(len(splash.steps))
+    lo, hi = 1.0 / n, 2.0 / n
+
+    def on_wait(t):
+        splash.progress(lo + (hi - lo) * (1.0 - math.exp(-t / 4.0)))
+    return on_wait
 
 
 def main(argv=None):
@@ -6858,13 +9850,23 @@ def main(argv=None):
         except Exception:
             pass
     app = QApplication.instance() or QApplication(argv)
+    from vision_station.ui import qt_gc
+    qt_gc.install(app)
     app.setApplicationName("Vision Station")
     app.setWindowIcon(icons.app_icon())
     apply_theme(app)
     root = argv[1] if len(argv) > 1 else None
+    splash = show_splash(app, "Vision Station", icons.app_icon())
     w = QuickBuild(root)
     _hand_back_on_console_close(w.station.light)
+    # shown once its networks are ready: shown before, it froze while they
+    # were built and the first part took twice as long
+    splash.step(1, "The first board is inspected at full speed once this is done.")
+    wait_until_warm(w.station, on_wait=warm_progress(splash))
+    splash.step(2)
     w.show()
+    splash.finish(w)
+    w.station.open_cameras()        # in the background: ready for the first part
     return app.exec()
 
 

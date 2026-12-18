@@ -86,8 +86,14 @@ class Align(Tool):
                    "it onto something that appears only once on the part."
                    % (margin, min_margin))
 
+        board = None
         if ok:
             ctx.fixture = M                      # <- every later tool uses this
+            if self.p.get("board_fit", True):
+                try:
+                    board = self._board_fit(ref, image, M, ctx)
+                except Exception as e:           # the fixture alone still holds
+                    board = {"error": str(e)}
 
         dx = float(M[0, 2]) if M is not None else 0.0
         dy = float(M[1, 2]) if M is not None else 0.0
@@ -111,8 +117,142 @@ class Align(Tool):
              # the full transform, reference -> this image: displays use it to
              # read the pointer in the part's own coordinates
              "matrix": ([[round(float(v), 6) for v in row] for row in M[:2]]
-                        if ok and M is not None else None)},
+                        if ok and M is not None else None),
+             **({"board": board} if board else {})},
             g, why, (time.perf_counter() - t0) * 1000)
+
+    # -- the whole board ----------------------------------------------------
+    # Patches spread over the inspected area, matched at full resolution
+    # around where the fixture puts them.
+    BOARD_GRID = 6
+    BOARD_PATCH = 96
+    BOARD_SEARCH = 32
+    _board_cache = {}
+
+    def _board_area(self, ctx, shape):
+        """The reference area the job's checks look at (x0, y0, x1, y1)."""
+        H, W = shape[:2]
+        boxes = []
+        for t in (getattr(ctx, "tools", None) or {}).values():
+            if t is self or not getattr(t, "enabled", True) or t.type_name == "align":
+                continue
+            r = getattr(t, "roi", None)
+            if r and len(r) == 4:
+                boxes.append([float(v) for v in r])
+        if not boxes:
+            return None
+        b = np.array(boxes)
+        x0, y0 = max(0, int(b[:, 0].min())), max(0, int(b[:, 1].min()))
+        x1 = min(W, int((b[:, 0] + b[:, 2]).max()))
+        y1 = min(H, int((b[:, 1] + b[:, 3]).max()))
+        return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
+    def _board_patches(self, ref_g, area):
+        """Reference points to match over the area: per grid cell its most
+        detailed spot, kept only when it appears once near itself (a row of
+        identical parts would match its neighbour)."""
+        P, S, G = self.BOARD_PATCH, self.BOARD_SEARCH, self.BOARD_GRID
+        key = (ref_g.shape, area, float(ref_g[::97, ::89].sum()))
+        hit = Align._board_cache.get(key)
+        if hit is not None:
+            return hit
+        x0, y0, x1, y1 = area
+        k = 4
+        small = cv2.resize(ref_g[y0:y1, x0:x1], None, fx=1.0 / k, fy=1.0 / k,
+                           interpolation=cv2.INTER_AREA)
+        ev = cv2.cornerMinEigenVal(small, 5)
+        gh, gw = ev.shape
+        H, W = ref_g.shape[:2]
+        out = []
+        for gy in range(G):
+            for gx in range(G):
+                a, b = gy * gh // G, (gy + 1) * gh // G
+                c, e = gx * gw // G, (gx + 1) * gw // G
+                sub = ev[a:b, c:e]
+                if sub.size == 0:
+                    continue
+                iy, ix = np.unravel_index(int(np.argmax(sub)), sub.shape)
+                cx, cy = x0 + (c + ix) * k, y0 + (a + iy) * k
+                if not (P // 2 + S <= cx < W - P // 2 - S and P // 2 + S <= cy < H - P // 2 - S):
+                    continue
+                tpl = ref_g[cy - P // 2:cy + P // 2, cx - P // 2:cx + P // 2]
+                if float(tpl.std()) < 8.0:
+                    continue
+                win = ref_g[cy - P // 2 - S:cy + P // 2 + S, cx - P // 2 - S:cx + P // 2 + S]
+                r = cv2.matchTemplate(win, tpl, cv2.TM_CCOEFF_NORMED)
+                r[max(0, S - 4):S + 5, max(0, S - 4):S + 5] = -1.0
+                if float(r.max()) > 0.8:
+                    continue                     # looks the same a few pixels away
+                out.append((cx, cy, tpl))
+        if len(Align._board_cache) > 16:
+            Align._board_cache.clear()
+        Align._board_cache[key] = out
+        return out
+
+    def _board_fit(self, ref, image, M, ctx):
+        """The board's own map, reference -> image, from points all over it.
+
+        The fixture finds the board from its small region: its turn and scale
+        measured over 200 px are a little off, and 2000 px away that is 5-8
+        px -- every check far from the fixture looked in the wrong place, and
+        a board lying turned failed part after part as lifted. A board tilted
+        towards the camera is not even turned flat: its far side looks
+        smaller. Patches over the whole inspected area are found at full
+        resolution near where the fixture puts them, and a perspective map
+        fitted through them (core/engine.py gives each check the map at its
+        own place). None-returning on anything doubtful: the fixture stays."""
+        ref_g, img_g = _gray(ref), _gray(image)
+        area = self._board_area(ctx, ref_g.shape)
+        if area is None:
+            return None
+        fx = self.roi or [0, 0, 1, 1]
+        if max(area[2] - area[0], area[3] - area[1]) < 3 * max(fx[2], fx[3]):
+            return None                          # the checks sit by the fixture
+        P, S = self.BOARD_PATCH, self.BOARD_SEARCH
+        M = np.asarray(M, np.float64)
+        src, dst = [], []
+        for cx, cy, tpl in self._board_patches(ref_g, area):
+            T = np.array([[1, 0, cx - P / 2 - S], [0, 1, cy - P / 2 - S], [0, 0, 1]])
+            win = cv2.warpAffine(img_g, (M @ T)[:2], (P + 2 * S, P + 2 * S),
+                                 flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+            r = cv2.matchTemplate(win, tpl, cv2.TM_CCOEFF_NORMED)
+            _, mx, _, loc = cv2.minMaxLoc(r)
+            if mx < 0.7:
+                continue
+            sx, sy = self._subpixel(r, loc)
+            p = M @ np.array([cx + sx - S, cy + sy - S, 1.0])
+            src.append((cx, cy))
+            dst.append((p[0], p[1]))
+        n = len(src)
+        if n < 8:
+            return {"points": n, "used": False}
+        src, dst = np.float32(src), np.float32(dst)
+        Hm, mask = cv2.findHomography(src, dst, cv2.RANSAC, 2.0)
+        if Hm is None or mask is None:
+            return {"points": n, "used": False}
+        inl = mask.ravel().astype(bool)
+        if int(inl.sum()) < max(8, n // 2):
+            return {"points": n, "inliers": int(inl.sum()), "used": False}
+        # spread over the area, or the map is guessed beyond its points
+        ax, ay = area[2] - area[0], area[3] - area[1]
+        sp = src[inl]
+        if np.ptp(sp[:, 0]) < 0.5 * ax or np.ptp(sp[:, 1]) < 0.5 * ay:
+            return {"points": n, "inliers": int(inl.sum()), "used": False}
+        corners = np.float32([[area[0], area[1]], [area[2], area[1]],
+                              [area[2], area[3]], [area[0], area[3]]])
+        by_h = cv2.perspectiveTransform(corners.reshape(-1, 1, 2), Hm).reshape(-1, 2)
+        by_m = (M[:2] @ np.c_[corners, np.ones(4)].T).T
+        moved = float(np.hypot(*(by_h - by_m).T).max())
+        if moved > 3 * S:
+            return {"points": n, "inliers": int(inl.sum()), "used": False}
+        fit = cv2.perspectiveTransform(src.reshape(-1, 1, 2), Hm).reshape(-1, 2)
+        res = np.hypot(*(fit - dst).T)
+        old = np.hypot(*((M[:2] @ np.c_[src, np.ones(n)].T).T - dst).T)
+        ctx.share["board_map"] = (ctx.fixture, Hm.astype(np.float64))
+        return {"points": n, "inliers": int(inl.sum()), "used": True,
+                "fit_px": round(float(np.median(res[inl])), 2),
+                "fixture_px": round(float(np.median(old)), 2),
+                "correction_px": round(moved, 1)}
 
     # -- strategies ------------------------------------------------------
     def _template(self, ref_g, img_g):

@@ -269,6 +269,14 @@ def test_the_display_draws_every_pixel_at_100_percent(qapp):
     assert c._pix_scale == 1.0, "100%% zoom drew a reduced copy (%.2f)" % c._pix_scale
     c.fit()
     assert c._pix_scale < 0.6, "zooming back out kept a full-size pixmap (%.2f)" % c._pix_scale
+    # a 20 MP frame is reduced on the preview threads (ui/previews.py); a
+    # coarse sample stands in for the few ms until the averaged one lands
+    import time
+    t0 = time.perf_counter()
+    while c._detail_pending is not None and time.perf_counter() - t0 < 5:
+        qapp.processEvents()
+        time.sleep(0.005)
+    assert c._detail_pending is None, "the averaged picture never came"
     # reduced by averaging, not sampling: a 1-pixel checker becomes mid-grey,
     # where sampling picks whole rows of black or white (aliasing)
     pm = c.pix.pixmap().toImage()
@@ -305,14 +313,14 @@ def test_result_pictures_are_saved_annotated_and_original(tmp_path):
     assert not ri.wanted({"folder": "x", "which": "fail"}, "PASS")
     assert not ri.wanted({"folder": "", "which": "all"}, "FAIL")
     assert not ri.wanted({"folder": "x", "which": "all", "annotated": False,
-                          "original": False}, "FAIL")
+                          "original": False, "clean_good": False}, "FAIL")
 
 
 def test_the_station_saves_each_result_picture_in_the_background(tmp_path):
     from vision_station.core import result_images as ri
     w = ri.ResultImageWriter()
     w.configure({"folder": str(tmp_path), "which": "fail", "annotated": True,
-                 "format": "jpg", "quality": 95, "per_day": False})
+                 "format": "jpg", "quality": 95, "per_day": False, "clean_good": False})
     img = np.full((120, 160, 3), 50, np.uint8)
     ok = dict(_result(), verdict="PASS")
     assert not w.submit(img, ok, "job")              # accepted parts not asked for
@@ -371,7 +379,7 @@ def test_found_parts_become_presence_checks_named_by_type():
 
 
 needs_model = pytest.mark.skipif(
-    not os.path.exists(os.path.join(HERE, "models", "parts", "parts_yoloe26s.onnx")),
+    not os.path.exists(os.path.join(HERE, "models", "parts", "parts_general.onnx")),
     reason="part model not installed")
 
 
@@ -380,7 +388,13 @@ def test_the_network_finds_parts_on_a_synthetic_board(monkeypatch):
     # the general model: one trained for a real board (parts_trained.onnx,
     # preferred when present) rightly finds nothing on a drawn one
     from vision_station.core import part_finder as pf
-    monkeypatch.setattr(pf, "MODEL", pf.GENERAL)
+    from vision_station import paths
+    # the upright-box model (our own, kept beside the rotated-box one): the
+    # rotated-box model was taught real boards only and boxes nothing drawn
+    own = paths.model("parts", "parts_general_rust_2026-12-07.onnx")
+    if not os.path.exists(own):
+        pytest.skip("the upright-box model is not on this PC")
+    monkeypatch.setattr(pf, "MODEL", own)
     pf._NET.clear()
     img = np.full((900, 1400, 3), (40, 95, 35), np.uint8)
     rng = np.random.default_rng(0)
@@ -412,6 +426,31 @@ def test_the_network_finds_parts_on_a_synthetic_board(monkeypatch):
     assert len(r2["parts"]) <= len(r["parts"])
 
 
+def test_every_tile_is_shown_at_its_pass_zoom_and_an_area_gets_context(monkeypatch):
+    # a small area used to be fitted to the input: its 0.6 pass ran at 0.75
+    # (or magnified), and parts the model sees only reduced were lost
+    from vision_station.core import part_finder as pf
+    seen = []
+
+    def fake_infer(tile, max_side=pf.MAX_SIDE):
+        seen.append(tile.shape[:2])
+        return np.zeros((0, 4), np.float32), np.zeros(0, np.float32)
+
+    monkeypatch.setattr(pf, "_infer", fake_infer)
+    monkeypatch.setattr(pf, "_size", lambda: 640)
+    pf.candidates(np.zeros((222, 856, 3), np.uint8), zooms=(0.6,))
+    assert seen[0] == (133, 514)                      # 222 x 856 at 0.6 (then the whole pass)
+    # an area is looked at with the board round it, its finds kept
+    grown = []
+    monkeypatch.setattr(pf, "candidates",
+                        lambda img, conf=0.1, progress=None: (grown.append(img.shape[:2]) or (
+                            np.float32([[900, 700, 950, 770], [10, 10, 60, 80]]), np.float32([0.9, 0.9]))))
+    b, s = pf._area_with_context(np.zeros((3000, 4000, 3), np.uint8), (1500, 1300, 856, 222))
+    side = int(round(640 / min(pf.ZOOMS)))
+    assert grown == [(side, side)]
+    assert len(b) == 1 and 0 <= b[0][0] < 856 and 0 <= b[0][1] < 222
+
+
 @pytest.fixture(scope="module")
 def qapp():
     from PySide6.QtWidgets import QApplication
@@ -435,7 +474,7 @@ def test_a_camera_mounted_upside_down_is_turned_on_the_sensor():
         assert _wait(lambda: t.get_frame() is not None), t.last_error
         n = dev.nodes
         assert n["ReverseX"].value is True and n["ReverseY"].value is True
-        assert t._pylon_cam.turn_code is None, "a half turn was done in software too"
+        assert t._pylon_cam.software_angle == 0, "a half turn was done in software too"
 
         s2 = s.copy()
         s2.reverse_x = True                          # mirrored as well: X flips back
@@ -473,9 +512,10 @@ def test_rotation_is_kept_in_settings(qapp, tmp_path):
     assert sd.load_camera_settings(qs, 0).rotation == 180
     dlg = sd.SettingsDialog(None, qs)
     assert dlg.cameraPage.settings().rotation == 180
-    dlg.cameraPage.rotation.setCurrentIndex(dlg.cameraPage.rotation.findData(270))
+    dlg.cameraPage.rotation.setValue(-3.7)
+    assert dlg.cameraPage.rotation.value() == -3.7
     assert dlg.apply()
-    assert sd.load_camera_settings(qs, 0).rotation == 270
+    assert sd.load_camera_settings(qs, 0).rotation == 356.3
     for key in ("general", "camera", "results", "line", "security"):
         assert dlg.show_page(key) is dlg.stack.currentWidget()
     dlg.close()
@@ -611,10 +651,26 @@ def test_text_found_in_an_area_becomes_verify_text_checks(qapp, tmp_path):
     try:
         qb, ed = _editor(tmp_path)
         before = len(ed._tools())
+        # two separate tools: Find parts (AI) offers parts only, Find text (AI) text only
         panel = ed.find_parts()
+        modes = lambda: [panel.modeBox.itemData(i) for i in range(panel.modeBox.count())]
+        assert panel.windowTitle() == "Find parts (AI)" and "ocv" not in modes()
+        assert panel.mode == "inspect"
+        assert ed.find_text() is panel
+        assert panel.windowTitle() == "Find text (AI)" and modes() == ["ocv", "ocr"]
+        assert panel.mode == "ocv"
+        # Find parts (AI): parts with their text by default, or parts alone
+        assert ed.find_parts() is panel and panel.mode == "inspect"
+        assert panel.windowTitle() == "Find parts (AI)" and modes() == ["inspect", "parts"]
+        assert ed.find_text() is panel and panel.mode == "ocv"
         panel.set_mode("ocv")
         assert panel.findBtn.text() == "Find text"
+        assert not panel.areaRotation.isEnabled()
         panel.set_area([100, 200, 340, 120])
+        assert panel.areaRotation.isEnabled()
+        panel.areaRotation.setValue(-3.7)
+        assert panel.area_angle == panel._area_item.rotation() == -3.7
+        panel.areaRotation.setValue(0)
         panel.find(wait=True)
         QApplication.processEvents()
         assert [p["text"] for p in panel.parts] == ["AB123456"], panel.parts
@@ -647,15 +703,26 @@ def test_text_found_in_an_area_becomes_verify_text_checks(qapp, tmp_path):
         V.QuickBuild._settings = orig
 
 
-@pytest.mark.skipif(not os.path.exists(os.path.join(HERE, "models", "parts", "parts_yoloe26s.onnx")),
-                    reason="part model not installed")
-def test_a_found_part_box_can_be_moved_before_it_becomes_a_check(qapp, tmp_path):
+def test_a_found_part_box_can_be_moved_before_it_becomes_a_check(qapp, tmp_path, monkeypatch):
+    # the demo is a drawn panel, not a board: the network rightly finds no
+    # part on it, so the finder hands the window two LEDs (this tests the window)
     from PySide6.QtWidgets import QApplication
+    from vision_station.core import part_finder as pf
     from vision_station.ui import main_window as V
+    real = pf.find_parts
+
+    def fake(img, rect=None, sensitivity=0.5, progress=None, raw=None):
+        boxes = np.float32([[150, 136, 190, 176], [250, 136, 290, 176]])
+        cand = (boxes, np.float32([0.9, 0.8]))
+        return real(img, rect, sensitivity, raw=cand)
+    monkeypatch.setattr(pf, "find_parts", fake)
+    monkeypatch.setattr(pf, "available", lambda: True)
+    monkeypatch.setattr(pf, "is_obb", lambda: False)        # the fake gives upright boxes
     orig = V.QuickBuild._settings
     try:
         qb, ed = _editor(tmp_path)
         panel = ed.find_parts()
+        panel.set_mode("parts")              # parts alone (the default reads their text too)
         panel.find(wait=True)
         QApplication.processEvents()
         assert panel.parts, "nothing found on the demo"
@@ -824,8 +891,8 @@ def test_every_settings_page_restores_its_defaults_and_keeps_where_things_are(
     bc.restore_defaults()
     after = bc.values()
     assert after["prefix"] == rules.DEFAULTS["prefix"] and after["length"] == rules.DEFAULTS["length"]
-    assert (after["source"], after["port"], after["baud"]) == \
-        (before["source"], before["port"], before["baud"])
+    keep = ("mode", "auto_port", "auto_baud", "auto_parity")
+    assert [after[k] for k in keep] == [before[k] for k in keep]
     # light: levels and timing back, the port kept
     from vision_station.hardware import light as L
     lp = dlg.lightPage
@@ -840,3 +907,29 @@ def test_every_settings_page_restores_its_defaults_and_keeps_where_things_are(
     assert not dlg.securityPage.restoreBtn.isEnabled()
     assert dlg.linePage.restore_defaults() is False
     dlg.close()
+
+
+def test_a_rotated_box_model_gives_each_part_its_angle(monkeypatch):
+    """A rotated-box (OBB) model: one pass, each part with its own angle,
+    folded to (-45, 45] with width and height swapped to match, nearly
+    straight parts kept straight, a duplicate box at the same place dropped."""
+    from vision_station.core import part_finder as pf
+    img = np.full((700, 900, 3), (40, 95, 35), np.uint8)
+    for cx, cy in ((200, 200), (500, 300), (700, 500)):
+        cv2.rectangle(img, (cx - 30, cy - 20), (cx + 30, cy + 20), (30, 30, 30), -1)
+    found = np.float32([[200, 200, 60, 40, 0.5],      # straight (0.5 deg read)
+                        [500, 300, 40, 60, 80.0],     # 80 deg = -10 deg, w/h swapped
+                        [700, 500, 60, 40, 30.0],     # turned 30 deg
+                        [701, 501, 58, 41, 29.0]])    # the same part again
+    scores = np.float32([0.9, 0.8, 0.85, 0.6])
+    monkeypatch.setattr(pf, "is_obb", lambda: True)
+    monkeypatch.setattr(pf, "_size", lambda: 640)
+    monkeypatch.setattr(pf, "candidates_obb", lambda im, conf=0.05, progress=None: (
+        found - np.float32([0, 0, 0, 0, 0]), scores))
+    monkeypatch.setattr(pf, "group_types", lambda im, b, **k: np.zeros(len(b), int))
+    r = pf.find_parts(img, [0, 0, 900, 700], 0.5)
+    parts = sorted(r["parts"], key=lambda p: p["box"][0])
+    assert len(parts) == 3, parts
+    assert parts[0].get("angle", 0.0) == 0.0
+    assert abs(parts[1]["angle"] + 10.0) < 0.01 and parts[1]["box"][2:] == [60, 40], parts[1]
+    assert abs(parts[2]["angle"] - 30.0) < 0.01

@@ -23,9 +23,21 @@ TEXT_ROWS = [
     ("detail", "Print size", "choice", "auto", ["auto", "fine", "fast"]),
     ("script", "Script", "choice", "latin", ["latin", "any"]),
     ("ignore_stray_marks", "Ignore stray marks at the edges", "bool", True, None),
+    # 2x ESPCN super-resolution before reading (core/cv_ai.py); off: scores move
+    ("ai_upscale", "Sharpen small text (AI)", "bool", False, None),
 ]
 CHANNEL_ROW = ("channel", "Colour channel", "choice", "auto",
                ["auto", "grey", "red", "green", "blue"])
+# Read text and Read code both compare what they read with the scanned barcode.
+BARCODE_ROW = ("compare_barcode", "Compare barcode with barcode scanned", "bool", False, None)
+CODE_ROW = ("code_from_text", "Use this as the part's code (result folder and XML)", "bool", False,
+            None)
+# settings that cannot both be on: ticking one greys the other out
+EXCLUSIVE = (("code_from_text", "compare_barcode"),)
+# Graphics card or not is one choice for the whole application (Settings >
+# General shows what this PC uses; VS_DEVICE overrides it). A "Use GPU if
+# available" box in each AI check said the same thing again, differently for
+# each check -- and off by default, so a check could quietly differ.
 
 SCHEMA = {
     "align": [
@@ -46,6 +58,14 @@ SCHEMA = {
     "presence": [
         ("min_score", "Accept threshold", "float", 0.65, (0.0, 1.0, 0.01)),
         ("search_pad", "Search margin (px)", "int", 15, (0, 500, 1)),
+        ("check_seated", "Also check it sits right (lifted, tilted parts fail)", "bool", False,
+         None),
+        ("max_shift", "Largest shift from its place (px, 0 = off)", "float", 3.0,
+         (0.0, 200.0, 0.5)),
+        ("max_change", "Largest changed patch (% of the part, 0 = off)", "float", 4.0,
+         (0.0, 100.0, 0.5)),
+        ("change_level", "Counts as changed from (grey levels)", "float", 30.0,
+         (5.0, 255.0, 1.0)),
     ],
     "count_template": [
         ("template_roi", "Sample region", "intlist", None, None),
@@ -84,6 +104,8 @@ SCHEMA = {
         ("scratch_elongation", "Scratch aspect ratio", "float", 3.5, (1.0, 50.0, 0.1)),
         ("max_defects", "Allowed defects", "int", 0, (0, 9999, 1)),
         ("max_area_px", "Allowed defect size", "int", 0, (0, 1000000, 10)),
+        ("search_pad", "Follow the part (search margin, px; 0 = compare in place)", "int", 0,
+         (0, 500, 1)),
     ],
     "anomaly": [
         *INFERENCE_ROWS,
@@ -91,11 +113,11 @@ SCHEMA = {
         ("threshold", "Anomaly threshold", "float", 0.50, (0.0, 10.0, 0.01)),
         ("input_size", "Model input size", "int", 256, (64, 1024, 32)),
         ("min_area", "Ignore below (px)", "int", 20, (1, 100000, 5)),
-        ("use_gpu", "Use GPU if available", "bool", False, None),
     ],
     "ocr": [
         ("expect_contains", "Must contain", "text", "", None),
-        ("compare_barcode", "Compare barcode with barcode scanned", "bool", False, None),
+        BARCODE_ROW,
+        CODE_ROW,
         *TEXT_ROWS,
     ],
     "image_process": [
@@ -136,11 +158,12 @@ SCHEMA = {
         ("pair_polarity", "Pairs are", "choice", "dark", ["dark", "light"]),
         CHANNEL_ROW,
         ("min_contrast", "Minimum edge contrast", "float", 8.0, (0.5, 200.0, 0.5)),
-        ("expected_width", "Expected width (px, 0 = any)", "float", 0.0, (0.0, 5000.0, 0.5)),
-        ("width_tolerance", "Accept widths within (px, 0 = any)", "float", 0.0, (0.0, 5000.0, 0.5)),
         ("expect_count", "Expected pairs (0 = any)", "int", 0, (0, 500, 1)),
-        ("nominal_width", "Nominal width (0 = off)", "float", 0.0, (0.0, 100000.0, 0.01)),
-        ("tolerance", "Width tolerance", "float", 0.0, (0.0, 100000.0, 0.01)),
+        # one width: it had two -- "expected width" (px, dropped pairs of
+        # another width) and "nominal width" (mm once calibrated, failed them)
+        ("nominal_width", "Width (mm once calibrated, else px; 0 = any)", "float", 0.0,
+         (0.0, 100000.0, 0.01)),
+        ("tolerance", "Width tolerance (same unit)", "float", 0.0, (0.0, 100000.0, 0.01)),
         ("max_results", "Most pairs to report", "int", 20, (1, 500, 1)),
     ],
     "histogram": [
@@ -290,8 +313,10 @@ SCHEMA = {
         *TEXT_ROWS,
     ],
     "code_read": [
-        ("compare_barcode", "Compare barcode with barcode scanned", "bool", False, None),
+        BARCODE_ROW,
+        CODE_ROW,
         ("datamatrix", "Try DataMatrix", "bool", True, None),
+        ("ai_qr", "AI QR reader when the others fail", "bool", True, None),
         ("timeout_ms", "Decode timeout (ms)", "int", 800, (50, 10000, 50)),
         ("expect_regex", "Expected pattern", "text", "", None),
     ],
@@ -307,7 +332,6 @@ SCHEMA = {
         ("max_defects", "Detections allowed before rejecting", "int", 0, (0, 999, 1)),
         ("only_classes", "Only these classes", "strlist", [], None),
         ("min_area", "Ignore boxes below (px)", "int", 0, (0, 1000000, 10)),
-        ("use_gpu", "Use GPU if available", "bool", False, None),
     ],
     "yolo_defect": [
         *INFERENCE_ROWS,
@@ -317,16 +341,21 @@ SCHEMA = {
         ("max_defects", "Allowed defects", "int", 0, (0, 999, 1)),
         ("only_classes", "Only these classes", "strlist", [], None),
         ("min_area", "Ignore boxes below (px)", "int", 0, (0, 1000000, 10)),
-        ("use_gpu", "Use GPU if available", "bool", False, None),
     ],
     "measure_length": [
         ("axis", "Measure along", "choice", "x", ["x", "y"]),
         ("polarity", "Edge polarity", "choice", "any", ["any", "dark_to_light", "light_to_dark"]),
         ("min_contrast", "Minimum contrast", "float", 2.0, (0.1, 100.0, 0.1)),
         ("max_edges", "Edges to find", "int", 2, (2, 20, 1)),
-        ("mm_per_px", "Scale (mm/px, 0=auto)", "float", 0.0, (0.0, 100.0, 0.0001)),
-        ("nominal_mm", "Nominal (mm)", "float", 0.0, (0.0, 100000.0, 0.001)),
-        ("tolerance_mm", "Tolerance (mm)", "float", 0.05, (0.0, 1000.0, 0.001)),
+        ("known_mm", "Known length (mm) - sets the job's pixels to mm", "float", 0.0,
+         (0.0, 100000.0, 0.0001)),
+        ("mm_per_px", "Scale (mm per pixel, 0 = the job's scale)", "float", 0.0,
+         (0.0, 100.0, 0.000001)),
+        ("nominal_mm", "Nominal length (mm, 0 = only measure)", "float", 0.0,
+         (0.0, 100000.0, 0.001)),
+        ("tolerance_mm", "Tolerance (± mm)", "float", 0.05, (0.0, 1000.0, 0.001)),
+        ("pick", "Edges measured", "choice", "strongest", ["strongest", "ends"]),
+        ("end_window", "Edge search at each end (px)", "int", 20, (3, 2000, 1)),
     ],
 }
 
@@ -408,6 +437,18 @@ GROUPS = [
 LEGACY_TYPES = {"text_detect": "ocr", "ocr_auto": "ocr",
                 "yolo_defect": "yolo_detect", "anomaly": "trained_surface"}
 
+# The fixture: the job's first check that finds the part, which the checks
+# after it follow. It can be edited, re-taught and switched off, never
+# deleted -- deleting it left every region at its teach-picture place without
+# a word. Further Locate checks added later can be deleted.
+FIXED_TYPES = {"align", "fixture_npoint"}
+
+
+def deletable(tools, ids):
+    """`ids` without the job's fixture (its first FIXED_TYPES check), in order."""
+    fixed = next((t.get("id") for t in tools if t.get("type") in FIXED_TYPES), None)
+    return [i for i in ids if i != fixed]
+
 
 def defaults(tool_type):
     d = {"enabled": True, "critical": True, "angle": 0.0, "shape": "rect",
@@ -461,20 +502,20 @@ ADVANCED_TYPES = {
 ESSENTIAL = {
     "align": ["min_score", "angle_range"],
     "calibrate_scale": ["known_mm", "axis"],
-    "presence": ["min_score"],
+    "presence": ["min_score", "check_seated"],
     "count_template": ["expect_count", "template_roi", "min_score"],
     "count_blob": ["expect_count", "threshold", "invert", "min_area"],
     "color_classify": ["expect", "deltaE_max", "source"],
     "led_glow": ["expect_state", "source"],
     "defect_diff": ["threshold", "min_area", "max_defects"],
     "anomaly": ["model", "threshold"],
-    "ocr": ["expect_contains", "compare_barcode", "min_confidence"],
+    "ocr": ["expect_contains", "compare_barcode", "code_from_text", "min_confidence"],
     "ocv": ["expect_text", "expect_regex", "min_confidence"],
     "ocr_auto": ["expect_contains", "min_confidence"],
     "text_detect": ["expect_contains", "min_confidence"],
-    "code_read": ["compare_barcode", "expect_regex", "datamatrix"],
-    "measure_length": ["nominal_mm", "tolerance_mm", "axis"],
-    "caliper": ["expect_count", "expected_width", "width_tolerance"],
+    "code_read": ["compare_barcode", "code_from_text", "expect_regex", "datamatrix"],
+    "measure_length": ["nominal_mm", "tolerance_mm", "known_mm", "mm_per_px", "pick"],
+    "caliper": ["expect_count", "nominal_width", "tolerance"],
     "find_line": ["polarity", "min_contrast"],
     "find_circle": ["polarity", "min_contrast"],
     "find_ellipse": ["polarity", "min_contrast"],
@@ -511,9 +552,26 @@ HELP = {
                        "part must be the scanned code, or the part is NG - Barcode not "
                        "good - and its other checks are skipped. Checking it moves this "
                        "check to just after the fixture.",
+    "code_from_text": "The camera reads the part's code here, instead of a barcode scanner: "
+                      "what it reads must pass the barcode rule in Settings > Barcode "
+                      "(starts with, number of characters), or the part is NG and its "
+                      "other checks are skipped. The code names the folder of the result "
+                      "pictures and the XML. Scanning is not asked for while a job has "
+                      "this on. Checking it moves this check to just after the fixture.",
     "ignore_stray_marks": "A pad, a solder joint or the next part at the edge of the box is "
                           "sometimes read as a letter, differently on each picture. On, those "
                           "are left out so one part gives one result every run.",
+    "check_seated": "Part present on its own asks only whether the part is there, and a "
+                    "lifted, tilted or half-soldered part is. Ticked, the part must also be "
+                    "where it belongs (after Locate part) and look like the reference part all "
+                    "over: a raised end, a missing solder fillet or a shadow under it fails.",
+    "max_shift": "How far from its place the part may be found, in pixels, once the board has "
+                 "been located. A part lifted at one end or pushed off its pads moves.",
+    "max_change": "How large a patch of the part may look different from the reference, as a "
+                  "share of the box. Good pictures in the Train tab raise it to what good parts "
+                  "need on their own.",
+    "change_level": "How much darker or brighter a pixel must be, after matching overall "
+                    "brightness, to count as changed. Raise it for shiny parts.",
     "min_score": "How closely it must match the reference, 0 to 1. Lower it if good parts are "
                  "missed; raise it if wrong parts get through.",
     ("align", "min_score"): "How closely the part must match the reference, 0 to 1. Lower it if "
@@ -554,6 +612,15 @@ HELP = {
                          "instead of counting what is found.",
     "nominal_mm": "The dimension on the drawing, in millimetres.",
     "tolerance_mm": "How far from nominal is still acceptable, in millimetres.",
+    "known_mm": "Put this check across something of known length (a ruler, a gauge block, "
+                "a part's width) and type that length: what it measures on the teach picture "
+                "becomes the job's scale, pixels to mm, for every length check. 0 = not used.",
+    "mm_per_px": "Millimetres per pixel for this check alone, typed exactly. 0 uses the job's "
+                 "scale (set by a check's Known length), which follows the camera's picture "
+                 "size by itself.",
+    "pick": "strongest: the strongest edges in the box. ends: the strongest edge near each "
+            "end of the box - as a check drawn as a line measures.",
+    "end_window": "With 'ends': how far in from each end of the box an edge is looked for.",
     "polarity": "Which way the edge goes: dark to light, light to dark, or either.",
     "min_contrast": "How strong an edge must be to count. Raise it to ignore faint texture.",
     "model": "The trained model file, kept in the project's models folder.",
@@ -561,7 +628,9 @@ HELP = {
     "expect_total": "How many objects should be found. 0 accepts any number.",
     "max_delta_e": "The largest colour difference from the reference still accepted.",
     "expression": "Accept when this is true, like count_blob_1.count == 4.",
-    "expected_width": "The width of each bar or gap in pixels. 0 accepts any width.",
+    ("caliper", "nominal_width"): "The width of each bar or gap: in millimetres once a Calibrate "
+                                  "scale check has run, in pixels before. 0 accepts any width.",
+    ("caliper", "tolerance"): "How far from that width a pair may be, in the same unit.",
     "width_tolerance": "How far from the expected width is still acceptable.",
     "min_value": "Accept only when at least this. 0 means no lower limit.",
     "max_value": "Accept only when at most this. 0 means no upper limit.",

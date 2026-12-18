@@ -50,6 +50,7 @@ from vision_station.core import imio
 from vision_station.core.schema import GROUPS, LABELS, SCHEMA, defaults
 
 from vision_station import paths
+from vision_station.ui import theme
 
 HERE = paths.APP_DIR        # projects/ is here (beside the .exe when packaged)
 
@@ -73,12 +74,12 @@ TRAINING_HELP = """Building your own detector
 
 5  Check dataset          Tells you what is thin before you spend GPU hours.
 
-6  Export for training    Writes images, labels, data.yaml and train.py.
+6  Export for training    Writes images, labels, data.yaml and train.bat.
 
-7  On a GPU machine       pip install ultralytics
-                          python train.py
+7  On a PC with a GPU     train.bat - Vision on Rust: put vforge.exe
+                          (models\\forge) beside it; any graphics card
 
-                          Read the mAP50 it prints at the end:
+                          Read the best mAP50 it prints:
                             above 0.95   ready for the line
                             0.85 - 0.95  usable, expect occasional misses
                             below 0.85   label more images, not more epochs
@@ -86,7 +87,7 @@ TRAINING_HELP = """Building your own detector
 8  Bring back best.onnx   Put it in the model's models folder, add a
                           "Detect with YOLO" tool and set its Model file.
                           No GPU is needed to run it."""
-IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+IMG_EXT = (".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")
 
 STYLE = """
 /* Instrument panel, not a web page. Low-chroma greys so the only saturated
@@ -343,8 +344,9 @@ class PropertySheet(QWidget):
             "An ellipse uses the same X/Y/W/H box, inscribed. Pixels outside it "
             "are neutralised so round pads, screw heads and LEDs do not drag in "
             "their square corners.<br><br>"
-            "Click a region to select it. Shift-click to add another. Drag on empty "
-            "canvas to marquee-select several. Alt-drag or Ctrl+D duplicates. "
+            "Click a region to select it. Shift-click to add another. Hold the left "
+            "button on the picture to drag it; Shift-drag on empty canvas to "
+            "marquee-select several. Alt-drag or Ctrl+D duplicates. "
             "Arrow keys nudge.")
         tips.setWordWrap(True)
         tips.setObjectName("hint")
@@ -407,6 +409,7 @@ class PropertySheet(QWidget):
         if trimmed:
             byname = {r[0]: r for r in rows}
             rows = [byname[k] for k in essential if k in byname]
+        bools = {}
         for key, lab, kind, dv, extra in rows:
             val = p.get(key, dv)
             if kind == "int":
@@ -419,13 +422,14 @@ class PropertySheet(QWidget):
                 w = QDoubleSpinBox()
                 w.setRange(float(extra[0]), float(extra[1]))
                 w.setSingleStep(float(extra[2]))
-                w.setDecimals(max(2, len(str(extra[2]).split(".")[-1])))
+                w.setDecimals(max(2, len(("%.10f" % float(extra[2])).rstrip("0").split(".")[-1])))
                 w.setValue(float(val if val is not None else 0))
                 w.valueChanged.connect(lambda v, k=key: self._set(k, v))
             elif kind == "bool":
                 w = QCheckBox()
                 w.setChecked(bool(val))
                 w.toggled.connect(lambda v, k=key: self._set(k, v))
+                bools[key] = w
             elif kind == "choice":
                 w = QComboBox()
                 w.addItems(extra)
@@ -478,6 +482,7 @@ class PropertySheet(QWidget):
                     h.setObjectName("fieldHelp")
                     h.setWordWrap(True)
                     self.form.addRow("", h)
+        self._exclusive(bools)
         if self.simple and essential is not None and len(essential) < len(SCHEMA.get(tool["type"], [])):
             more = QPushButton("Show fewer settings" if self.show_all else
                                "Show all settings  (%d)" % len(SCHEMA.get(tool["type"], [])))
@@ -499,6 +504,25 @@ class PropertySheet(QWidget):
         self.rcapture.setCurrentIndex(max(0, j))
         guard_wheel(self.settings)
         self._loading = False
+
+    def _exclusive(self, bools):
+        """Settings that cannot both be on (schema.EXCLUSIVE): one ticked
+        greys the other out ("Use this as the part's code" and "Compare
+        barcode with barcode scanned")."""
+        from vision_station.core.schema import EXCLUSIVE
+        for a, b in EXCLUSIVE:
+            wa, wb = bools.get(a), bools.get(b)
+            if wa is None or wb is None:
+                continue
+
+            def sync(_v=None, wa=wa, wb=wb):
+                wb.setEnabled(not wa.isChecked())
+                wa.setEnabled(not wb.isChecked())
+            if wa.isChecked() and wb.isChecked():
+                wb.setChecked(False)          # a recipe with both on: the code wins
+            sync()
+            wa.toggled.connect(sync)
+            wb.toggled.connect(sync)
 
     def _set(self, key, val):
         if self._loading or not self.tool:
@@ -1051,7 +1075,7 @@ class MainWindow(QMainWindow):
             for act in bar.actions():
                 name = self.CLASSIC_ICONS.get(act.text())
                 if name:
-                    act.setIcon(icons.icon(name, ink="#DCE3EA"))   # light ink on the dark theme
+                    act.setIcon(icons.icon(name, ink=theme.color("ink")))   # the theme's ink (design.py)
 
     def _build_status(self):
         sb = QStatusBar()
@@ -1113,7 +1137,7 @@ class MainWindow(QMainWindow):
             "Wheel            zoom\n\n"
             "Click            select a region\n"
             "Shift + click    add to selection\n"
-            "Drag empty area  marquee select\n"
+            "Drag empty area  pan (Shift + drag: marquee)\n"
             "Alt + drag       duplicate\n"
             "Arrows           nudge 1 px  (Shift = 10 px)\n"
             "Shift while resizing keeps the aspect ratio\n\n"
@@ -1241,7 +1265,7 @@ class MainWindow(QMainWindow):
         if not d:
             return
         paths, _ = QFileDialog.getOpenFileNames(self, "Add test images", "",
-                                                "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                                                "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
         import shutil
         for p in paths:
             try:
@@ -1619,6 +1643,13 @@ class MainWindow(QMainWindow):
         self.delete_ids(self.canvas.selected_ids() or self.selected_ids())
 
     def delete_ids(self, ids):
+        from vision_station.core.schema import deletable
+        asked = list(ids or [])
+        ids = deletable(self.spec.get("tools", []), asked)
+        if len(ids) < len(asked):
+            self.statusBar().showMessage(
+                "The fixture every check follows cannot be deleted "
+                "(open it to change it, or switch it off)", 6000)
         if not ids:
             return
         self.history.break_coalesce()
@@ -1871,7 +1902,8 @@ class MainWindow(QMainWindow):
     # ----------------------------------------------------------- palette
     TOOLS = [
         ("select",       "V", "Select",         "Click a region to select it. "
-         "Shift-click to add, drag empty space to marquee."),
+         "Shift-click to add. Hold on the picture to drag it; Shift-drag empty "
+         "space to marquee."),
         ("draw_rect",    "R", "Rectangle",      "Drag on the image to draw a "
          "rectangular region."),
         ("draw_ellipse", "E", "Ellipse",        "Drag to draw a round region. "
@@ -2035,7 +2067,7 @@ class MainWindow(QMainWindow):
         if images is None:
             paths, _ = QFileDialog.getOpenFileNames(
                 self, "Checkerboard photographs - 8 to 15, reaching the frame corners",
-                self.project.folder, "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                self.project.folder, "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
             if not paths:
                 return None
             images = [imio.imread(pth) for pth in paths]
@@ -2838,7 +2870,7 @@ class MainWindow(QMainWindow):
 
     def open_image(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open image", "",
-                                              "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
+                                              "Images (*.png *.jpg *.jpeg *.avif *.bmp *.tif *.tiff)")
         if not path:
             return
         img = imio.imread(path)
@@ -2985,9 +3017,9 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "Exported",
             "%d training and %d validation images, %d classes.\n\nWritten to:\n%s\n\n"
-            "Copy that folder to a machine with an NVIDIA GPU and run:\n\n"
-            "    pip install ultralytics\n    python train.py\n\n"
-            "It prints the path to best.onnx when it finishes. Bring that file back "
+            "Copy that folder to a PC with a graphics card, put Vision on Rust's "
+            "vforge.exe (models\\forge) beside it and run:\n\n    train.bat\n\n"
+            "The model is runs\\best.onnx when it finishes. Bring that file back "
             "here, put it in the model's models folder, and point a 'Detect with "
             "YOLO' tool at it."
             % (info["train"], info["val"], info["classes"], info["path"]))
@@ -3373,7 +3405,7 @@ class MainWindow(QMainWindow):
             self.runTimer.start(0)
         else:
             self.aCont.setText("Run continuous")
-            self.aCont.setIcon(icons.icon("run_continuous", ink="#DCE3EA"))
+            self.aCont.setIcon(icons.icon("run_continuous", ink=theme.color("ink")))
             self.runTimer.stop()
         self._sync_run_buttons()
 

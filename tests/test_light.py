@@ -146,7 +146,8 @@ def test_the_controller_is_handed_back_as_found():
     lt = _light(dev, always_on=False, set_brightness=True, brightness=[200, 0, 0, 0])
     assert dev.level[1] == 200 and not dev.on[1]
     lt.shutdown()
-    assert dev.level[1] == 9 and dev.on[1], "not back to its own brightness, light on"
+    # 12-16: its own brightness back; the light left off as the application had it
+    assert dev.level[1] == 9 and not dev.on[1], "not back to its own brightness"
     assert dev.closed
     lt.shutdown()                                        # twice is harmless
 
@@ -306,6 +307,8 @@ def test_a_run_lights_the_camera_picture_only(qb, qapp, monkeypatch):
         return ref.copy()
     monkeypatch.setattr(src, "grab", grab)
     src.mode = "camera"
+    # a job with its own level (one without is matched first: its own test)
+    qb.station.projects[pid].spec["light_level"] = 9
     assert qb.station.run_once(gate=False)
     qb.station.wait(60)
     assert seen == [True], "the light was not on while the camera's picture was taken"
@@ -323,9 +326,11 @@ def test_a_run_lights_the_camera_picture_only(qb, qapp, monkeypatch):
     qb.station.wait(60)
     assert not dev.on[1], "on after Stop"
 
-    qb.station.shutdown = lambda: None                    # closed by the fixture
+    # Station.shutdown stays real: the fixture's close calls it to join the
+    # inspection and preview threads; stubbed out, Qt aborted the process
+    # after every test had passed (exit 0xC0000409).
     qb.station.light.shutdown()
-    assert dev.on[1], "not handed back on when the application closes"
+    assert not dev.on[1], "12-16: off between pictures, then switched on by the close"
 
 
 def test_the_light_page_round_trips_and_switches(qb, qapp):
@@ -337,25 +342,24 @@ def test_the_light_page_round_trips_and_switches(qb, qapp):
     page = dlg.lightPage
     page.enabled.setChecked(True)
     page.port.setEditText("COM7")
-    page.alwaysOn.setChecked(False)
-    page.setBright.setChecked(True)
-    page.sliders[0].setValue(77)
-    assert page.levels[0].value() == 77, "slider and box out of step"
-    page.levels[0].setValue(88)
-    assert page.sliders[0].value() == 88
+    page.whenPicture.setChecked(True)
+    assert not page.alwaysOn.isChecked()
+    page.level.setValue(88)
     assert page.test(True) and dev.on[1]
-    _pump(qapp, 0.3)                                      # the light follows the slider
+    _pump(qapp, 0.3)                                      # the light follows the number
     assert dev.level[1] == 88
     assert page.test(False) and not dev.on[1]
-    assert page.read() == {1: 88}
     page.auto.setChecked(True)
     dlg._ok()
     from vision_station.hardware import light
     saved = light.load(qb._settings())
     assert saved["port"] == "COM7" and saved["auto"] and not saved["always_on"]
     assert saved["brightness"][0] == 88 and saved["set_brightness"]
+    assert saved["target"] == "reference"
     assert not dev.on[1], "Done did not put the rule back in charge"
-    assert not page._level_rows[1].isVisible() or page.channels.value() > 1
+    # the simple page: no sliders, no per-channel rows
+    from PySide6.QtWidgets import QSlider
+    assert not page.findChildren(QSlider)
 
 
 def test_the_light_waits_before_and_stays_on_after_the_picture(qb, qapp, monkeypatch):
@@ -376,6 +380,8 @@ def test_the_light_waits_before_and_stays_on_after_the_picture(qb, qapp, monkeyp
     src.mode = "camera"
     t0 = time.perf_counter()
     assert qb.station.run_once(gate=False)
+    while not lit_for and time.perf_counter() - t0 < 3:
+        _pump(qapp, 0.005)                 # the picture is taken on the camera's thread
     assert lit_for[0] >= 0.24, "the picture was taken %.0f ms after the light came on" % (
         lit_for[0] * 1000)
     assert dev.on[1], "off the moment the picture was taken"
@@ -389,11 +395,12 @@ def test_the_light_waits_before_and_stays_on_after_the_picture(qb, qapp, monkeyp
     qb.apply_light(dict(lt.cfg, on_before_ms=0, off_after_ms=150), save=False)
     seen = []
     monkeypatch.setattr(src, "grab", lambda: (seen.append(dev.on[1]), ref.copy())[1])
-    qb.station.run_once(gate=False)
+    assert qb.station.run_once(gate=False)
     qb.station.wait(60)
-    qb.station.run_once(gate=False)
+    assert qb.station.run_once(gate=False)
+    # the picture is taken on the camera's thread, after run_once returns
+    qb.station.wait(60)
     assert seen == [True, True]
-    qb.station.wait(60)
 
 
 def test_settle_waits_only_for_what_is_left():
@@ -410,7 +417,7 @@ def test_settle_waits_only_for_what_is_left():
 
 
 def test_a_shiny_teach_picture_does_not_turn_the_light_down():
-    ref = _picture(0.43, clipped=0.06)                   # the uop teach picture: 6 % white
+    ref = _picture(0.43, clipped=0.06)                   # a real job's teach picture: 6 % white
     cfg = {"target": "reference", "max_clipped": 0.5}
     assert L.clip_limit(cfg, ref) > 0.07
     assert L.next_level(200, 0.43, 0.05, 0.43, L.clip_limit(cfg, ref)) == 200
@@ -422,13 +429,20 @@ def test_a_switched_light_holds_the_cameras_white_balance(qb, qapp, monkeypatch)
     from vision_station.ui import main_window as V
     from vision_station.ui.settings_dialog import load_camera_settings, save_camera_settings
     calls = []
+    # the camera's colour gains, left pink; a white label seen under a light
+    # the sensor shows strongly green (blue x0.3, red x0.35 at gain 1)
+    gains = {"Red": 4.67, "Green": 1.0, "Blue": 6.11}
 
     class Handle:
         backend = "pylon"
 
         def frame_after(self, *a, **k):
             calls.append("frame")
-            return np.zeros((4, 4, 3), np.uint8)
+            img = np.zeros((200, 200, 3), np.float32)
+            img[:] = (20, 60, 20)                         # green board
+            w = 150.0
+            img[60:140, 60:140] = (w * 0.3 * gains["Blue"], w, w * 0.35 * gains["Red"])
+            return np.clip(img, 0, 255).astype(np.uint8)
 
         def call(self, fn):
             class PC:
@@ -440,7 +454,17 @@ def test_a_switched_light_holds_the_cameras_white_balance(qb, qapp, monkeypatch)
 
                 @staticmethod
                 def white_balance_once():
-                    calls.append("once")
+                    calls.append("once")                  # the whole-picture balance: never
+                    return True
+
+                @staticmethod
+                def balance_ratios():
+                    return dict(gains)
+
+                @staticmethod
+                def set_balance_ratios(red, blue, green=1.0):
+                    calls.append("gains")
+                    gains.update(Red=red, Blue=blue)
                     return True
 
                 @staticmethod
@@ -466,7 +490,12 @@ def test_a_switched_light_holds_the_cameras_white_balance(qb, qapp, monkeypatch)
     while "stop" not in calls and time.time() - t0 < 5:
         _pump(qapp, 0.02)
     assert not load_camera_settings(qb._settings(), 0).auto_white_balance
-    assert [c for c in calls if c != "frame"] == ["off", "once", "stop"], calls
+    done = [c for c in calls if c != "frame"]
+    assert "once" not in done, "the camera's whole-picture balance was used (pink boards)"
+    assert done[0] == "off" and done[-1] == "stop" and "gains" in done, done
+    assert abs(0.35 * gains["Red"] - 1) < 0.05 and abs(0.3 * gains["Blue"] - 1) < 0.05, gains
+    kept = load_camera_settings(qb._settings(), 0)
+    assert abs(kept.balance_red - gains["Red"]) < 0.01, "the gains were not kept"
     assert not dev.on[1], "the light stayed on after balancing"
     calls.clear()
     assert qb._keep_camera_balance() is False and not calls, "balanced again"
@@ -518,7 +547,12 @@ def test_find_best_level_tries_each_level_and_leaves_the_best(monkeypatch):
     lt = _light(dev, always_on=False, on_before_ms=0)
     seen = []
     result = lt.tune(scene.grab, progress=lambda i, n, row: seen.append(row["level"]))
-    assert seen == list(T.LEVELS)
+    assert seen[:len(T.LEVELS)] == list(T.LEVELS)
+    # 12-16: then in steps of 5 around the best coarse level, not 32 apart
+    coarse = T.choose(T.score([r for r in result["rows"] if r["level"] in T.LEVELS]))
+    fine = seen[len(T.LEVELS):]
+    assert fine and all(abs(lv - coarse["level"]) <= T.FINE_SPAN and lv % 5 == coarse["level"] % 5
+                        for lv in fine), (coarse["level"], fine)
     assert 64 <= result["level"] <= 176 and dev.level[1] == result["level"] and result["ai"]
     assert not dev.on[1], "the light stayed on after tuning"
     assert "Light level %d" % result["level"] in T.describe(result)
@@ -557,6 +591,9 @@ def test_teaching_with_the_best_light(qb, qapp, monkeypatch):
     src = qb.station.sources[pid]
     ref = qb.station.projects[pid].reference
     src.mode = "camera"
+    # the picture must be the one taken at the level chosen, pixel for
+    # pixel: the clearer-colour step (tests/test_jobs_picture_1217.py) off
+    qb._settings().setValue("vivid_pictures", False)
     lit = []
 
     def grab():
@@ -573,7 +610,10 @@ def test_teaching_with_the_best_light(qb, qapp, monkeypatch):
     assert got is not None and got["level"] is not None
     assert all(on for on, _lv in lit), "a picture was taken with the light off"
     level = ed._last_best_light["level"]
-    assert lit[-1] == (True, level), "the teach picture was not taken at the chosen level"
+    # 12-16: the best five taken again to choose from, the AI's choice first
+    from vision_station.ui.main_window import PICK_PICTURES
+    assert lit[-PICK_PICTURES] == (True, level),         "the teach picture was not taken at the chosen level"
+    assert (got["image"] == np.uint8(min(255, level))).all(), "not the chosen picture"
     p = qb.station.projects[pid]
     assert p.spec["light_level"] == level
     with open(p.path, encoding="utf-8") as f:
@@ -715,3 +755,157 @@ def test_settings_applied_keep_what_is_owed(qb, qapp):
     dlg._ok()
     saved = light.load(qb._settings())
     assert saved["in_use"] and saved["home_levels"] == {"1": 0}, saved
+
+
+def test_a_camera_picture_carries_its_light_level(tmp_path):
+    from vision_station.core import imio
+    dev = FakeController(level=0)
+    lt = _light(dev, always_on=True)
+    lt.send_level(37)
+    assert L.level_now() == 37
+    img = (np.random.rand(40, 50, 3) * 255).astype(np.uint8)
+    for ext in ("png", "jpg"):
+        p = str(tmp_path / ("cam." + ext))
+        assert imio.imwrite(p, img, info=imio.light_info())
+        assert imio.read_info(p) == {"light_level": 37}
+        assert imio.imread(p).shape == img.shape
+    plain = str(tmp_path / "plain.png")
+    imio.imwrite(plain, img)
+    assert imio.read_info(plain) == {}
+
+
+def test_a_reference_with_no_level_is_matched_by_the_camera():
+    dev = FakeController(level=0)
+    lt = _light(dev, always_on=False)
+    lv = lt.match_reference(_picture(0.30), Scene(dev).grab)
+    assert lv and lv > 0
+    assert dev.level[1] == lv, "not left at the level found"
+    grey = 0.01 + 0.0012 * lv                             # what Scene shows at that level
+    assert abs(grey - 0.30) < 0.03, "the camera picture is not as bright as the reference"
+    assert not dev.on[1], "the light was left on after matching"
+
+
+def test_a_job_without_a_level_gets_one_before_its_picture(qb, qapp, monkeypatch):
+    dev = FakeController(level=0)
+    lt = qb.station.light
+    lt._opener = opener_for(dev)
+    qb.apply_light({"enabled": True, "port": "COM7", "always_on": False,
+                    "on_before_ms": 0, "off_after_ms": 0}, save=False)
+    pid = qb.station.jobs[0]["pid"]
+    p = qb.station.projects[pid]
+    src = qb.station.sources[pid]
+    p.spec.pop("light_level", None)
+    monkeypatch.setattr(src, "uses_camera", lambda: True)
+    scene = Scene(dev)
+    monkeypatch.setattr(src, "grab", scene.grab)
+    lv = qb.station.ensure_light_level(pid)
+    assert lv and p.spec["light_level"] == lv
+    import json
+    assert json.load(open(p.path, encoding="utf-8"))["light_level"] == lv, "not kept"
+    assert qb.station.ensure_light_level(pid) == lv, "matched again"
+
+
+def test_an_off_lost_to_a_silent_controller_is_sent_again(monkeypatch):
+    # 12-10 on the line: the controller stopped answering just as a run's
+    # light was released -- the 'off' was lost and nothing sent it again
+    # until the next picture, so the light stayed on
+    monkeypatch.setattr(L.Light, "RETRY_S", 0.2)
+    dev = FakeController()
+    lt = _light(dev, always_on=False)
+    lt.hold("run 1")
+    assert dev.lit()
+    dev.dead = True                          # no answer now
+    lt.release("run 1")
+    assert dev.on[1], "the fake should still be on (its off was lost)"
+    assert lt.error, "the lost off was not noticed"
+    dev.dead = False                         # answering again
+    end = time.monotonic() + 3.0
+    while dev.on[1] and time.monotonic() < end:
+        time.sleep(0.05)
+    assert not dev.on[1], "the light was left on after the controller came back"
+    lt.shutdown()
+
+
+def test_the_scanner_never_probes_the_lights_port():
+    from vision_station.hardware.auto_scanner import AutoReader
+    light = {"port": ""}
+    r = AutoReader({"mode": "auto", "auto_found": ["COM7", 9600, "E"]}, lambda c: None,
+                   lambda s, t: None, skip_ports=lambda: [light["port"]],
+                   ports=lambda: ["COM1", "COM7", "COM8"])
+    light["port"] = "COM7"                   # the light's settings read after the scanner started
+    c = r.candidates()
+    assert c and all(p != "COM7" for p, _b, _q in c), c
+
+
+# ---------------------------------------------------------------- 12-16 close
+def test_closing_leaves_a_light_switched_off_off():
+    """12-16: the operator switched the light off in Vision Station, closed
+    it, and the light came on -- the close always handed the controller back
+    'light on'. Now the light stays as the application left it."""
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=True, set_brightness=True, brightness=[120, 0, 0, 0])
+    assert dev.lit()
+    lt.test(False)                                       # Settings > Light: Light off
+    assert not dev.on[1]
+    lt.shutdown()
+    assert not dev.on[1], "the close switched the light back on"
+    assert dev.level[1] == 9, "the controller's own brightness was not put back"
+
+
+def test_closing_between_pictures_leaves_the_light_off():
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=False)
+    lt.hold("run 1")
+    lt.release("run 1")
+    assert not dev.on[1]
+    lt.shutdown()
+    assert not dev.on[1], "off between pictures, on after the close"
+
+
+def test_closing_with_the_light_on_leaves_it_on():
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=True)
+    lt.shutdown()
+    assert dev.on[1]
+
+
+def test_the_old_hand_back_switches_it_on_when_chosen():
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=False, on_close="on")
+    assert not dev.on[1]
+    lt.shutdown()
+    assert dev.on[1]
+
+
+def test_a_light_switched_on_by_hand_shows_on():
+    """Live Camera's switch: on by hand with 'only while taking pictures'
+    showed Off (is_on None) and the switch flipped itself back."""
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=False)
+    lt.test(True)
+    assert dev.on[1] and lt.lit is True
+    lt.test(False)
+    assert not dev.on[1] and lt.lit is False
+
+
+def test_the_close_is_logged(tmp_path, monkeypatch):
+    got = []
+    monkeypatch.setattr(L, "log", got.append)
+    dev = FakeController(level=9)
+    lt = _light(dev, always_on=False)
+    lt.shutdown()
+    assert any("closed" in m for m in got), got
+
+
+def test_the_light_page_keeps_what_the_close_does(qb, qapp):
+    from vision_station.hardware import light
+    dev = FakeController(level=0)
+    qb.station.light._opener = opener_for(dev)
+    qb.apply_light({"enabled": True, "port": "COM7", "always_on": False, "on_close": "on"})
+    dlg = qb.show_settings("light")
+    page = dlg.lightPage
+    assert page.closeOn.isChecked()
+    page.closeKeep.setChecked(True)
+    dlg._ok()
+    assert light.load(qb._settings())["on_close"] == "keep"
+    assert qb.station.light.cfg["on_close"] == "keep"

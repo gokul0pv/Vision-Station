@@ -1,5 +1,7 @@
-# PyInstaller recipe for VisionStation.exe -- run through packaging/build.py,
-# which makes the icon and version resource this file refers to.
+# PyInstaller recipe for VisionStation.exe and VisionResult.exe (the
+# result-only program, vision_station/results_app) in one folder -- run
+# through packaging/build.py, which makes the icon and version resource this
+# file refers to.
 #
 # One folder, not one file: a single-file program unpacks a gigabyte of Qt,
 # OpenCV and the camera driver into a temporary folder on every start.
@@ -12,13 +14,20 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 WORK = os.path.join(ROOT, "build", "app")          # icon and version file from build.py
 
 
+# Ultralytics-made models (AGPL-3.0) a developer PC may still hold: the
+# application ships only its own (Find parts: parts_general.onnx)
+NOT_SHIPPED = {"parts_yoloe26s.onnx", "parts_trained.onnx", "parts_general_rust_2026-12-07.onnx",
+               "parts_general_yolo11m_obb_2026-12-08.onnx",
+               "parts_general_rust_p5_2026-12-09.onnx"}
+
+
 def tree(src, dest, skip=("__pycache__", "results", "dataset")):
     """(file, folder-in-the-application) for every file under src."""
     out = []
     for root, dirs, files in os.walk(src):
         dirs[:] = [d for d in dirs if d not in skip]
         for f in files:
-            if f.endswith((".pyc", ".partial")):
+            if f.endswith((".pyc", ".partial", ".bak")) or f in NOT_SHIPPED:
                 continue
             rel = os.path.relpath(root, src)
             out.append((os.path.join(root, f), os.path.normpath(os.path.join(dest, rel))))
@@ -27,7 +36,10 @@ def tree(src, dest, skip=("__pycache__", "results", "dataset")):
 
 datas = []
 datas += tree(os.path.join(ROOT, "assets"), "assets")
-for sub in ("ocr", "backbone", "parts"):                 # the networks the application runs
+# the networks the application runs; forge = Vision on Rust (vforge.exe, the
+# teaching run's trainer, + WebView2Loader.dll and any CUDA files beside it);
+# cvai = OpenCV's AI QR reader and text upscaler (scripts/get_cv_ai_models.py)
+for sub in ("ocr", "backbone", "parts", "forge", "cvai"):
     if os.path.isdir(os.path.join(ROOT, "models", sub)):
         datas += tree(os.path.join(ROOT, "models", sub), os.path.join("models", sub))
 datas += tree(os.path.join(ROOT, "projects", "demo_led_panel"), os.path.join("demo", "demo_led_panel"))
@@ -35,8 +47,17 @@ datas += tree(os.path.join(ROOT, "projects", "demo_led_panel"), os.path.join("de
 # line PC can run it with plain Python. The user interface is not part of it.
 for f in glob.glob(os.path.join(ROOT, "vision_station", "**", "*.py"), recursive=True):
     rel = os.path.relpath(os.path.dirname(f), ROOT)
-    if not rel.replace("\\", "/").startswith(("vision_station/ui", "vision_station/glass")):
+    if not rel.replace("\\", "/").startswith(("vision_station/ui", "vision_station/glass",
+                                              "vision_station/results_app")):
         datas.append((f, rel))
+
+# the operator's Inspect view on Qt Quick (vision_station/ui/inspect/qml)
+datas += tree(os.path.join(ROOT, "vision_station", "ui", "inspect", "qml"),
+              os.path.join("vision_station", "ui", "inspect", "qml"))
+
+# the result program's page (HTML, CSS, JavaScript)
+datas += tree(os.path.join(ROOT, "vision_station", "results_app", "web"),
+              os.path.join("vision_station", "results_app", "web"))
 
 binaries = collect_dynamic_libs("pyzbar") + collect_dynamic_libs("pylibdmtx")
 # the icon fonts (Phosphor) QtAwesome draws the interface's icons from
@@ -51,8 +72,8 @@ excludes = [
     "PyQt5", "PyQt6",
     "pytest", "PyInstaller",
     "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick",
-    "PySide6.QtWebChannel", "PySide6.QtPdf", "PySide6.QtPdfWidgets", "PySide6.QtQuick",
-    "PySide6.QtQml", "PySide6.Qt3DCore", "PySide6.QtMultimedia", "PySide6.QtCharts",
+    "PySide6.QtWebChannel", "PySide6.QtPdf", "PySide6.QtPdfWidgets",
+    "PySide6.Qt3DCore", "PySide6.QtMultimedia", "PySide6.QtCharts",
     "PySide6.QtDataVisualization", "PySide6.QtSql", "PySide6.QtTest",
 ]
 
@@ -62,7 +83,18 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     # serial barcode scanners; qtawesome finds Qt through qtpy
-    hiddenimports=["PySide6.QtSerialPort", "qtawesome", "qtpy"],
+    hiddenimports=["PySide6.QtSerialPort", "qtawesome", "qtpy",
+                   # the scanner and the light on their COM ports (imported late)
+                   "serial", "serial.tools.list_ports",
+                   "vision_station.hardware.auto_scanner",
+                   # result pictures saved as AVIF (core/imio.py): Pillow's codec
+                   "PIL.Image", "PIL.AvifImagePlugin", "PIL._avif",
+                   # the Inspect view (made late, ui/inspect): Qt Quick, its
+                   # Shapes module (Stage.qml) and the engine process
+                   "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtQuickWidgets",
+                   "vision_station.ui.inspect.view", "vision_station.ui.inspect.models",
+                   "vision_station.ui.inspect.images", "vision_station.ui.inspect.backend",
+                   "vision_station.engine.host", "vision_station.engine.client"],
     excludes=excludes,
     noarchive=False,
 )
@@ -98,4 +130,34 @@ exe = EXE(
     console=False,
     upx=False,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="VisionStation", upx=False)
+
+# VisionResult.exe: the same program without teaching, its page drawn by Qt
+# WebEngine -- which Vision Station itself leaves out
+web = ["PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebChannel",
+       "PySide6.QtQuick", "PySide6.QtQml"]
+r = Analysis(
+    [os.path.join(SPECPATH, "launcher_result.py")],
+    pathex=[ROOT],
+    binaries=binaries,
+    datas=[],
+    hiddenimports=["PySide6.QtSerialPort", "qtawesome", "qtpy", "serial",
+                   "serial.tools.list_ports",
+                   "vision_station.hardware.auto_scanner",
+                   "PIL.Image", "PIL.AvifImagePlugin", "PIL._avif"] + web,
+    excludes=[e for e in excludes if e not in web and e != "PySide6.QtWebEngineQuick"],
+    noarchive=False,
+)
+r.binaries = [b for b in r.binaries if not _stray_pylon(b)]
+rexe = EXE(
+    PYZ(r.pure),
+    r.scripts,
+    [],
+    exclude_binaries=True,
+    name="VisionResult",
+    icon=os.path.join(WORK, "VisionResult.ico"),
+    version=os.path.join(WORK, "version.txt"),
+    console=False,
+    upx=False,
+)
+coll = COLLECT(exe, rexe, a.binaries + r.binaries, a.datas + r.datas,
+               name="VisionStation", upx=False)

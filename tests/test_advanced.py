@@ -351,10 +351,10 @@ def test_every_way_it_cannot_train_says_why_and_leaves_nothing(tmp_path, faked, 
     assert not os.path.exists(os.path.join(p.folder, "advanced"))
 
 
-def test_without_the_training_environment_it_says_so(tmp_path, faked):
+def test_without_the_training_environment_it_says_so(tmp_path, faked, monkeypatch):
+    monkeypatch.setattr(A, "forge_cmd", lambda: None)
     p = job(tmp_path)
     sess = A.Session(p, grabber())
-    sess.python = None
     st = run(sess)
     assert "training environment is not installed" in st["error"]
 
@@ -392,17 +392,17 @@ say(t="done", metrics={"precision": .99, "recall": .98, "map50": .97, "map": .8}
 def worker(tmp_path, monkeypatch):
     w = tmp_path / "fake_worker.py"
     w.write_text(FAKE_WORKER)
-    monkeypatch.setattr(A, "WORKER", str(w))
+    monkeypatch.setattr(A, "forge_cmd", lambda: [sys.executable, str(w)])
+    monkeypatch.setattr(A, "forge_size", lambda size=None: ("n", 4))
     monkeypatch.setattr(A.Session, "_validate", fake_validate)
     monkeypatch.setattr(A, "N_PICTURES", 2)
-    monkeypatch.setattr(A, "base_weights", lambda size=None: ("yolo11n.pt", 4))
     return w
 
 
 def test_the_workers_progress_reaches_the_window(tmp_path, worker, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "ok")
     p = job(tmp_path)
-    sess = A.Session(p, grabber(), python=sys.executable)
+    sess = A.Session(p, grabber())
     seen = []
     sess.start()
     while not sess.snapshot()["done"]:
@@ -420,14 +420,14 @@ def test_the_workers_progress_reaches_the_window(tmp_path, worker, monkeypatch):
 def test_out_of_graphics_memory_tries_again_with_smaller_batches(tmp_path, worker, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "oom")
     p = job(tmp_path)
-    st = run(A.Session(p, grabber(), python=sys.executable))
+    st = run(A.Session(p, grabber()))
     assert st["ok"], st["error"]
 
 
 def test_a_worker_that_crashes_is_reported_with_its_last_words(tmp_path, worker, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "crash")
     p = job(tmp_path)
-    st = run(A.Session(p, grabber(), python=sys.executable))
+    st = run(A.Session(p, grabber()))
     assert not st["ok"] and "driver gone" in st["error"], st["error"]
     assert not os.path.exists(os.path.join(p.folder, "advanced"))
 
@@ -435,7 +435,7 @@ def test_a_worker_that_crashes_is_reported_with_its_last_words(tmp_path, worker,
 def test_cancel_kills_the_worker_at_once(tmp_path, worker, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "slow")
     p = job(tmp_path)
-    sess = A.Session(p, grabber(), python=sys.executable).start()
+    sess = A.Session(p, grabber()).start()
     t = time.time()
     while sess.snapshot()["epoch"] < 1 and time.time() - t < 60:
         time.sleep(0.05)
@@ -447,11 +447,18 @@ def test_cancel_kills_the_worker_at_once(tmp_path, worker, monkeypatch):
     assert not os.path.exists(os.path.join(p.folder, "advanced"))
 
 
-def test_retraining_replaces_the_pictures_rather_than_adding_more(tmp_path, faked):
+def test_retraining_adds_the_new_pictures_to_the_earlier_ones(tmp_path, faked):
+    """Positions pile up: a re-teach after a tilted board learns the new
+    pictures and keeps the earlier teachings'; unticked, it starts over."""
     p = job(tmp_path)
     assert run(A.Session(p, grabber()))["ok"]
     p = Project(p.folder)
-    assert run(A.Session(p, grabber()))["ok"]
+    st = run(A.Session(p, grabber()))
+    assert st["ok"] and st["earlier"] == 3 and st["result"]["pictures"] == 6
+    assert len(glob.glob(os.path.join(p.folder, "advanced", "good", "good_*.png"))) == 6
+    assert len(glob.glob(os.path.join(p.folder, "training", "u0", "ok", "*"))) == 6
+    p = Project(p.folder)
+    assert run(A.Session(p, grabber(), keep_earlier=False))["ok"]
     assert len(glob.glob(os.path.join(p.folder, "training", "u0", "ok", "*"))) == 3
     A.remove(p.folder)
     assert not os.path.exists(os.path.join(p.folder, "advanced"))
@@ -630,7 +637,7 @@ def test_the_settings_switch_is_saved_and_off_where_training_is_impossible(qb, q
     sw.setChecked(True)
     assert qb.advanced_training_on()
     dlg.close()
-    monkeypatch.setattr(A, "can_train", lambda: (False, "no NVIDIA graphics card"))
+    monkeypatch.setattr(A, "can_train", lambda: (False, "no graphics card with 4 GB or more"))
     qb.set_advanced_training(False)
     dlg = SettingsDialog(qb, qb._settings(), qb=qb)
     assert not dlg.generalPage.useAdvanced.isEnabled()
@@ -734,11 +741,11 @@ def test_where_teaching_is_impossible_it_says_why(qb, qapp, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
     qb.set_advanced_training(True)
     qb.set_run_mode("teach")
-    monkeypatch.setattr(A, "can_train", lambda: (False, "no NVIDIA graphics card"))
+    monkeypatch.setattr(A, "can_train", lambda: (False, "no graphics card with 4 GB or more"))
     said = []
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: said.append(a[2]))
     assert qb.key_run_once() == {}
-    assert len(said) == 1 and "no NVIDIA graphics card" in said[0]
+    assert len(said) == 1 and "no graphics card with 4 GB" in said[0]
     assert qb.run_mode == "normal"
 
 
@@ -848,12 +855,9 @@ def test_a_check_failing_on_the_new_pictures_is_not_taught_from_them(tmp_path, f
 
 
 def test_a_bigger_model_trains_fewer_tiles_at_once():
-    s = A.base_weights("small")[1]
-    m = A.base_weights("medium")[1]
-    l = A.base_weights("large")[1]
+    s, m, l = (A.forge_size(k)[1] for k in ("small", "medium", "large"))
     assert s >= m >= l >= 1
-    assert os.path.basename(A.base_weights("medium")[0]) == "yolo11m.pt"
-    assert os.path.basename(A.base_weights("large")[0]) == "yolo11l.pt"
+    assert [A.forge_size(k)[0] for k in ("small", "medium", "large", "26-large")] ==         ["n", "s", "m", "m"]
 
 
 def test_the_model_size_setting_reaches_the_training(qb, qapp, monkeypatch):
@@ -944,3 +948,344 @@ def test_restore_defaults_on_general_and_security(qb, qapp, monkeypatch):
         lp.restore_defaults()
         assert lp.port.value() == 4100 and not lp.broadcast.isChecked()
     dlg.close()
+
+
+# ---------------------------------------------------------------- Vision on Rust
+FAKE_FORGE = r"""
+import json, os, sys
+a = sys.argv
+out = a[a.index("--out") + 1]
+with open(os.environ["FAKE_ARGS"], "a") as f:
+    f.write(json.dumps(a[1:]) + "\n")
+def say(**k):
+    print(json.dumps(k), flush=True)
+batch = int(a[a.index("--batch") + 1])
+if os.environ.get("FAKE_MODE") == "oom" and batch > 4:
+    say(t="error", message="wgpu: Out of memory while allocating a buffer"); sys.exit(1)
+say(t="start", epochs=2, batches=3, device="Vulkan(DiscreteGpu(0))")
+for e in (1, 2):
+    for b in (1, 2, 3):
+        say(t="batch", epoch=e, batch=b, batches=3)
+    say(t="epoch", epoch=e, epochs=2, metrics={"precision": .95, "recall": .97,
+                                               "map50": .99, "map": .8}, loss={"box": .1})
+for n in ("best.onnx", "best.vfm"):
+    open(os.path.join(out, n), "wb").write(n.encode())
+say(t="export", path="")
+say(t="done", metrics={"precision": .99, "recall": 1.0, "map50": 1.0, "map": .9},
+    model=os.path.join(out, "best.vfm"), onnx=os.path.join(out, "best.onnx"), seconds=1.0)
+"""
+
+
+@pytest.fixture
+def forge(tmp_path, monkeypatch):
+    w = tmp_path / "fake_vforge.py"
+    w.write_text(FAKE_FORGE)
+    args = tmp_path / "args.jsonl"
+    monkeypatch.setenv("FAKE_ARGS", str(args))
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    monkeypatch.setattr(A, "forge_cmd", lambda: [sys.executable, str(w)])
+    monkeypatch.setattr(A, "forge_size", lambda size=None: (
+        A.FORGE_SIZES.get(str(size or "small"), "n"), 16))
+    monkeypatch.setattr(A, "forge_base", lambda letter: None)
+    seen = {}
+
+    def val(self, onnx, pics, fixtures, zoom, items):
+        seen["zoom"], seen["onnx"] = zoom, onnx
+        return fake_validate(self, onnx, pics, fixtures, zoom, items)
+    monkeypatch.setattr(A.Session, "_validate", val)
+    monkeypatch.setattr(A, "N_PICTURES", 2)
+
+    def calls():
+        return [json.loads(l) for l in open(args)] if args.exists() else []
+    return {"calls": calls, "seen": seen}
+
+
+def _arg(cmd, k):
+    return cmd[cmd.index(k) + 1]
+
+
+def test_vision_forge_trains_by_default_at_640_and_installs_its_weights(tmp_path, forge):
+    p = job(tmp_path)
+    sess = A.Session(p, grabber())
+    assert sess.engine == "forge"
+    st = run(sess)
+    assert st["ok"], st["error"]
+    cmd = forge["calls"]()[0]
+    assert cmd[0] == "train" and _arg(cmd, "--size") == "n"
+    assert _arg(cmd, "--imgsz") == "640" and _arg(cmd, "--epochs") == str(A.FORGE_EPOCHS)
+    assert "--start" not in cmd
+    meta = json.load(open(os.path.join(p.folder, "advanced", "model.json")))
+    assert meta["engine"] == "forge" and meta["imgsz"] == 640 and meta["base"] == "forge-n"
+    # the tiles were cut for 1280: the 640 network sees them at half size
+    assert meta["zoom"] == pytest.approx(forge["seen"]["zoom"])
+    det = A.Detector(p.folder, meta)
+    assert det.src == int(round(640 / meta["zoom"]))
+    assert os.path.isfile(os.path.join(p.folder, "advanced", "model.vfm"))
+    assert st["result"]["metrics"]["recall"] == 1.0
+
+
+def _alive(proc):
+    return proc.poll() is None
+
+
+def test_leftover_trainer_on_the_job_is_ended_before_teaching(tmp_path, forge):
+    """2026-12-11: an app died mid-teaching, its trainer ran on, and the next
+    teaching ran a second one beside it (3+ hours). The leftover is ended."""
+    import subprocess
+    from vision_station.core import trainer_guard as G
+    p = job(tmp_path)
+    adv = os.path.join(p.folder, "advanced")
+    os.makedirs(adv, exist_ok=True)
+    # a "trainer" of the same program, still working in this job's folder
+    stale = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                              os.path.join(adv, "new", "runs")])
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        G.write_pid(adv, stale.pid)
+        st = run(A.Session(p, grabber()))
+        assert st["ok"], st["error"]
+        stale.wait(5)
+        assert not _alive(stale)
+        assert _alive(other)                     # one not on this job is left alone
+        assert not os.path.exists(os.path.join(adv, G.PID_FILE))
+    finally:
+        for q in (stale, other):
+            if _alive(q):
+                q.kill()
+
+
+def test_pid_file_of_another_program_is_not_ended(tmp_path):
+    import subprocess
+    from vision_station.core import trainer_guard as G
+    q = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        G.write_pid(str(tmp_path), q.pid)
+        assert G.stop_stale(str(tmp_path), r"C:\x\vforge.exe", wait_s=1) == []
+        assert _alive(q)
+    finally:
+        q.kill()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job object")
+def test_trainer_dies_when_the_app_dies(tmp_path):
+    """The app ended hard (crash, Task Manager): its trainer ends too."""
+    import subprocess
+    pid_out = tmp_path / "child.pid"
+    app = (
+        "import subprocess, sys, os\n"
+        "sys.path.insert(0, %r)\n"
+        "from vision_station.core import trainer_guard as G\n"
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "assert G.tie_to_app(c)\n"
+        "open(%r, 'w').write(str(c.pid))\n"
+        "os._exit(1)\n" % (os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(A.__file__)))), str(pid_out)))
+    r = subprocess.run([sys.executable, "-c", app], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 1, r.stderr
+    from vision_station.core import trainer_guard as G
+    pid = int(pid_out.read_text())
+    end = time.time() + 5
+    while G._image_name(pid) and time.time() < end:
+        time.sleep(0.1)
+    assert G._image_name(pid) is None
+
+
+def test_vision_forge_zoom_is_half_the_tiles_zoom(tmp_path, forge, monkeypatch):
+    p = job(tmp_path)
+    got = {}
+    real = A.Session._prepare
+
+    def prep(self, pics, fixtures):
+        r = real(self, pics, fixtures)
+        got["zoom"] = r[1]
+        return r
+    monkeypatch.setattr(A.Session, "_prepare", prep)
+    assert run(A.Session(p, grabber()))["ok"]
+    assert forge["seen"]["zoom"] == pytest.approx(got["zoom"] * 640 / A.IMGSZ)
+
+
+def test_vision_forge_retrains_from_the_jobs_own_model(tmp_path, forge):
+    p = job(tmp_path)
+    assert run(A.Session(p, grabber()))["ok"]
+    assert run(A.Session(p, grabber()))["ok"]
+    first, second = forge["calls"]()
+    assert _arg(second, "--start") == os.path.join(p.folder, "advanced", "model.vfm")
+    assert int(_arg(second, "--epochs")) < int(_arg(first, "--epochs"))
+    # another size is a different network: from scratch
+    assert run(A.Session(p, grabber(), model_size="medium"))["ok"]
+    third = forge["calls"]()[2]
+    assert _arg(third, "--size") == "s" and "--start" not in third
+
+
+def test_first_teaching_starts_from_the_general_parts_model(tmp_path, forge, monkeypatch):
+    base = tmp_path / "base_n.vfm"
+    base.write_bytes(b"vfm")
+    monkeypatch.setattr(A, "forge_base", lambda letter: str(base) if letter == "n" else None)
+    p = job(tmp_path)
+    assert run(A.Session(p, grabber()))["ok"]
+    first = forge["calls"]()[0]
+    assert _arg(first, "--start") == str(base)
+    assert _arg(first, "--epochs") == str(A.FORGE_EPOCHS_STARTED)
+    assert _arg(first, "--patience") == str(A.FORGE_PATIENCE)
+    # a re-teach starts from the job's own model, no more passes
+    assert run(A.Session(p, grabber()))["ok"]
+    second = forge["calls"]()[1]
+    assert _arg(second, "--start") == os.path.join(p.folder, "advanced", "model.vfm")
+    assert int(_arg(second, "--epochs")) <= A.FORGE_EPOCHS_STARTED
+    # no general model of that size: from nothing, all the passes
+    assert run(A.Session(p, grabber(), model_size="medium"))["ok"]
+    third = forge["calls"]()[2]
+    assert "--start" not in third and _arg(third, "--epochs") == str(A.FORGE_EPOCHS)
+
+
+def test_piled_up_pictures_get_fewer_moved_copies():
+    assert A.synth_per(A.N_PICTURES) == A.SYNTH_PER
+    assert A.synth_per(2 * A.N_PICTURES) == A.SYNTH_PER // 2
+    assert A.synth_per(A.MAX_GOOD) == 1
+    # the training pictures stay about a first teaching's
+    first = A.N_PICTURES * (1 + A.SYNTH_PER)
+    assert A.MAX_GOOD * (1 + A.synth_per(A.MAX_GOOD)) <= 1.6 * first
+
+
+def test_vision_forge_out_of_memory_halves_the_batch(tmp_path, forge, monkeypatch):
+    monkeypatch.setenv("FAKE_MODE", "oom")
+    p = job(tmp_path)
+    st = run(A.Session(p, grabber()))
+    assert st["ok"], st["error"]
+    assert [_arg(c, "--batch") for c in forge["calls"]()] == ["16", "8", "4"]
+
+
+def test_a_yolo_teachings_weights_are_replaced_by_vision_on_rusts(tmp_path, forge):
+    p = job(tmp_path)
+    os.makedirs(os.path.join(p.folder, "advanced"))
+    old = os.path.join(p.folder, "advanced", "model.pt")
+    open(old, "wb").write(b"yolo")
+    assert run(A.Session(p, grabber()))["ok"]
+    assert not os.path.exists(old)
+    assert "--start" not in forge["calls"]()[0]
+
+
+def test_with_vision_forge_any_big_enough_graphics_card_can_train(monkeypatch):
+    from vision_station.core import system_profile as SP
+    amd = {"gpus": [{"vendor": "AMD", "name": "Radeon RX 7600", "vram_gb": 8.0}]}
+    monkeypatch.setattr(SP, "current", lambda: (amd, SP.plan(amd)))
+    monkeypatch.setattr(A, "forge_cmd", lambda: ["vforge.exe"])
+    ok, why = A.can_train()
+    assert ok and "Vision on Rust" in why and "Radeon" in why
+    monkeypatch.setattr(A, "forge_cmd", lambda: None)
+    ok, why = A.can_train()
+    assert not ok and "vforge.exe" in why
+
+
+def test_an_old_yolo26_size_setting_reads_as_the_same_size(qb):
+    qb._settings().setValue("advanced_training/model", "26-large")
+    assert qb.advanced_model_size() == "large"
+
+
+def test_rounds_wait_for_the_board_and_take_one_picture_per_light_level(tmp_path, faked):
+    """Model teaching run on a camera: the board placed (tilted) by hand, then
+    ROUND pictures at the light levels in turn, as many rounds as wanted."""
+    class Light:
+        def __init__(self):
+            self.levels = []
+
+        def use_job_level(self, pid, level):
+            pass
+
+        def hold(self, token):
+            pass
+
+        def release(self, token):
+            pass
+
+        def settle(self):
+            pass
+
+        def job_level(self, pid, level):
+            return 100
+
+        def send_level(self, v):
+            self.levels.append(v)
+    p = job(tmp_path)
+    light = Light()
+    sess = A.Session(p, grabber(), light=light, pid="j", rounds=True).start()
+
+    def until(cond, what):
+        t0 = time.time()
+        while not cond(sess.snapshot()):
+            assert time.time() - t0 < 30, what
+            time.sleep(0.02)
+    until(lambda s: s["waiting"], "the first position was not waited for")
+    assert sess.snapshot()["taken"] == 0 and not sess.finish_capture(),         "trained with no pictures"
+    for k in (1, 2):
+        assert sess.take_round()
+        until(lambda s: s["waiting"] and s["taken"] == k * A.ROUND, "round %d" % k)
+    picture_levels = light.levels[:2 * A.ROUND]
+    assert sorted(set(picture_levels[:A.ROUND])) == sorted(
+        {max(1, min(255, int(round(100 * (1 + s))))) for s in A.LIGHT_STEPS}),         "a round did not go through every light level once"
+    assert sess.finish_capture()
+    assert sess.wait(60)
+    st = sess.snapshot()
+    assert st["ok"], st["error"]
+    assert st["result"]["pictures"] == 2 * A.ROUND
+    assert len(glob.glob(os.path.join(p.folder, "advanced", "good", "good_*.png"))) == 2 * A.ROUND
+
+
+def test_cancelled_while_waiting_for_the_board(tmp_path, faked):
+    p = job(tmp_path)
+    sess = A.Session(p, grabber(), rounds=True).start()
+    t0 = time.time()
+    while not sess.snapshot()["waiting"]:
+        assert time.time() - t0 < 30
+        time.sleep(0.02)
+    assert sess.cancel()
+    assert sess.wait(30) and sess.snapshot()["cancelled"]
+    assert not os.path.exists(os.path.join(p.folder, "advanced"))
+
+
+def test_the_window_takes_rounds_then_offers_the_live_test(qapp, tmp_path, faked):
+    from PySide6.QtWidgets import QMainWindow
+    from vision_station.ui.advanced_training import AdvancedTrainingDialog
+    win = QMainWindow()
+    win.show()
+    p = job(tmp_path)
+    s = A.Session(p, grabber(), rounds=True)
+    s.live_test = True
+    dlg = AdvancedTrainingDialog(win, s, "Job 1")
+    s.start()
+    dlg.show()
+    assert _pump(qapp, lambda: dlg.takeBtn.isEnabled() and dlg.roundBox.isVisible())
+    assert not dlg.trainBtn.isEnabled(), "Train offered before any picture"
+    dlg.takeBtn.click()
+    assert _pump(qapp, lambda: dlg.trainBtn.isEnabled(), 30)
+    assert str(A.ROUND) in dlg.trainBtn.text() and dlg.thumb.pixmap() is not None
+    dlg.trainBtn.click()
+    assert _pump(qapp, lambda: dlg.outcome == "ok", 60)
+    assert dlg.testBtn.isVisible() and not dlg.roundBox.isVisible()
+    dlg.testBtn.click()
+    assert s.want_live_test and not dlg.isVisible()
+    win.close()
+
+
+def test_the_live_test_shows_each_check_and_its_lowest_ai_confidence(qapp, tmp_path):
+    from vision_station.ui.live_test import LiveTestDialog
+    from vision_station.ui.main_window import records_for
+    p = job(tmp_path)
+    confs = iter([0.9, 0.4, 0.7])
+
+    def inspect(img):
+        res = p.inspect(img, source="live_test", keep_images=True)
+        c = next(confs, 0.7)
+        for t in res["tools"]:
+            t["values"] = dict(t.get("values") or {}, ai_confidence=c, ai_found=c > 0.5)
+        return res
+    dlg = LiveTestDialog(None, "Job 1", grabber(), inspect, records_for).start()
+    dlg.show()
+    assert _pump(qapp, lambda: dlg.frames >= 3, 30)
+    dlg.pauseBtn.setChecked(True)
+    assert "checks pass" in dlg.head.text()
+    rows = {dlg.table.item(i, 0).text(): dlg.table.item(i, 3).text()
+            for i in range(dlg.table.rowCount())}
+    assert rows["u0"] == "0.40", "the lowest confidence was not kept"
+    dlg.accept()
+    assert not dlg._thread.is_alive(), "the camera loop outlived the window"

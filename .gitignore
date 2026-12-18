@@ -44,6 +44,8 @@ local/
 models/ocr/
 models/backbone/
 models/parts/
+# OpenCV's small QR / super-resolution networks (get_cv_ai_models.py)
+models/cvai/
 
 # A crop of a production photograph; the tests that use it skip without it
 tests/testdata/real_led_band.png
@@ -59,5 +61,10 @@ dist/
 # the GPU training environment (PyTorch + Ultralytics), made by scripts/train_parts.py's instructions
 .venv-train/
 
-# YOLO base weights for training (scripts/train_parts.py downloads them)
+# YOLO base weights of the earlier Ultralytics trainer (no longer used)
 models/base/
+
+# Vision Forge trainer (built in the vision-forge repo, ~130 MB)
+models/forge/
+part_library/
+/recovery/

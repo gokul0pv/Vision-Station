@@ -18,6 +18,8 @@ since Cognex's icons are their copyright.
 """
 import os
 
+from vision_station import paths
+
 from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 
@@ -40,6 +42,10 @@ ACTIONS = {
                       '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" ' + _A + '/>'
                       '<path d="M19.8 3.8v3.5h-3.5" ' + _A + '/>',
     "stop": '<rect x="6.5" y="6.5" width="11" height="11" rx="2" ' + _F + '/>',
+    "pause": '<path d="M9 5.5v13M15 5.5v13" fill="none" stroke="{c}" stroke-width="2.2" '
+             'stroke-linecap="round"/>',
+    "light": '<path d="M12 3.5a6 6 0 0 0-3.5 10.9V17h7v-2.6A6 6 0 0 0 12 3.5z" ' + _S + '/>'
+             '<path d="M9.5 20h5" ' + _S + '/>',
     "open": '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" ' + _S + '/>',
     "save": '<path d="M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1z" ' + _S + '/>'
             '<path d="M8 4v5h7V4M8 20v-6h8v6" ' + _S + '/>',
@@ -75,6 +81,7 @@ ACTIONS = {
     "graphics": '<circle cx="9" cy="10" r="4.5" ' + _A + '/><rect x="11" y="12" width="8.5" height="7.5" rx="1" ' + _S + '/>',
     "guides": '<circle cx="12" cy="12" r="7.5" stroke-dasharray="2.4 2.2" ' + _A + '/>'
               '<path d="M12 3v4M12 17v4M3 12h4M17 12h4" ' + _S + '/>',
+    "ruler": '<path d="M3.5 16.5 16.5 3.5l4 4-13 13z" ' + _A + '/><path d="m7 13 1.5 1.5M10 10l2 2M13 7l1.5 1.5" ' + _S + '/>',
     "exposure": '<circle cx="12" cy="12" r="4" ' + _A + '/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4" ' + _S + '/>',
     "history": '<circle cx="12" cy="12" r="8.5" ' + _S + '/><path d="M12 7v5l3.5 2" ' + _A + '/>',
     "tag": '<path d="M3.5 12.5V4.5a1 1 0 0 1 1-1h8l8 8-9 9z" ' + _S + '/><circle cx="8" cy="8" r="1.6" ' + _F + '/>',
@@ -224,6 +231,8 @@ PHOSPHOR = {
     "network": ("wifi-high", False), "barcode": ("barcode", False), "photo": ("image", False),
     "sparkle": ("sparkle", True), "image_process": ("magic-wand", False),
     "find_picture": ("magnifying-glass", False), "light": ("lightbulb", False),
+    "warning": ("warning-circle", False), "check_circle": ("check-circle", False),
+    "run_view": ("monitor-play", False),
 }
 # tool type -> Phosphor name; drawn in its family's colour
 PHOSPHOR_TOOLS = {
@@ -332,7 +341,90 @@ def icon(name, ink=None, accent=None, on=None):
         else:
             ic = _render(_svg(ACTIONS[name], ink, acc), state=QIcon.Off)
             _cache[key] = _render(_svg(ACTIONS[name], on, on), ic=ic, state=QIcon.On)
+    if ink == INK and accent is None:
+        NAMES[_cache[key].cacheKey()] = (name, on)
     return _cache[key]
+
+
+# QIcon.cacheKey() -> (name, on) of every icon made in the theme's ink: a
+# change of theme redraws them (main_window._reicon), even those given to
+# menu items that never recorded their name -- they kept the old ink, dim
+# grey on a dark menu.
+NAMES = {}
+
+
+def name_of(ic):
+    return NAMES.get(ic.cacheKey()) if ic is not None and not ic.isNull() else None
+
+
+def set_label(label, name, size, ink_key=None, tool=False):
+    """A QLabel showing an icon that follows the theme: redrawn by
+    refresh_all() on a change of light/dark. ink_key: a theme colour name
+    ("accent", "critical_text"), or None for the theme's ink. tool: a tool
+    type's icon (tool_icon) rather than an action's."""
+    label.setProperty("vsIconLabel", [str(name), int(size), ink_key or "", bool(tool)])
+    _paint_label(label)
+
+
+def _paint_label(label):
+    spec = label.property("vsIconLabel")
+    if not spec:
+        return
+    name, size, ink_key, tool = spec
+    ink = None
+    if ink_key:
+        from vision_station.ui import theme
+        ink = theme.color(ink_key)
+    ic = tool_icon(name, ink) if tool else icon(name, ink=ink)
+    label.setPixmap(ic.pixmap(int(size), int(size)))
+
+
+def refresh_all():
+    """Every icon drawn in the theme's ink redrawn in the current one: menu
+    and toolbar actions, every button, list and tree rows, and labels bound
+    with set_label. Called by theme.apply() -- a change of light/dark used
+    to leave dark-ink icons on dark surfaces (invisible) in Settings, the
+    History page and the job editor."""
+    from PySide6.QtWidgets import (QAbstractButton, QApplication, QLabel, QListWidget,
+                                   QTreeWidget, QTreeWidgetItemIterator)
+    if QApplication.instance() is None:
+        return
+
+    def again(ic):
+        k = name_of(ic)
+        return icon(k[0], on=k[1]) if k else None
+    for w in QApplication.allWidgets():
+        for a in w.actions():
+            name = a.property("vsIcon")
+            if name:
+                a.setIcon(icon(name, on=a.property("vsIconOn") or None))
+                continue
+            ic = again(a.icon())
+            if ic is not None:
+                a.setIcon(ic)
+        if isinstance(w, QAbstractButton):
+            name = w.property("vsIcon")
+            ic = icon(name) if name and isinstance(name, str) else again(w.icon())
+            if ic is not None:
+                w.setIcon(ic)
+        elif isinstance(w, QLabel):
+            if w.property("vsIconLabel"):
+                _paint_label(w)
+        elif isinstance(w, QListWidget):
+            for i in range(w.count()):
+                it = w.item(i)
+                ic = again(it.icon())
+                if ic is not None:
+                    it.setIcon(ic)
+        elif isinstance(w, QTreeWidget):
+            it = QTreeWidgetItemIterator(w)
+            while it.value():
+                item = it.value()
+                for col in range(w.columnCount()):
+                    ic = again(item.icon(col))
+                    if ic is not None:
+                        item.setIcon(col, ic)
+                it += 1
 
 
 def tool_icon(tool_type, ink=None):
@@ -349,7 +441,22 @@ def tool_icon(tool_type, ink=None):
     return _cache[key]
 
 
+APP_ICON_DIR = os.path.join(paths.ASSETS, "icon")
+
+
 def app_icon():
+    """The application's icon (assets/icon): the full drawing from 32 px up,
+    the lens alone below that. Windows, the taskbar, the .exe and the
+    shortcuts all show this one picture."""
     if "app" not in _cache:
-        _cache["app"] = _render(_svg(APP, INK, INK), sizes=(16, 24, 32, 48, 64, 128, 256))
+        big = os.path.join(APP_ICON_DIR, "vision_station.svg")
+        small = os.path.join(APP_ICON_DIR, "vision_station_small.svg")
+        if os.path.isfile(big) and os.path.isfile(small):
+            ic = QIcon()
+            for path, sizes in ((small, (16, 20, 24)), (big, (32, 40, 48, 64, 96, 128, 256))):
+                with open(path, encoding="utf-8") as f:
+                    _render(f.read(), sizes=sizes, ic=ic)
+            _cache["app"] = ic
+        else:
+            _cache["app"] = _render(_svg(APP, INK, INK), sizes=(16, 24, 32, 48, 64, 128, 256))
     return _cache["app"]

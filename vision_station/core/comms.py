@@ -6,6 +6,10 @@ and exchange text lines (ending in \\n or \\r\\n, upper or lower case):
 
     TRIGGER                   inspect every job once
     TRIGGER <job>             inspect one job (its name or id)
+    TRIGGER [<job>] ID=<tag>  the same, with the controller's own part/trigger
+                              tag: every RESULT and DONE of that trigger ends
+                              with ID=<tag>, so a late answer can never be
+                              taken for the next part's (without ID: unchanged)
       -> RESULT <job> <PASS|FAIL|ERROR> <ms> <failed tools, or ->   one per job
       -> DONE <PASS|FAIL|INCOMPLETE> <number of jobs>
     GET <job>.<tool>.<value>  a value from the last run, e.g. frt_top.hole_spacing.value_px
@@ -20,11 +24,20 @@ A trigger that arrives while an inspection is running is answered BUSY, never
 queued silently: a controller has to know its trigger was not acted on. With
 broadcast on, every run -- from the line, a button or continuous mode -- is
 also sent to every connected client, for controllers that only listen.
+
+Limits, so one misbehaving client cannot hurt the station: a line longer than
+MAX_LINE bytes closes that connection, more than max_clients connections are
+refused, an optional idle timeout closes a silent client, and the server can
+listen on one address (the line's network card) instead of every one. No
+passwords or TLS: a PLC cannot do them.
 """
-from PySide6.QtCore import QObject, Signal
+import time
+
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QHostAddress, QTcpServer
 
 PROTOCOL_VERSION = 1
+MAX_LINE = 4096                 # bytes without a newline before a client is dropped
 
 
 class LineServer(QObject):
@@ -32,11 +45,19 @@ class LineServer(QObject):
     commandReceived = Signal(str)
     codeScanned = Signal(str)            # a valid barcode sent with CODE
 
-    def __init__(self, station, port=3000, broadcast=False):
+    def __init__(self, station, port=3000, broadcast=False, host="",
+                 max_clients=8, idle_s=0):
         super().__init__()
         self.station = station
         self.port = int(port)
         self.broadcast = bool(broadcast)
+        self.host = (host or "").strip()          # "" = every network card
+        self.max_clients = max(1, int(max_clients or 8))
+        self.idle_s = float(idle_s or 0)          # 0 = never close a quiet client
+        self._seen = {}
+        self._idle = QTimer(self)
+        self._idle.setInterval(1000)
+        self._idle.timeout.connect(self._close_idle)
         self.server = QTcpServer(self)
         self.server.newConnection.connect(self._accept)
         self.clients = []
@@ -52,13 +73,20 @@ class LineServer(QObject):
     def start(self):
         if self.server.isListening():
             return True
-        ok = self.server.listen(QHostAddress.Any, self.port)
+        addr = QHostAddress(self.host) if self.host else QHostAddress(QHostAddress.Any)
+        if self.host and addr.isNull():
+            self.error = "not an address: %s" % self.host
+            return False
+        ok = self.server.listen(addr, self.port)
         self.error = "" if ok else self.server.errorString()
         if ok:
             self.port = self.server.serverPort()      # port 0 -> the one chosen
+            if self.idle_s > 0:
+                self._idle.start()
         return ok
 
     def stop(self):
+        self._idle.stop()
         for sock in list(self.clients):
             sock.disconnectFromHost()
         self.clients.clear()
@@ -68,8 +96,14 @@ class LineServer(QObject):
     def _accept(self):
         while self.server.hasPendingConnections():
             sock = self.server.nextPendingConnection()
+            if len(self.clients) >= self.max_clients:
+                sock.write(b"ERROR too many connections\r\n")
+                sock.disconnectFromHost()
+                sock.deleteLater()
+                continue
             self.clients.append(sock)
             self._buffers[sock] = b""
+            self._seen[sock] = time.monotonic()
             sock.readyRead.connect(lambda s=sock: self._read(s))
             sock.disconnected.connect(lambda s=sock: self._gone(s))
             self.clientsChanged.emit(len(self.clients))
@@ -78,6 +112,7 @@ class LineServer(QObject):
         if sock in self.clients:
             self.clients.remove(sock)
         self._buffers.pop(sock, None)
+        self._seen.pop(sock, None)
         if self._pending and self._pending["sock"] is sock:
             self._pending["sock"] = None      # finish the run, just nobody to tell
         sock.deleteLater()
@@ -88,10 +123,28 @@ class LineServer(QObject):
             sock.write((line + "\r\n").encode("ascii", "replace"))
             sock.flush()
 
+    def _close_idle(self):
+        now = time.monotonic()
+        for sock in list(self.clients):
+            if now - self._seen.get(sock, now) > self.idle_s:
+                sock.disconnectFromHost()
+
     def _read(self, sock):
+        if sock not in self.clients:
+            return
+        self._seen[sock] = time.monotonic()
         self._buffers[sock] = self._buffers.get(sock, b"") + bytes(sock.readAll())
-        while b"\n" in self._buffers[sock]:
+        if len(self._buffers[sock]) > MAX_LINE and b"\n" not in self._buffers[sock][:MAX_LINE + 1]:
+            # no newline in 4 KB: not the protocol; it must not grow memory
+            self._buffers[sock] = b""
+            self._send(sock, "ERROR line too long")
+            sock.disconnectFromHost()
+            return
+        while sock in self._buffers and b"\n" in self._buffers[sock]:
             raw, self._buffers[sock] = self._buffers[sock].split(b"\n", 1)
+            if len(raw) > MAX_LINE:
+                self._send(sock, "ERROR line too long")
+                continue
             line = raw.decode("ascii", "replace").strip()
             if line:
                 self.commandReceived.emit(line)
@@ -134,25 +187,34 @@ class LineServer(QObject):
             self._send(sock, "ERROR unknown command: %s" % cmd)
 
     def _trigger(self, sock, arg):
+        tag = ""
+        words = arg.split()
+        if words and words[-1].upper().startswith("ID="):
+            tag = words[-1][3:]
+            arg = " ".join(words[:-1])
+            if not tag or len(tag) > 32 or not all(c.isalnum() or c in "-_." for c in tag):
+                self._send(sock, "ERROR ID must be 1-32 letters, digits, - _ or .")
+                return
+        suffix = (" ID=%s" % tag) if tag else ""
         if self.station.running or self._pending is not None:
-            self._send(sock, "BUSY")
+            self._send(sock, "BUSY" + suffix)
             return
         if arg:
             pid = self._job(arg)
             if pid is None:
-                self._send(sock, "ERROR no job %s" % arg)
+                self._send(sock, "ERROR no job %s%s" % (arg, suffix))
                 return
             pids = [pid]
         else:
             pids = [j["pid"] for j in self.station.jobs]
         if not pids:
-            self._send(sock, "ERROR no application open")
+            self._send(sock, "ERROR no application open" + suffix)
             return
         gate = getattr(self.station, "barcode", None)
         if gate is not None and gate.enabled and gate.pending is None:
-            self._send(sock, "ERROR scan the barcode first, or send CODE <barcode>")
+            self._send(sock, "ERROR scan the barcode first, or send CODE <barcode>" + suffix)
             return
-        self._pending = {"sock": sock, "pids": pids}
+        self._pending = {"sock": sock, "pids": pids, "suffix": suffix}
         self._run = {"results": {}, "errors": {}}
         started = self.station.run_once(pids)
         if not started:
@@ -216,14 +278,15 @@ class LineServer(QObject):
     def _finish(self):
         pend, self._pending = self._pending, None
         results, errors = self._run["results"], self._run["errors"]
+        sfx = pend.get("suffix", "")
         for pid in pend["pids"]:
             if pid in results:
-                self._send(pend["sock"], self._result_line(pid, results[pid]))
+                self._send(pend["sock"], self._result_line(pid, results[pid]) + sfx)
             else:
                 why = errors.get(pid, "not inspected").replace(" ", "-")[:60]
-                self._send(pend["sock"], "RESULT %s ERROR 0 %s" % (self._short(pid), why))
+                self._send(pend["sock"], "RESULT %s ERROR 0 %s%s" % (self._short(pid), why, sfx))
         verdict = self._verdict(pend["pids"], results, errors)
-        self._send(pend["sock"], "DONE %s %d" % (verdict, len(pend["pids"])))
+        self._send(pend["sock"], "DONE %s %d%s" % (verdict, len(pend["pids"]), sfx))
         if self.broadcast:
             for sock in self.clients:
                 if sock is not pend["sock"]:

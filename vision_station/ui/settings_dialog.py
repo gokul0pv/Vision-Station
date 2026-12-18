@@ -9,6 +9,8 @@ rows with the control on the right.
                      GigE network -- with ranges read from the camera
     Results          where each part's picture is saved, and what an exported
                      job file does with its results
+    XML              one XML file per scanned board (serial number, PASS/FAIL)
+                     in a pickup folder and an archive kept three months
     Line connection  the TCP/IP interface a PLC or robot uses
     Security         Operator Mode and the supervisor password
 
@@ -21,9 +23,9 @@ import os
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QApplication, QSlider, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QSlider, QComboBox, QDialog, QRadioButton, QDoubleSpinBox, QFileDialog, QGridLayout,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
+                               QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
 from vision_station.hardware import camera as camera_mod
@@ -36,9 +38,18 @@ from vision_station.ui.design import FormGroup, make_switch, page_header
 from vision_station.core import annotate as _look
 
 RESULT_DEFAULTS = {"folder": "", "which": "all", "annotated": True, "original": False,
-                   "format": "jpg", "quality": 97, "per_day": True, "labels": True,
+                   # a good part saved clean only; a rejected one marked and clean
+                   "clean_good": True,
+                   # Save with markings (below the colours): which results
+                   # also get a marked picture beside the clean one
+                   "marked_good": False, "marked_ng": True,
+                   # AVIF q55: a 20 MP picture in 0.9 MB (24 MB as PNG)
+                   "format": "avif", "quality": 55, "format_v": 2,
+                   "per_day": True, "labels": True,
                    "banner": True, "ok_colour": _look.DEFAULT_OK,
-                   "ng_colour": _look.DEFAULT_NG, "line_scale": 1.0}
+                   "ng_colour": _look.DEFAULT_NG, "line_scale": 1.0,
+                   # the Run View labels good checks too, however many there are
+                   "ok_tags": False}
 LINE_SCALE_NAMES = {0.5: "Thin", 1.0: "Standard", 1.5: "Thick", 2.0: "Extra thick", 3.0: "Heavy"}
 
 
@@ -84,10 +95,16 @@ def load_result_settings(qs):
         return out
     raw = qs.value("results/saving")
     if raw:
+        saved = {}
         try:
-            out.update(json.loads(str(raw)))
+            saved = dict(json.loads(str(raw)))
         except (TypeError, ValueError):
             pass
+        out.update(saved)
+        if int(saved.get("format_v") or 0) < 2:
+            # saved before AVIF: PNG (24 MB a picture) / JPEG 97 (6 MB) made
+            # the results folder grow by gigabytes a day -- once, to AVIF
+            out.update(format="avif", quality=55, format_v=2)
     return out
 
 
@@ -150,6 +167,8 @@ class Page(QScrollArea):
         super().__init__()
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.NoFrame)
+        # a settings page reads top to bottom: it never scrolls sideways
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.title = title
         body = QWidget()
         body.setObjectName("prefContent")
@@ -207,6 +226,14 @@ class GeneralPage(Page):
         self.appearance.setCurrentIndex(max(0, self.appearance.findData(cur)))
         g.add_row("Appearance", self.appearance)
         self.appearance.currentIndexChanged.connect(self._theme)
+        qb = dialog.qb
+        self.glass = make_switch(bool(qb.glass_on()) if qb is not None and
+                                 hasattr(qb, "glass_on") else False)
+        g.add_row("Frosted glass", self.glass,
+                  help="Windows 11's frosted glass: what is behind the window shows through, "
+                       "blurred live by Windows, as in its own Settings and Start menu. "
+                       "Picture views stay solid.")
+        self.glass.toggled.connect(self._glass)
 
         g = self.add(FormGroup("Working", footer="Advanced mode shows the engineering view: "
                                                  "menu bar, Toolbox, every tool and setting, "
@@ -226,7 +253,7 @@ class GeneralPage(Page):
         g = self.add(FormGroup("AI training", footer=(
             "Adds Model teaching run to Run's dropdown (Normal run stays the default): more "
             "pictures of the good part are taken, added to every check's good pictures, and "
-            "a YOLO model learns the parts and text the job checks. It then confirms those "
+            "a detector learns the parts and text the job checks. It then confirms those "
             "checks on every run. Training: %s." % (why if possible else "not possible on "
                                                      "this PC - " + why))))
         on = bool(qb is not None and hasattr(qb, "advanced_training_on")
@@ -235,19 +262,27 @@ class GeneralPage(Page):
         self.useAdvanced.setObjectName("useAdvancedTraining")
         g.add_row("Use advanced model for training", self.useAdvanced,
                   help="Run gets a Model teaching run, besides Normal run")
+        # 12-17: the AI reference image also sets the job's levels and colour
+        # (core/picture_colour.py); a job's Picture settings change them
+        self.vivid = make_switch(bool(qb is not None and hasattr(qb, "vivid_pictures")
+                                      and qb.vivid_pictures()))
+        self.vivid.setObjectName("vividPictures")
+        g.add_row("Clearer AI reference pictures", self.vivid,
+                  help="The AI reference image stretches the picture's levels and lifts its "
+                       "colour; every run of that job gets the same. Each job's Picture "
+                       "settings can change it.")
+        self.vivid.toggled.connect(
+            lambda v: dialog.qs is not None and dialog.qs.setValue("vivid_pictures", bool(v)))
         self.useAdvanced.toggled.connect(
             lambda v: qb is not None and hasattr(qb, "set_advanced_training")
             and qb.set_advanced_training(v))
         # not possible here: it can be switched off, never on
         self.useAdvanced.setEnabled(possible or on)
-        self.modelSize = _combo([("YOLO11 small - fastest", "small"),
-                                 ("YOLO11 medium", "medium"),
-                                 ("YOLO11 large", "large"),
-                                 ("YOLO11 extra large", "xlarge"),
-                                 ("YOLO26 small (newest)", "26-small"),
-                                 ("YOLO26 medium (newest)", "26-medium"),
-                                 ("YOLO26 large (newest)", "26-large"),
-                                 ("YOLO26 extra large (newest) - slowest", "26-xlarge")], 280)
+        self.modelSize = _combo([("Small - fastest", "small"),
+                                 ("Medium", "medium"),
+                                 ("Large", "large"),
+                                 ("Extra large - slowest", "xlarge")],
+                                280)
         self.modelSize.setObjectName("advancedModelSize")
         cur = qb.advanced_model_size() if qb is not None and hasattr(qb, "advanced_model_size")             else "small"
         self.modelSize.setCurrentIndex(max(0, self.modelSize.findData(cur)))
@@ -275,7 +310,8 @@ class GeneralPage(Page):
         pc.setTextInteractionFlags(Qt.TextSelectableByMouse)
         g.add_widget(pc)
         if qb is None:
-            for w in (self.advanced, self.parallel, check, self.useAdvanced, self.modelSize):
+            for w in (self.advanced, self.parallel, check, self.useAdvanced,
+                      self.modelSize):
                 w.setEnabled(False)
         self.finish()
 
@@ -288,6 +324,13 @@ class GeneralPage(Page):
         self.useAdvanced.setChecked(False)
         self.modelSize.setCurrentIndex(self.modelSize.findData("small"))
 
+    def _glass(self, on):
+        qb = self.dlg.qb
+        if qb is not None and hasattr(qb, "set_glass"):
+            qb.set_glass(on)
+        elif self.dlg.qs is not None:
+            self.dlg.qs.setValue("glass", bool(on))
+
     def _theme(self):
         key = self.appearance.currentData()
         qb = self.dlg.qb
@@ -298,10 +341,6 @@ class GeneralPage(Page):
 
 
 # ---------------------------------------------------------------- Camera
-ROTATIONS = [("Upright", 0), ("Upside down (180°)", 180), ("90° clockwise", 90),
-             ("90° counter-clockwise", 270)]
-
-
 class CameraPage(Page):
     """Every camera setting, for one camera number."""
 
@@ -383,17 +422,40 @@ class CameraPage(Page):
         g.add_row("Gain", _row(self.gainUnit, self.gain, QLabel("Auto"), self.autoGain),
                   help="Electronic brightening - adds noise; prefer exposure or light")
         self.autoWB = make_switch()
-        self.wbOnce = QPushButton("Balance Once")
-        self.wbOnce.setToolTip("Point the camera at something white or grey and press: the "
-                               "balance is held from then on")
+        self.resetColour = QPushButton("Reset camera color")
+        self.resetColour.setAutoDefault(False)
+        self.resetColour.clicked.connect(self._reset_colour)
+        g.add_row("Green or pink picture", self.resetColour,
+                  help="Put a white card under the camera. Reset measures and saves the color correction.")
+        self.colourStatus = QLabel()
+        self.colourStatus.setObjectName("statusLine")
+        self.colourStatus.setWordWrap(True)
+        self.colourStatus.hide()
+        g.add_widget(self.colourStatus)
+        self.wbOnce = QPushButton("Balance on white")
+        self.wbOnce.setToolTip(
+            "With the light on: the whitest things in view (a label, silkscreen, metal) are "
+            "made white, and the colour gains are kept below. Not the camera's own balance, "
+            "which made a green board's pictures pink.")
         g.add_row("White balance", _row(self.wbOnce, QLabel("Auto"), self.autoWB),
-                  help="Turn Auto off once the lighting is fixed")
-        self.rotation = _combo([(t, d) for t, d in ROTATIONS], 220)
-        self.rotation.setToolTip("For a camera mounted upside down or on its side. Inspections "
-                                 "set up before a change see the picture turned - set up their "
-                                 "reference picture again.")
-        g.add_row("Rotation", self.rotation,
-                  help="Upside down is done on the sensor itself, at no cost")
+                  help="Keep Auto off: the gains below are set every time the camera opens")
+        # the colour gains themselves, kept and set at every start: a pink or
+        # green picture is put right here, by hand or with Balance on white
+        self.wbRed = _dspin(0.0, 15.99, 2, 0.05)
+        self.wbRed.setSpecialValueText("Camera's own")
+        self.wbBlue = _dspin(0.0, 15.99, 2, 0.05)
+        self.wbBlue.setSpecialValueText("Camera's own")
+        self.wbReset = QPushButton("Clear gains")
+        self.wbReset.setToolTip("Back to the camera's own colour gains (Camera's own)")
+        self.wbReset.clicked.connect(lambda: (self.wbRed.setValue(0), self.wbBlue.setValue(0)))
+        g.add_row("Red gain", self.wbRed,
+                  help="Pictures too pink: lower red and blue. Too green: raise them. Green "
+                       "stays at 1.")
+        g.add_row("Blue gain", _row(self.wbBlue, self.wbReset))
+        self.rotation = _dspin(-180, 180, 1, 0.1, "\u00b0")
+        g.add_row("Camera angle", self.rotation,
+                  help="Positive turns clockwise. After changing the angle, capture a new "
+                       "reference and check existing region positions.")
         self.revX = make_switch()
         g.add_row("Mirror left-right", self.revX)
         self.revY = make_switch()
@@ -481,6 +543,7 @@ class CameraPage(Page):
     # ---- values <-> widgets ----------------------------------------
     def load(self, index):
         s = load_camera_settings(self.dlg.qs, index) or CameraSettings()
+        self.colourStatus.hide()
         self.show_settings(s)
         self.desc = None
         self._release()
@@ -531,11 +594,13 @@ class CameraPage(Page):
         self.gain.setValue(float(s.gain_db))
         self.autoGain.setChecked(bool(s.auto_gain))
         self.autoWB.setChecked(bool(s.auto_white_balance))
+        self.wbRed.setValue(float(getattr(s, "balance_red", 0) or 0))
+        self.wbBlue.setValue(float(getattr(s, "balance_blue", 0) or 0))
         # not on the page: set by the AI reference image for a coloured light,
         # and kept unless automatic white balance is switched on here
         self._neutral = bool(getattr(s, "neutral_balance", False))
-        self.rotation.setCurrentIndex(max(0, self.rotation.findData(
-            int(getattr(s, "rotation", 0) or 0) % 360)))
+        angle = float(s.rotation or 0) % 360
+        self.rotation.setValue(angle - 360 if angle > 180 else angle)
         self._set_combo(self.pixfmt, [], s.pixel_format or "auto")
         self.gamma.setValue(0.0 if s.gamma in (None, "") else float(s.gamma))
         self.black.setValue(-1.0 if s.black_level in (None, "") else float(s.black_level))
@@ -575,8 +640,10 @@ class CameraPage(Page):
         s.gain_db = float(self.gain.value())
         s.auto_gain = self.autoGain.isChecked()
         s.auto_white_balance = self.autoWB.isChecked()
+        s.balance_red = float(self.wbRed.value())
+        s.balance_blue = float(self.wbBlue.value())
         s.neutral_balance = getattr(self, "_neutral", False) and not s.auto_white_balance
-        s.rotation = int(self.rotation.currentData() or 0)
+        s.rotation = round(self.rotation.value() % 360, 1)
         s.pixel_format = self.pixfmt.currentData() or "auto"
         s.gamma = float(self.gamma.value()) or None
         s.black_level = None if self.black.value() < 0 else float(self.black.value())
@@ -767,26 +834,103 @@ class CameraPage(Page):
                       "restart." % (ip["stored_ip"], ip["stored_mask"]), "pass")
         return ip
 
-    def _balance_once(self):
+    def _reset_colour(self):
+        self._balance_once(save=True)
+
+    def _balance_once(self, checked=False, *, save=False):
+        """Reset uses the saved camera, without applying unrelated form edits."""
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from PySide6.QtWidgets import QProgressDialog
+        from vision_station.ui.main_window import balance_under_light
+
+        def report(text, tone):
+            self._say(text, tone)
+            self.colourStatus.setText(text)
+            theme.set_tone(self.colourStatus, tone)
+            self.colourStatus.show()
+
+        idx = self.slot.value()
+        s = load_camera_settings(self.dlg.qs, idx) or CameraSettings()
+        station = getattr(self.dlg.qb, "station", None)
+        if getattr(station, "running", False) or getattr(station, "continuous", False):
+            return report("Stop inspection before balancing the camera.", "warn")
+        if self.address.text().strip() != s.address:
+            return report("Press Connect to use the new address first.", "warn")
+        if self.handle is None or not self.handle.is_alive():
+            if not save or self.dlg.open_camera is None:
+                return report("Connect to the camera first.", "warn")
+            self._release()
+            try:
+                self.handle = self.dlg.open_camera(idx)
+            except Exception as e:
+                return report("Could not open camera. %s" % e, "warn")
         h = self.handle
-        if h is None or getattr(h, "backend", None) != "pylon":
-            self._say("Connect to the camera first.", "warn")
-            return
+        lt = getattr(station, "light", None)
+
+        def measure():
+            deadline = time.monotonic() + 15
+            while h.backend is None and h.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if h.backend != "pylon":
+                raise RuntimeError(getattr(h, "last_error", "") or "Connect a Basler color camera.")
+
+            def grab():
+                return h.frame_after(None, settle=3, timeout_s=5)
+
+            if lt is not None and lt.enabled:
+                lt.hold("balance")
+                try:
+                    ok, msg = balance_under_light(lt, h.call, grab)
+                finally:
+                    lt.release("balance")
+            else:
+                ok, msg = camera_mod.balance_on_white(h.call, grab)
+            if not ok:
+                raise RuntimeError(msg)
+            rt = h.call(lambda pc: pc.balance_ratios() if pc is not None else None)
+            if not rt:
+                raise RuntimeError("Camera color gains are unavailable.")
+            return rt
+
+        progress = QProgressDialog("Balancing camera %d on white…" % idx, None, 0, 0, self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setWindowFlag(Qt.WindowCloseButtonHint, False)
+        progress.show()
         try:
-            ok = h.call(lambda pc: pc.white_balance_once() if pc else False)
-            msg = ""
+            with ThreadPoolExecutor(1) as pool:
+                result = pool.submit(measure)
+                while not result.done():
+                    QApplication.processEvents()
+                    time.sleep(0.02)
+                rt = result.result()
         except Exception as e:
-            ok, msg = False, str(e)
+            if self.dlg._on_camera:
+                self.dlg._on_camera(idx, s)
+            return report("Color reset failed. %s" % e, "warn")
+        finally:
+            progress.close()
+            progress.deleteLater()
         self.autoWB.setChecked(False)
-        self._say("White balanced on the current picture." if ok else
-                  "This camera cannot balance white%s." % ((": " + msg) if msg else ""),
-                  "pass" if ok else "warn")
+        self._neutral = False
+        self.wbRed.setValue(rt["Red"] / rt.get("Green", 1.0))
+        self.wbBlue.setValue(rt["Blue"] / rt.get("Green", 1.0))
+        if save:
+            s.auto_white_balance = s.neutral_balance = False
+            s.balance_red, s.balance_blue = self.wbRed.value(), self.wbBlue.value()
+            if self.dlg.qs is not None:
+                save_camera_settings(self.dlg.qs, idx, s)
+            if self.dlg._on_camera:
+                self.dlg._on_camera(idx, s)
+        report("White balanced. Red %.2f, blue %.2f. %s" % (
+            self.wbRed.value(), self.wbBlue.value(),
+            "Saved for camera %d." % idx if save else "Press Apply or Done to save."), "pass")
 
     def _live(self):
         self.dlg.apply_camera()
         qb = self.dlg.qb
         if qb is not None and hasattr(qb, "show_live_camera"):
-            qb.show_live_camera()
+            qb.show_live_camera(self.slot.value())
 
     def _release(self):
         self._poll.stop()
@@ -821,6 +965,11 @@ class ResultsPage(Page):
         self.which = _combo([("Every part", "all"), ("Rejected parts only", "fail"),
                              ("Accepted parts only", "pass")], 220)
         g.add_row("Save", self.which)
+        self.cleanGood = make_switch(True)
+        g.add_row("Clean picture of every part", self.cleanGood,
+                  help="Every part is saved clean - nothing drawn on it - and, as chosen under "
+                       "Save with markings (below the colours), also marked where it passed or "
+                       "failed. Off: the Annotated / Original switches below decide")
         self.annotated = make_switch(True)
         g.add_row("Annotated picture", self.annotated,
                   help="The result page's boxes and verdict on the full-resolution image")
@@ -832,15 +981,18 @@ class ResultsPage(Page):
         self.original = make_switch(False)
         g.add_row("Original picture", self.original,
                   help="Exactly what the camera delivered - full resolution, nothing drawn")
-        self.format = _combo([("JPEG - best quality", "jpg"),
-                              ("PNG - lossless", "png")], 220)
-        g.add_row("File format", self.format)
-        self.quality = _ispin(70, 100, 1, width=90)
-        g.add_row("JPEG quality", self.quality)
-        self.format.currentIndexChanged.connect(
-            lambda _i: self.quality.setEnabled(self.format.currentData() == "jpg"))
-        self.annotated.toggled.connect(lambda on: (self.labels.setEnabled(on),
-                                                   self.banner.setEnabled(on)))
+        self.format = _combo([("AVIF - small, about 1 MB", "avif"),
+                              ("JPEG - about 3-6 MB", "jpg"),
+                              ("PNG - lossless, about 24 MB", "png")], 220)
+        g.add_row("File format", self.format,
+                  help="AVIF quality 55 keeps a 20-megapixel picture under 1 MB and differs from "
+                       "the camera's picture less than its own noise does. Lossless (PNG) "
+                       "cannot be made small: the camera's noise is most of the picture")
+        self.quality = _ispin(30, 100, 1, width=90)
+        g.add_row("Quality", self.quality, help="AVIF 55 / JPEG 90 suggested")
+        self.format.currentIndexChanged.connect(self._format_changed)
+        self.annotated.toggled.connect(lambda _on: self._enable_kinds())
+        self.cleanGood.toggled.connect(lambda _on: self._enable_kinds())
 
         # OK / NG colours and line thickness: on screen, in saved pictures
         from vision_station.ui.accent_picker import AccentPicker, interlock
@@ -854,11 +1006,31 @@ class ResultsPage(Page):
         interlock(self.okColour, self.ngColour)
         g.add_row("OK colour", self.okColour)
         g.add_row("NG colour", self.ngColour)
+        # Save with markings: a marked copy (boxes, words, verdict drawn in
+        # the colours above) for good and / or NG parts, beside the clean one
+        self.markedGood = QPushButton("Good pictures")
+        self.markedNg = QPushButton("NG pictures")
+        for b, tip in ((self.markedGood, "Good parts: also saved with their markings"),
+                       (self.markedNg, "NG parts: also saved marked where they failed")):
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setMinimumWidth(130)
+            b.setToolTip(tip)
+            b.toggled.connect(lambda on, b=b: self._mark_button(b, on))
+        g.add_row("Save with markings", _row(self.markedGood, self.markedNg),
+                  help="Pressed: that kind of part is also saved with its markings drawn "
+                       "in the OK / NG colours above. The clean picture is always kept")
         self.lineScale = _combo([("%s  (x%g)" % (LINE_SCALE_NAMES[v], v), v)
                                  for v in _look.LINE_SCALES], 220)
         self.lineScale.setCurrentIndex(self.lineScale.findData(1.0))
         g.add_row("Line thickness", self.lineScale,
                   help="Outlines of every check; the words keep their size")
+        self.okTags = make_switch(False)
+        g.add_row("OK labels on every check", self.okTags,
+                  help="On: the Run View labels every good check OK, however many checks "
+                       "the job has. Off: with more than 12 checks only the failed ones are "
+                       "labelled, so an NG is not lost among the OKs. Saved pictures are "
+                       "unchanged; every outline is always drawn")
         resetBtn = QPushButton("Restore default colours and lines")
         resetBtn.setAutoDefault(False)
         resetBtn.clicked.connect(self._reset_look)
@@ -899,12 +1071,42 @@ class ResultsPage(Page):
         lab = d.get("labels", True)
         self.labels.setCurrentIndex(1 if lab == "failed" else 0 if lab is True else 2)
         self.banner.setChecked(bool(d.get("banner", True)))
-        self.format.setCurrentIndex(max(0, self.format.findData(d.get("format", "jpg"))))
-        self.quality.setValue(int(d.get("quality", 97)))
-        self.quality.setEnabled(self.format.currentData() == "jpg")
-        self.labels.setEnabled(self.annotated.isChecked())
-        self.banner.setEnabled(self.annotated.isChecked())
+        self.format.setCurrentIndex(max(0, self.format.findData(d.get("format", "avif"))))
+        self.quality.setValue(int(d.get("quality", 55)))
+        self.quality.setEnabled(self.format.currentData() != "png")
+        self.cleanGood.setChecked(bool(d.get("clean_good", True)))
+        self.markedGood.setChecked(bool(d.get("marked_good", False)))
+        self.markedNg.setChecked(bool(d.get("marked_ng", True)))
+        self._mark_button(self.markedGood, self.markedGood.isChecked())
+        self._mark_button(self.markedNg, self.markedNg.isChecked())
+        self._enable_kinds()
         self._show_look(d.get("ok_colour"), d.get("ng_colour"), d.get("line_scale", 1.0))
+        self.okTags.setChecked(bool(d.get("ok_tags", False)))
+
+    def _format_changed(self, _i=None):
+        f = self.format.currentData()
+        self.quality.setEnabled(f != "png")
+        # each format's own sensible quality when switched to it
+        if f == "avif" and self.quality.value() > 80:
+            self.quality.setValue(55)
+        elif f == "jpg" and self.quality.value() < 70:
+            self.quality.setValue(90)
+
+    def _mark_button(self, b, on):
+        b.setText(("\u2713  " if on else "") + ("Good pictures" if b is self.markedGood
+                                               else "NG pictures"))
+
+    def _enable_kinds(self):
+        """Good parts clean: the Annotated / Original switches do not apply
+        (a rejected part gets both); the marking options do (its marked one)."""
+        own = not self.cleanGood.isChecked()
+        self.annotated.setEnabled(own)
+        self.original.setEnabled(own)
+        self.markedGood.setEnabled(not own)
+        self.markedNg.setEnabled(not own)
+        marks = not own or self.annotated.isChecked()
+        self.labels.setEnabled(marks)
+        self.banner.setEnabled(marks)
 
     def _show_look(self, ok, ng, scale):
         from vision_station.ui.accent_picker import set_pair
@@ -931,10 +1133,14 @@ class ResultsPage(Page):
     def values(self):
         return {"folder": self.folder.text().strip(), "which": self.which.currentData(),
                 "annotated": self.annotated.isChecked(), "original": self.original.isChecked(),
+                "clean_good": self.cleanGood.isChecked(),
+                "marked_good": self.markedGood.isChecked(),
+                "marked_ng": self.markedNg.isChecked(), "format_v": 2,
                 "labels": self.labels.currentData(), "banner": self.banner.isChecked(),
                 "format": self.format.currentData(), "quality": int(self.quality.value()),
                 "ok_colour": self.okColour.colour(), "ng_colour": self.ngColour.colour(),
-                "line_scale": float(self.lineScale.currentData())}
+                "line_scale": float(self.lineScale.currentData()),
+                "ok_tags": self.okTags.isChecked()}
 
     def exported_values(self):
         if self.exported is None:
@@ -1071,137 +1277,313 @@ class BarcodePage(Page):
     def values(self):
         return self.form.values()
 
-    KEEPS = "how the scanner is connected (keyboard or COM port, baud) and the folder"
+    KEEPS = "the scanning mode, the scanner's port (speed, parity) and the folder"
 
     def restore_defaults(self):
         from vision_station.core import barcode as rules
         v = self.form.values()
         self.form.show_values(dict(rules.DEFAULTS, **{k: v[k] for k in
-                                                      ("source", "port", "baud", "folder")
+                                                      ("mode", "auto_port", "auto_baud",
+                                                       "auto_parity", "auto_found",
+                                                       "auto_read_ms", "folder")
                                                       if k in v}))
+
+
+# ---------------------------------------------------------------- XML
+class XmlPage(Page):
+    """Settings > XML: one XML file per scanned board -- its serial number
+    (the barcode) and PASS / FAIL -- once every job has its picture."""
+
+    def __init__(self, dialog):
+        super().__init__("XML", "An XML file for each board: its serial number and PASS "
+                                "or FAIL, written when every job has been inspected.")
+        from vision_station.core import xml_report
+        self.dlg = dialog
+        g = self.add(FormGroup("XML result files", footer=(
+            "Needs Settings > Barcode on: the scanned barcode is the serial number. "
+            "One file per board, written once every job of the application has its "
+            "picture inspected. PASS only when every job passed; any rejected job makes "
+            "the board FAIL. A cancelled board writes no file.")))
+        self.enabled = make_switch(False)
+        g.add_row("Write an XML file for each board", self.enabled)
+        self.example = QLabel("")
+        self.example.setObjectName("mono")
+        self.example.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        g.add_widget(self.example)
+
+        # The layout, editable: the preview above shows what the template
+        # below writes, with an example board, as it is typed.
+        self.template = ""                       # "" = the built-in layout
+        self.editBtn = QPushButton("Edit layout...")
+        self.editBtn.setToolTip("Change the XML the company's system receives")
+        self.editBtn.setCheckable(True)
+        self.editBtn.toggled.connect(self._edit_mode)
+        self.resetBtn = QPushButton("Reset to default")
+        self.resetBtn.setToolTip("Back to the built-in layout")
+        self.resetBtn.clicked.connect(self._reset_template)
+        self.layoutNote = QLabel("")
+        self.layoutNote.setObjectName("statusLine")
+        h = _row(self.editBtn, self.resetBtn, self.layoutNote)
+        h.addStretch(1)
+        g.add_row("Layout", h)
+        self.editor = QPlainTextEdit()
+        self.editor.setObjectName("monoField")
+        self.editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.editor.setMinimumHeight(275)
+        self.editor.setTabChangesFocus(True)
+        self.editor.textChanged.connect(self._template_typed)
+        self.editor.hide()
+        g.add_widget(self.editor)
+        self.passWord = QLineEdit("PASS")
+        self.passWord.setFixedWidth(110)
+        self.failWord = QLineEdit("FAIL")
+        self.failWord.setFixedWidth(110)
+        for w in (self.passWord, self.failWord):
+            w.textChanged.connect(self._template_typed)
+        self.wordsRow = QWidget()
+        wr = _row(QLabel("A pass is written"), self.passWord,
+                  QLabel("  a fail"), self.failWord)
+        wr.setContentsMargins(0, 0, 0, 0)
+        wr.addStretch(1)
+        self.wordsRow.setLayout(wr)
+        self.wordsRow.hide()
+        g.add_widget(self.wordsRow)
+        self.help = QLabel(
+            "Placeholders: {SerialNo}  {Result}  {DateTime}  {Date}  {Time}  "
+            "{Application}  {JobCount}.  Repeated once per job: "
+            "{each job} ... {JobName} {JobResult} ... {end}.  Values are escaped "
+            "for XML when they are put in; a layout that is not well-formed XML "
+            "cannot be saved.")
+        self.help.setObjectName("statusLine")
+        self.help.setWordWrap(True)
+        self.help.hide()
+        g.add_widget(self.help)
+
+        g = self.add(FormGroup("Company pickup folder", footer=(
+            "The company's system reads the XML files from here and deletes each one when "
+            "it has fetched it. Every file is written complete under a temporary name "
+            "and then renamed, so a half-written file is never picked up.")))
+        self.pickup = QLineEdit()
+        self.pickup.setPlaceholderText("Not written")
+        self.pickup.setFixedWidth(300)
+        b = QPushButton("Browse...")
+        b.clicked.connect(lambda: self._browse(self.pickup))
+        o = QPushButton("Show")
+        o.setToolTip("Open the folder in Explorer")
+        o.clicked.connect(lambda: self._open(self.pickup))
+        g.add_row("Folder", _row(self.pickup, b, o))
+
+        g = self.add(FormGroup("Archive folder on this PC", footer=(
+            "A copy of every XML file, kept at least three months; older files are deleted "
+            "automatically - when the application starts, after every board, and every six "
+            "hours while it runs. Only .xml files in this folder are ever deleted.")))
+        self.archive = QLineEdit()
+        self.archive.setPlaceholderText("Not kept")
+        self.archive.setFixedWidth(300)
+        b = QPushButton("Browse...")
+        b.clicked.connect(lambda: self._browse(self.archive))
+        o = QPushButton("Show")
+        o.setToolTip("Open the folder in Explorer")
+        o.clicked.connect(lambda: self._open(self.archive))
+        g.add_row("Folder", _row(self.archive, b, o))
+        self.keep = _ispin(3, 120, 1, suffix=" months", width=130)
+        g.add_row("Keep files for", self.keep, help="Three months at the least")
+        self.status = QLabel("")
+        self.status.setObjectName("statusLine")
+        self.status.setWordWrap(True)
+        g.add_widget(self.status)
+        self.enabled.toggled.connect(self._update)
+        self.pickup.textChanged.connect(self._update)
+        self.archive.textChanged.connect(self._update)
+        self.show_values(xml_report.load(dialog.qs))
+        self.finish()
+
+    def show_values(self, d):
+        from vision_station.core import xml_report
+        d = dict(xml_report.DEFAULTS, **(d or {}))
+        self.enabled.setChecked(bool(d.get("enabled")))
+        self.pickup.setText(d.get("pickup_folder") or "")
+        self.archive.setText(d.get("archive_folder") or "")
+        self.keep.setValue(max(3, round(int(d.get("keep_days") or 90) / 30.0)))
+        self.template = d.get("template") or ""
+        for w, v in ((self.passWord, d.get("pass_word") or "PASS"),
+                     (self.failWord, d.get("fail_word") or "FAIL")):
+            w.blockSignals(True)
+            w.setText(v)
+            w.blockSignals(False)
+        self.editor.blockSignals(True)
+        self.editor.setPlainText(self.template or xml_report.DEFAULT_TEMPLATE)
+        self.editor.blockSignals(False)
+        self._update()
+
+    def values(self):
+        return {"enabled": self.enabled.isChecked(),
+                "pickup_folder": self.pickup.text().strip(),
+                "archive_folder": self.archive.text().strip(),
+                "keep_days": int(self.keep.value()) * 30,
+                "template": self.template,
+                "pass_word": self.passWord.text().strip() or "PASS",
+                "fail_word": self.failWord.text().strip() or "FAIL"}
+
+    def layout_problem(self):
+        """What is wrong with the edited layout, or "" (checked on Apply)."""
+        from vision_station.core import xml_report
+        return xml_report.check(self.template, self.passWord.text().strip() or "PASS",
+                                self.failWord.text().strip() or "FAIL")
+
+    def _edit_mode(self, on):
+        for w in (self.editor, self.wordsRow, self.help):
+            w.setVisible(on)
+        self.editBtn.setText("Close editor" if on else "Edit layout...")
+        if on:
+            self.editor.setFocus()
+
+    def _template_typed(self, *_a):
+        from vision_station.core import xml_report
+        text = self.editor.toPlainText()
+        # the built-in layout typed back in unchanged is no edit at all
+        same = text.strip() == xml_report.DEFAULT_TEMPLATE.strip()
+        self.template = "" if same else text
+        self._update()
+
+    def _reset_template(self):
+        from vision_station.core import xml_report
+        self.template = ""
+        for w, v in ((self.passWord, "PASS"), (self.failWord, "FAIL")):
+            w.blockSignals(True)
+            w.setText(v)
+            w.blockSignals(False)
+        self.editor.blockSignals(True)
+        self.editor.setPlainText(xml_report.DEFAULT_TEMPLATE)
+        self.editor.blockSignals(False)
+        self._update()
+
+    def _update(self, *_a):
+        from vision_station.core import xml_report
+        on = self.enabled.isChecked()
+        for w in (self.pickup, self.archive, self.keep):
+            w.setEnabled(on)
+        problem = self.layout_problem()
+        if problem:
+            text = None                          # keep the last good preview
+            self.layoutNote.setText("Not valid: %s" % problem)
+            theme.set_tone(self.layoutNote, "fail")
+        else:
+            ex = xml_report.EXAMPLE
+            text = xml_report.make(self.values(), ex["serial"], ex["result"], ex["jobs"],
+                                   ex["application"]).decode("utf-8").strip()
+            self.layoutNote.setText("Edited layout" if self.template else "Built-in layout")
+            theme.set_tone(self.layoutNote, "warn" if self.template else "idle")
+        self.resetBtn.setEnabled(bool(self.template) or
+                                 self.passWord.text().strip() not in ("", "PASS") or
+                                 self.failWord.text().strip() not in ("", "FAIL"))
+        if text is not None:
+            self.example.setText(text.replace("&", "&amp;").replace("<", "&lt;")
+                                 .replace(">", "&gt;").replace("\n", "<br>")
+                                 .replace("  ", "&nbsp;&nbsp;"))
+        v = self.values()
+        if not on:
+            self.status.setText("")
+            theme.set_tone(self.status, "idle")
+        elif not v["pickup_folder"] and not v["archive_folder"]:
+            self.status.setText("Choose at least one folder - no XML is written without one.")
+            theme.set_tone(self.status, "warn")
+        else:
+            gate_on = False
+            if self.dlg.qs is not None:
+                from vision_station.core import barcode as rules
+                gate_on = rules.load(self.dlg.qs).get("enabled")
+            self.status.setText("" if gate_on else
+                                "Settings > Barcode is off: no board has a serial number, "
+                                "so no XML is written until it is on.")
+            theme.set_tone(self.status, "idle" if gate_on else "warn")
+
+    KEEPS = "the two folders"
+
+    def restore_defaults(self):
+        from vision_station.core import xml_report
+        v = self.values()
+        self.show_values(dict(xml_report.DEFAULTS, pickup_folder=v["pickup_folder"],
+                              archive_folder=v["archive_folder"]))
+
+    def _browse(self, field):
+        d = QFileDialog.getExistingDirectory(self, "Choose a folder",
+                                             field.text() or os.path.expanduser("~"))
+        if d:
+            field.setText(os.path.normpath(d))
+
+    def _open(self, field):
+        d = field.text().strip()
+        if d:
+            os.makedirs(d, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(d))
 
 
 # ---------------------------------------------------------------- Light
 class LightPage(Page):
-    """The external light's controller on a serial port: when it is on, how
-    bright -- by hand or adjusted from the camera's pictures -- and buttons
-    to try it."""
+    """The external light, kept simple: whether Vision Station controls it,
+    where, when it is on, one brightness, and whether pictures are kept as
+    bright as each job's reference. Each job's own level comes from its
+    reference picture (a camera picture carries the level it was taken at;
+    any other picture is matched by the camera), so there is nothing per job
+    here. Channels and the on-before / off-after times are kept as they are
+    (all channels get the one brightness)."""
 
     def __init__(self, dialog):
         super().__init__("Light", "The external light, switched and dimmed through its "
-                                  "controller's RS232 port.")
+                                  "controller's serial port.")
         from vision_station.hardware import light as L
         self.dlg = dialog
         self._loading = False
-        g = self.add(FormGroup("Light controller", footer=(
-            "HIFLY DCS and other controllers speaking the same protocol (OPT's), at 9600 "
-            "baud. When Vision Station closes, the controller is handed back as it was "
-            "found - its own brightness, light on - and works on its own again.")))
+        self._kept = {k: L.DEFAULTS[k] for k in ("channels", "on_before_ms", "off_after_ms",
+                                                 "target_percent")}
+        self._adjust = None                   # (the dialog stops one on close)
+        g = self.add(FormGroup("Light", footer=(
+            "When Vision Station closes, the controller is handed back as it was found "
+            "and works on its own again.")))
         self.enabled = make_switch(False)
-        g.add_row("Control the light from Vision Station", self.enabled)
+        g.add_row("Use the light controller", self.enabled)
         self.port = QComboBox()
         self.port.setEditable(True)
         self.port.setFixedWidth(320)
         for dev, desc in L.list_ports():
             self.port.addItem("%s   %s" % (dev, desc.replace("(%s)" % dev, "").strip()), dev)
         self.findBtn = QPushButton("Find")
-        self.findBtn.setToolTip("Ask every serial port for a light controller (a brightness "
-                                "read - nothing is switched)")
+        self.findBtn.setToolTip("Look for the light controller on every serial port")
         self.findBtn.clicked.connect(self.find)
-        g.add_row("Serial port", _row(self.port, self.findBtn))
-        self.channels = _ispin(1, L.CHANNELS_MAX, 1, width=90)
-        self.channels.valueChanged.connect(self._show_channels)
-        g.add_row("Channels", self.channels, help="How many lights the controller drives "
-                                                  "(1C in its model name: one)")
+        g.add_row("Port", _row(self.port, self.findBtn))
         self.state = QLabel("")
         self.state.setObjectName("statusLine")
         self.state.setWordWrap(True)
+        g.add_widget(self.state)
+
+        self.alwaysOn = QRadioButton("Always")
+        self.whenPicture = QRadioButton("Only while taking pictures")
+        self.alwaysOn.setChecked(True)
+        g.add_row("Light is on", _row(self.alwaysOn, self.whenPicture))
+        self.closeKeep = QRadioButton("Leave it as it is")
+        self.closeOn = QRadioButton("Switch it on")
+        self.closeKeep.setChecked(True)
+        g.add_row("When Vision Station closes", _row(self.closeKeep, self.closeOn),
+                  help="Leave it as it is: a light switched off stays off")
+
+        self.level = _ispin(0, 255, 1, width=90)
         self.onBtn = QPushButton("Light on")
         self.offBtn = QPushButton("Light off")
         self.onBtn.clicked.connect(lambda: self.test(True))
         self.offBtn.clicked.connect(lambda: self.test(False))
-        st = QHBoxLayout()
-        st.addWidget(self.state, 1)
-        st.addWidget(self.onBtn)
-        st.addWidget(self.offBtn)
-        g.add_widget(st)
-
-        g = self.add(FormGroup("When it is on", footer=(
-            "Always on off: the light comes on for each Run that takes its picture from the "
-            "camera, stays on through a continuous run and while Live Camera is open, and "
-            "is off the rest of the time.")))
-        self.alwaysOn = make_switch(True)
-        g.add_row("Always on", self.alwaysOn, help="On for as long as Vision Station runs")
-        self.onBefore = _ispin(0, 3000, 50, " ms", width=120)
-        self._onBeforeRow = g.add_row(
-            "Light on before the picture", self.onBefore,
-            help="Time for the light to settle before the camera takes the picture")
-        self.offAfter = _ispin(0, 10000, 100, " ms", width=120)
-        self._offAfterRow = g.add_row(
-            "Keep on after the picture", self.offAfter,
-            help="How long the light stays on once the picture is taken")
-        self.alwaysOn.toggled.connect(self._enable_timing)
-
-        g = self.add(FormGroup("Brightness", footer=(
-            "0 to 255 - drag or type; the light follows as you change it. Off: the "
-            "brightness set on the controller's own panel is left alone.")))
-        self.setBright = make_switch(False)
-        g.add_row("Set the brightness from Vision Station", self.setBright)
-        self.levels, self.sliders, self._level_rows = [], [], []
-        for ch in range(1, L.CHANNELS_MAX + 1):
-            sl = QSlider(Qt.Horizontal)
-            sl.setRange(0, 255)
-            sl.setPageStep(16)
-            sl.setMinimumWidth(240)
-            sp = _ispin(0, 255, 1, width=80)
-            sl.valueChanged.connect(sp.setValue)
-            sp.valueChanged.connect(sl.setValue)
-            sp.valueChanged.connect(lambda v, ch=ch: self._level_changed(ch, v))
-            self.levels.append(sp)
-            self.sliders.append(sl)
-            self._level_rows.append(g.add_row("Channel %d" % ch, _row(sl, sp)))
-        self.readBtn = QPushButton("Read from the controller")
-        self.readBtn.clicked.connect(self.read)
-        g.add_row("", self.readBtn)
-        self.setBright.toggled.connect(self._enable_levels)
-        # the light follows the slider, a moment after it stops moving
+        g.add_row("Brightness", _row(self.level, self.onBtn, self.offBtn),
+                  help="0-255. A job taught from a camera picture uses that picture's level "
+                       "instead")
+        self.level.valueChanged.connect(self._level_changed)
         self._live = QTimer(self)
         self._live.setSingleShot(True)
-        self._live.timeout.connect(self._send_levels)
-        self._pending = {}
+        self._live.timeout.connect(self._send_level)
 
-        g = self.add(FormGroup("Automatic brightness", footer=(
-            "Sets the light from the camera's picture, so every picture is as bright as you "
-            "aim for - whatever the light's age or the daylight. Adjust now does it once, "
-            "in a few seconds.")))
         self.auto = make_switch(False)
-        g.add_row("Adjust automatically on every run", self.auto,
-                  help="Each part's picture sets the light for the next part")
-        self.target = _combo([("The teach picture", "reference"),
-                              ("A brightness I choose", "fixed")], 220)
-        g.add_row("Make pictures as bright as", self.target)
-        self.targetPct = _ispin(2, 95, 1, " %", width=80)
-        self.targetSlider = QSlider(Qt.Horizontal)
-        self.targetSlider.setRange(2, 95)
-        self.targetSlider.setMinimumWidth(200)
-        self.targetSlider.valueChanged.connect(self.targetPct.setValue)
-        self.targetPct.valueChanged.connect(self.targetSlider.setValue)
-        self._targetRow = g.add_row("Brightness", _row(self.targetSlider, self.targetPct),
-                                    help="0 % black, 100 % white")
-        self.adjustBtn = QPushButton("Adjust now")
-        self.adjustBtn.setToolTip("Find the light's level from the camera now")
-        self.adjustBtn.clicked.connect(self.adjust_now)
-        self.adjustState = QLabel("")
-        self.adjustState.setObjectName("rowHelp")
-        self.adjustState.setWordWrap(True)
-        ar = QHBoxLayout()
-        ar.addWidget(self.adjustState, 1)
-        ar.addWidget(self.adjustBtn)
-        g.add_widget(ar)
-        self.target.currentIndexChanged.connect(lambda _i: self._show_target())
-        self._adjust = None
-        self._adjust_poll = QTimer(self)
-        self._adjust_poll.timeout.connect(self._adjust_tick)
+        g.add_row("Keep pictures as bright as the job's reference", self.auto,
+                  help="Each picture sets the light for the next one, as the lamp ages "
+                       "or daylight changes")
         self.finish()
 
     # -- values ---------------------------------------------------------------
@@ -1216,26 +1598,24 @@ class LightPage(Page):
                 i = self.port.findData(port)
             if i >= 0:
                 self.port.setCurrentIndex(i)
-            self.channels.setValue(int(d.get("channels") or 1))
-            self.alwaysOn.setChecked(bool(d.get("always_on", True)))
-            self.setBright.setChecked(bool(d.get("set_brightness")))
-            for sp, v in zip(self.levels, list(d.get("brightness") or []) + [255] * 4):
-                sp.setValue(int(v))
-            self.target.setCurrentIndex(max(0, self.target.findData(d.get("target",
-                                                                          "reference"))))
-            self.targetPct.setValue(int(d.get("target_percent", 45)))
+            (self.alwaysOn if d.get("always_on", True) else self.whenPicture).setChecked(True)
+            (self.closeOn if d.get("on_close") == "on" else self.closeKeep).setChecked(True)
+            level = int((list(d.get("brightness") or []) + [255])[0])
+            if not d.get("set_brightness"):
+                # the controller's own brightness was left alone so far: show it
+                lt = self._light()
+                if lt is not None and lt.sent_level is not None:
+                    level = int(lt.sent_level)
+            self.level.setValue(level)
             self.auto.setChecked(bool(d.get("auto")))
-            self.onBefore.setValue(int(d.get("on_before_ms", 150)))
-            self.offAfter.setValue(int(d.get("off_after_ms", 300)))
+            for k in self._kept:
+                if k in d:
+                    self._kept[k] = int(d[k])
         finally:
             self._loading = False
-        self._show_channels()
-        self._enable_levels()
-        self._enable_timing()
-        self._show_target()
         self._show_state()
 
-    KEEPS = "whether Vision Station controls the light, its COM port and number of channels"
+    KEEPS = "whether Vision Station controls the light and its port"
 
     def restore_defaults(self):
         from vision_station.hardware import light as L
@@ -1248,40 +1628,11 @@ class LightPage(Page):
         typed = self.port.currentText().split("   ")[0].strip()
         if port is None or typed != port:
             port = typed
-        return {"enabled": self.enabled.isChecked(), "port": port,
-                "channels": int(self.channels.value()),
-                "always_on": self.alwaysOn.isChecked(),
-                "set_brightness": self.setBright.isChecked() or self.auto.isChecked(),
-                "brightness": [int(sp.value()) for sp in self.levels],
-                "auto": self.auto.isChecked(),
-                "target": self.target.currentData(),
-                "target_percent": int(self.targetPct.value()),
-                "on_before_ms": int(self.onBefore.value()),
-                "off_after_ms": int(self.offAfter.value())}
-
-    def _show_channels(self):
-        n = int(self.channels.value())
-        for i, row in enumerate(self._level_rows):
-            row.setVisible(i < n)
-            # and the line drawn above it, or hidden rows leave their lines
-            lay = row.parentWidget().layout() if row.parentWidget() else None
-            k = lay.indexOf(row) if lay is not None else -1
-            sep = lay.itemAt(k - 1).widget() if k > 0 else None
-            if sep is not None and sep.objectName() == "formRowSep":
-                sep.setVisible(i < n)
-
-    def _enable_timing(self):
-        switched = not self.alwaysOn.isChecked()
-        self._onBeforeRow.setEnabled(switched)
-        self._offAfterRow.setEnabled(switched)
-
-    def _show_target(self):
-        self._targetRow.setVisible(self.target.currentData() == "fixed")
-
-    def _enable_levels(self):
-        on = self.setBright.isChecked()
-        for sp in self.levels:
-            sp.parentWidget().setEnabled(on)
+        return dict(self._kept, enabled=self.enabled.isChecked(), port=port,
+                    always_on=self.alwaysOn.isChecked(), set_brightness=True,
+                    on_close="on" if self.closeOn.isChecked() else "keep",
+                    brightness=[int(self.level.value())] * 4, auto=self.auto.isChecked(),
+                    target="reference")
 
     def _say(self, text, tone=None):
         self.state.setText(text)
@@ -1303,27 +1654,23 @@ class LightPage(Page):
         elif lt.error:
             self._say(lt.error, "fail")
         elif lt.ctl is not None:
-            self._say("Connected on %s - light %s, brightness %d" % (
-                lt.cfg["port"], {True: "on", False: "off", None: "as it was"}[lt.is_on],
-                lt.level()), "pass")
+            self._say("Connected on %s - light %s, brightness %s" % (
+                lt.cfg["port"], {True: "on", False: "off", None: "as it was"}[
+                    lt.lit if getattr(lt, "lit", None) is not None else lt.is_on],
+                lt.sent_level if lt.sent_level is not None else lt.level()), "pass")
         else:
             self._say("Not connected")
 
-    def _level_changed(self, ch, v):
-        if self._loading or not self.setBright.isChecked():
-            return
-        self._pending[ch] = v
-        self._live.start(120)
+    def _level_changed(self, _v):
+        if not self._loading:
+            self._live.start(150)             # the light follows the number
 
-    def _send_levels(self):
+    def _send_level(self):
         lt = self._light()
         if lt is None or not lt.enabled or lt.cfg.get("port") != self.values()["port"]:
-            return                        # not connected with these settings yet
-        pending, self._pending = self._pending, {}
-        for ch, v in pending.items():
-            if ch <= int(self.channels.value()) and not lt.set_channel(ch, v):
-                self._say(lt.error or "the brightness was not sent", "fail")
-                return
+            return                            # not connected with these settings yet
+        if not lt.send_level(int(self.level.value())):
+            self._say(lt.error or "the brightness was not sent", "fail")
 
     def find(self):
         from vision_station.hardware import light as L
@@ -1331,7 +1678,7 @@ class LightPage(Page):
         if lt is not None and lt.ctl is not None:
             port = lt.cfg["port"]            # connected: it is answering there
         else:
-            self._say("Asking every serial port...")
+            self._say("Looking on every serial port...")
             QApplication.processEvents()
             port = L.find_port()
         if not port:
@@ -1343,7 +1690,7 @@ class LightPage(Page):
             self.port.addItem(port, port)
             i = self.port.findData(port)
         self.port.setCurrentIndex(i)
-        self._say("A light controller answers on %s." % port, "pass")
+        self._say("Light controller found on %s." % port, "pass")
         return port
 
     def _apply_here(self):
@@ -1364,139 +1711,15 @@ class LightPage(Page):
         except LightError as e:
             self._say(str(e), "fail")
             return False
-        self._say("Light %s (%s). Done or Apply puts the rules above back in charge."
+        self._say("Light %s (%s). Done or Apply puts the rule above back in charge."
                   % ("on" if on else "off", lt.cfg["port"]), "pass")
         return True
-
-    def read(self):
-        from vision_station.hardware.light import LightError
-        lt = self._apply_here()
-        if lt is None:
-            return None
-        try:
-            got = lt.read()
-        except LightError as e:
-            self._say(str(e), "fail")
-            return None
-        self._loading = True
-        try:
-            for ch, v in got.items():
-                self.levels[ch - 1].setValue(v)
-        finally:
-            self._loading = False
-        self._say("The controller has: %s" % ", ".join("channel %d at %d" % kv
-                                                       for kv in sorted(got.items())), "pass")
-        return got
-
-    # -- automatic --------------------------------------------------------------
-    def _reference(self):
-        """The teach picture of the first job that takes its picture from the
-        camera -- what Match the teach picture aims for."""
-        qb = self.dlg.qb
-        st = getattr(qb, "station", None)
-        if st is None:
-            return None
-        for j in st.jobs:
-            src = st.sources.get(j["pid"])
-            if src is not None and src.mode == "camera":
-                p = st.projects.get(j["pid"])
-                return getattr(p, "reference", None)
-        return None
-
-    def adjust_now(self):
-        import threading
-        import time
-        if self._adjust is not None:
-            self._adjust["stop"] = True          # pressed again: stop
-            return False
-        lt = self._apply_here()
-        if lt is None:
-            return False
-        if lt.ctl is None:
-            self._say(lt.error or "the light controller is not connected", "fail")
-            return False
-        if self.target.currentData() == "reference" and self._reference() is None:
-            self.adjustState.setText("No job takes its picture from the camera, so there is "
-                                     "no teach picture to match - choose a fixed brightness.")
-            return False
-        if self.dlg.open_camera is None:
-            self.adjustState.setText("No camera can be opened from here.")
-            return False
-        try:
-            cam = self.dlg.open_camera(0)
-        except Exception as e:
-            self.adjustState.setText("The camera would not open: %s" % e)
-            return False
-        ref = self._reference()
-        job = {"stop": False, "progress": None, "result": None, "error": None,
-               "cam": cam, "done": False}
-
-        def grab():
-            t0 = time.time()
-            while getattr(cam, "backend", None) is None and time.time() - t0 < 8:
-                time.sleep(0.05)              # the camera may still be opening
-            return cam.frame_after(None, settle=3, timeout_s=5.0)
-
-        def work():
-            try:
-                job["result"] = lt.adjust_now(
-                    grab, ref, stop=lambda: job["stop"],
-                    progress=lambda i, n, lv, m, c: job.__setitem__("progress", (i, n, lv, m, c)))
-            except Exception as e:
-                job["error"] = str(e)
-            finally:
-                job["done"] = True
-
-        self._adjust = job
-        self.adjustBtn.setText("Stop")
-        self.adjustState.setText("Adjusting...")
-        threading.Thread(target=work, name="light-adjust", daemon=True).start()
-        self._adjust_poll.start(100)
-        return True
-
-    def _adjust_tick(self):
-        job = self._adjust
-        if job is None:
-            self._adjust_poll.stop()
-            return
-        if job["progress"] and not job["done"]:
-            i, n, lv, m, c = job["progress"]
-            self.adjustState.setText("Try %d: level %d gives %.0f %% grey, %.1f %% white"
-                                     % (i, lv, 100 * m, 100 * c))
-        if not job["done"]:
-            return
-        self._adjust_poll.stop()
-        self._adjust = None
-        self.adjustBtn.setText("Adjust now")
-        try:
-            job["cam"].stop()
-        except Exception:
-            pass
-        if job["error"]:
-            self.adjustState.setText("Not adjusted: %s" % job["error"])
-            return
-        level, m, c, tries = job["result"]
-        self._loading = True
-        try:
-            self.setBright.setChecked(True)
-            for sp in self.levels:
-                sp.setValue(level)
-        finally:
-            self._loading = False
-        note = " - the light is at its brightest and the picture is still darker than " \
-               "the target" if level >= 254 and m < 0.95 * self._target_value() else ""
-        self.adjustState.setText("Level %d: %.0f %% grey, %.1f %% white, after %d pictures%s. "
-                                 "Done or Apply keeps it." % (level, 100 * m, 100 * c,
-                                                              len(tries), note))
-
-    def _target_value(self):
-        from vision_station.hardware import light as L
-        return L.target_of(self.values(), self._reference())
 
 
 # ---------------------------------------------------------------- the window
 PAGES = [("general", "General", "sliders"), ("camera", "Camera", "image_source"),
          ("light", "Light", "light"), ("results", "Results", "photo"), ("barcode", "Barcode", "barcode"),
+         ("xml", "XML", "export"),
          ("line", "Line connection", "network"), ("security", "Security", "lock")]
 
 
@@ -1526,10 +1749,12 @@ class SettingsDialog(QDialog):
         self.linePage = LinePage(self)
         self.securityPage = SecurityPage(self)
         self.barcodePage = BarcodePage(self)
+        self.xmlPage = XmlPage(self)
         self.lightPage = LightPage(self)
         self._pages = {"general": self.generalPage, "camera": self.cameraPage,
                        "light": self.lightPage,
                        "results": self.resultsPage, "barcode": self.barcodePage,
+                       "xml": self.xmlPage,
                        "line": self.linePage, "security": self.securityPage}
         for key, text, ic in PAGES:
             it = QListWidgetItem(icons.icon(ic), text)
@@ -1587,6 +1812,51 @@ class SettingsDialog(QDialog):
         self.lightPage.show_values(_light.load(qs))
         self.show_page(page)
 
+    # ---- shown again --------------------------------------------------
+    def reload(self, page="general"):
+        """The window kept from last time, shown again with the values as
+        they are now -- building every page again took most of a second.
+        What was changed and not applied last time is gone, as after Cancel."""
+        g, qb, qs = self.generalPage, self.qb, self.qs
+        boxes = [g.appearance, g.glass, g.advanced, g.parallel, g.useAdvanced, g.modelSize]
+        for w in boxes:
+            w.blockSignals(True)
+        try:
+            cur = str(qs.value("theme", "system") or "system") if qs is not None else "system"
+            g.appearance.setCurrentIndex(max(0, g.appearance.findData(cur)))
+            if qb is not None:
+                if hasattr(qb, "glass_on"):
+                    g.glass.setChecked(bool(qb.glass_on()))
+                g.advanced.setChecked(bool(getattr(qb, "advanced", False)))
+                if hasattr(qb, "aParallel"):
+                    g.parallel.setChecked(qb.aParallel.isChecked())
+                if hasattr(qb, "advanced_training_on"):
+                    g.useAdvanced.setChecked(bool(qb.advanced_training_on()))
+                if hasattr(qb, "advanced_model_size"):
+                    g.modelSize.setCurrentIndex(max(0, g.modelSize.findData(
+                        qb.advanced_model_size())))
+        finally:
+            for w in boxes:
+                w.blockSignals(False)
+        self.cameraPage.load(self.cameraPage.slot.value())
+        self.resultsPage.show_values(load_result_settings(qs))
+        from vision_station.hardware import light as _light
+        self.lightPage.show_values(_light.load(qs))
+        from vision_station.core import barcode as _rules
+        self.barcodePage.form.show_values(_rules.load(qs))
+        from vision_station.core import xml_report as _xml
+        self.xmlPage.show_values(_xml.load(qs))
+        lp = self.linePage
+        if lp.available and qb is not None and hasattr(qb, "comms_settings"):
+            try:
+                c = qb.comms_settings()
+                lp.enabled.setChecked(bool(c.get("enabled")))
+                lp.port.setValue(int(c.get("port", 3000)))
+                lp.broadcast.setChecked(bool(c.get("broadcast")))
+            except Exception:
+                pass
+        self.show_page(page)
+
     # ---- pages -------------------------------------------------------
     def show_page(self, key):
         keys = [k for k, _t, _i in PAGES]
@@ -1633,6 +1903,28 @@ class SettingsDialog(QDialog):
             self.qb.apply_barcode(v, save=False)
         return v
 
+    def apply_xml(self):
+        from vision_station.core import xml_report
+        v = self.xmlPage.values()
+        problem = self.xmlPage.layout_problem()
+        if problem:
+            # never saved: a broken layout would reach the company's system
+            self.show_page("xml")
+            self.xmlPage.editBtn.setChecked(True)
+            raise ValueError("The XML layout is not valid: %s" % problem)
+        for key in ("pickup_folder", "archive_folder"):
+            if v["enabled"] and v[key]:
+                try:
+                    os.makedirs(v[key], exist_ok=True)
+                except OSError as e:
+                    self.show_page("xml")
+                    raise ValueError("The XML folder cannot be created: %s" % e)
+        if self.qs is not None:
+            xml_report.save(self.qs, v)
+        if self.qb is not None and hasattr(self.qb, "apply_xml"):
+            self.qb.apply_xml(v, save=False)
+        return v
+
     def apply_light(self):
         from vision_station.hardware import light
         v = self.lightPage.values()
@@ -1667,6 +1959,12 @@ class SettingsDialog(QDialog):
             self.cameraPage._say(str(e), "fail")
             return False
         self.apply_barcode()
+        try:
+            self.apply_xml()
+        except ValueError as e:
+            self.xmlPage.status.setText(str(e))
+            theme.set_tone(self.xmlPage.status, "fail")
+            return False
         self.apply_light()
         try:
             self.apply_line()

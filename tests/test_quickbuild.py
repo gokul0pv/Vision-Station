@@ -1021,7 +1021,8 @@ def test_operator_mode_runs_but_does_not_edit(qb):
     assert qb._toolbox_add("histogram") is None
     assert not qb.toolboxDock.isVisible()
     locked = {a.text() for a in qb._locked}
-    for name in ("Export Job File (Python)...", "Add Job...", "Save All", "Open Application..."):
+    for name in ("Export Job File (Python)...", "Jobs...   (add, rename, delete)", "Save All",
+                 "Open Application..."):
         assert name in locked, "%s is still available to operators" % name
     assert qb.aRunOnce.isEnabled() and qb.aRunCont.isEnabled(), "operators cannot run"
     _run(qb)
@@ -1533,6 +1534,14 @@ def test_live_camera_shows_the_picture_sets_exposure_and_lets_go(qb):
         from vision_station.ui.live_view import saved_settings
         assert saved_settings(qb._settings(), 0).exposure_ms == 20.0
         assert saved_settings(vp_app.camera_settings_store(), 0).exposure_ms == 20.0
+        w._apply_angle(-35)                         # (no slider: Settings > Camera)
+        assert saved_settings(qb._settings(), 0).rotation == 356.5
+        before = scene.shape
+        t0 = _t.time()
+        while w._frame.shape[:2] == before and _t.time() - t0 < 3:
+            QApplication.processEvents()
+            _t.sleep(0.02)
+        assert w._frame.shape[0] > before[0] and w._frame.shape[1] > before[1]
     finally:
         w.close()
         QApplication.processEvents()

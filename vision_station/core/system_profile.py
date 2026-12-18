@@ -77,6 +77,17 @@ def _memory_gb():
 
 def _cpu_name():
     if sys.platform == "win32":
+        # the registry has it at once; PowerShell took 1.3 s, and the first
+        # opening of Settings waited for it
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                name = str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+            if name:
+                return " ".join(name.split())
+        except OSError:
+            pass
         out = _run(["powershell", "-NoProfile", "-Command",
                     "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name"])
         if out.strip():
@@ -146,6 +157,13 @@ def detect():
 # ---------------------------------------------------------------- choosing
 MIN_VRAM_INFER = 2.0          # GB of the card's own memory to run networks on it
 MIN_VRAM_TRAIN = 4.0          # ... to train a part detector on it
+# A processor this big runs the networks faster than the graphics card: on
+# the CPU the checks run side by side (engine.PARALLEL_TYPES), on DirectML
+# their model calls go one at a time. Line PC, i7-14700 (28 threads) + RTX
+# 5060, uop 172 checks, 177 pictures: CPU 1.12 s, GPU 2.16 s per picture,
+# 0 pass/fail differences. Smaller processors keep the graphics card.
+CPU_FIRST_THREADS = 16
+CPU_FIRST_MEMORY_GB = 15      # "16 GB" PCs report a little under
 
 
 def plan(profile):
@@ -156,25 +174,25 @@ def plan(profile):
     # integrated graphics report their shared memory as small or nothing:
     # under MIN_VRAM_INFER the CPU is the safer place
     gpu_ok = bool(runtime) and best is not None and best.get("vram_gb", 0) >= MIN_VRAM_INFER
-    device = "GPU" if gpu_ok else "CPU"
-
-    nv = next((g for g in gpus if g["vendor"] == "NVIDIA"), None)
-    train = {"possible": False, "why": "", "model": None, "batch": 0, "imgsz": 1280}
-    if nv is None:
-        train["why"] = "no NVIDIA graphics card: train on a PC with one and copy the model"
-    elif nv.get("vram_gb", 0) < MIN_VRAM_TRAIN:
-        train["why"] = "%s has %.0f GB; training needs %.0f GB or more" % (
-            nv["name"], nv["vram_gb"], MIN_VRAM_TRAIN)
-    elif not nv.get("cuda128"):
-        train["why"] = "the NVIDIA driver (%s) is older than R570 (CUDA 12.8): update it" % (
-            nv.get("driver") or "?")
-    else:
-        v = nv["vram_gb"]
-        train.update(possible=True, why="on %s (%.0f GB)" % (nv["name"], v),
-                     model="yolo11s.pt" if v >= 7.5 else "yolo11n.pt",
-                     batch=4 if v >= 7.5 else 2 if v >= 5.5 else 1)
-
     mem = profile.get("memory_gb", 0)
+    cpu_first = profile.get("cores", 1) >= CPU_FIRST_THREADS and mem >= CPU_FIRST_MEMORY_GB
+    device = "GPU" if gpu_ok and not cpu_first else "CPU"
+
+    # training is Vision on Rust (models/forge/vforge.exe) on Vulkan: any
+    # make of graphics card with the memory, no CUDA driver needed
+    train = {"possible": False, "why": "", "model": None, "batch": 0, "imgsz": 640}
+    if best is None:
+        train["why"] = "no graphics card: train on a PC with one and copy the model"
+    elif best.get("vram_gb", 0) < MIN_VRAM_TRAIN:
+        train["why"] = "%s has %.0f GB; training needs %.0f GB or more" % (
+            best["name"], best.get("vram_gb", 0), MIN_VRAM_TRAIN)
+    else:
+        v = best["vram_gb"]
+        # tiles of 640 per step for the small network ("8 GB" cards report a little under)
+        train.update(possible=True, why="on %s (%.0f GB)" % (best["name"], v),
+                     model="Vision on Rust small",
+                     batch=max(1, int(16 * min(2.0, v / 7.5))))
+
     return {
         "device": device,
         # the larger text-reading models only where they are worth their time
@@ -186,7 +204,7 @@ def plan(profile):
             "%.0f GB of memory: 16 GB is recommended for 20-megapixel pictures" % mem
             if 0 < mem < 15 else "",
             "no GPU runtime for the networks: text reading and Find parts run on the "
-            "processor (slower)" if device == "CPU" else "") if w],
+            "processor (slower)" if device == "CPU" and not cpu_first else "") if w],
     }
 
 
@@ -205,7 +223,7 @@ def describe(profile, p=None):
     lines.append("Text-reading models: %s" % p["ocr_models"])
     t = p["train"]
     lines.append("Part detector training: %s" % (
-        "yes - %s, batch %d, %s" % (t["model"].replace(".pt", ""), t["batch"], t["why"])
+        "yes - %s, batch %d, %s" % (t["model"], t["batch"], t["why"])
         if t["possible"] else "no - " + t["why"]))
     lines += ["Note: " + w for w in p["warnings"]]
     return "\n".join(lines)
@@ -232,6 +250,7 @@ def apply_device():
         return os.environ["VS_DEVICE"]
     _prof, p = current()
     os.environ["VS_DEVICE"] = p["device"]
+    os.environ["VS_DEVICE_AUTO"] = "1"      # chosen here, not by hand
     return p["device"]
 
 
