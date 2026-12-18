@@ -301,6 +301,7 @@ SCHEMA = {
         ("expect_regex", "Or a pattern", "text", "", None),
         ("strip_spaces", "Ignore spaces", "bool", True, None),
         ("look_alike", "Look-alikes match", "bool", True, None),
+        ("even_contrast", "Even out faint print", "bool", True, None),
         *TEXT_ROWS,
     ],
     # Earlier recipes only: both now run Read text. Not offered for new checks.
@@ -558,6 +559,9 @@ HELP = {
                       "other checks are skipped. The code names the folder of the result "
                       "pictures and the XML. Scanning is not asked for while a job has "
                       "this on. Checking it moves this check to just after the fixture.",
+    "even_contrast": "Faint print on a dark or shiny part is read with its contrast evened "
+                     "out over the box, so the same part reads the same on every picture. "
+                     "Untick it only if a marking reads worse with it.",
     "ignore_stray_marks": "A pad, a solder joint or the next part at the edge of the box is "
                           "sometimes read as a letter, differently on each picture. On, those "
                           "are left out so one part gives one result every run.",

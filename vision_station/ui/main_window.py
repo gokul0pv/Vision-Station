@@ -6450,8 +6450,10 @@ class QuickBuild(QMainWindow):
                 pass
         if c is not None:
             import shiboken6
-            c.setParent(None)
+            # already deleted with its window: setParent raised here, and the
+            # close stopped with a thread still running (crash.log 12-17)
             if shiboken6.isValid(c):
+                c.setParent(None)
                 shiboken6.delete(c)              # takes the view (its window) with it
         elif v is not None:
             import shiboken6
@@ -8561,21 +8563,33 @@ class QuickBuild(QMainWindow):
             name, ok = QInputDialog.getText(self, "Add job", "Job name:")
             if not ok or not name.strip():
                 return None
+        if not name.strip() or self._job_name_taken(name, "Add job"):
+            return None
         img, extra = self._first_picture("Add job", image_path, source)
         if img is None:
             return None
         j = jobmod.Job(self.station.app_folder())
         sid = j.unique_side_id(name)
-        j.add_side(sid, name.strip(), img, self._starter_tools(img))
-        extra = self._advanced_request(extra)
-        if extra:
-            write_recipe_keys(os.path.join(self.station.app_folder(), "sides", sid,
-                                           "project.json"), extra)
+        try:
+            j.add_side(sid, name.strip(), img, self._starter_tools(img))
+            extra = self._advanced_request(extra)
+            if extra:
+                write_recipe_keys(os.path.join(self.station.app_folder(), "sides", sid,
+                                               "project.json"), extra)
+        except OSError as e:
+            QMessageBox.warning(self, "Add job", "%s could not be added:\n%s" % (name.strip(), e))
+            return None
         for dirty_pid in self.dirty:
             self._clear_draft(dirty_pid)
         self.dirty.clear()
         self.open_application(self.station.app_id)
-        return "%s/%s" % (self.station.app_id, sid)
+        pid = "%s/%s" % (self.station.app_id, sid)
+        m = getattr(self, "inspect_model", None)
+        if m is not None:
+            # a job added again under a deleted one's folder name: a new picture
+            # address, or the Run View shows the deleted job's cached picture
+            m.bump(pid)
+        return pid
 
     def jobs_popup(self, pos=None):
         """Every job of the project in one popup: open, rename (pencil),
@@ -8609,6 +8623,8 @@ class QuickBuild(QMainWindow):
                                             text=self.job_name(pid))
             if not ok or not name.strip():
                 return
+        if not name.strip() or ("/" in pid and self._job_name_taken(name, "Rename job", pid)):
+            return
         if "/" not in pid:
             # a single model: its name is in its recipe, and it is the
             # project's name too
@@ -8675,6 +8691,8 @@ class QuickBuild(QMainWindow):
                 j["name"] = name.strip()
         self._refresh_jobs()
         self._build_displays()
+        for other in list(self._job_editors.values()):
+            other._fill_job_pick()               # every open editor's Job dropdown names it
         ed = self._job_editors.get(pid)
         if ed is not None:
             ed.refresh()                         # its title names the job
@@ -8685,11 +8703,50 @@ class QuickBuild(QMainWindow):
                 print("[jobs] Run View not renamed: %s" % e)
         self.statusBar().showMessage("Job renamed to %s" % name.strip(), 5000)
 
+    def _job_name_taken(self, name, title, pid=None):
+        """Another job of the project already has this name (any letter case):
+        said, and True. Two jobs of one name could not be told apart in the
+        Run View, the XML or Vision Result."""
+        key = name.strip().casefold()
+        other = next((j for j in self.station.jobs
+                      if j["pid"] != pid and j["name"].strip().casefold() == key), None)
+        if other is None:
+            return False
+        QMessageBox.information(self, title, "This project already has a job called %s.\n"
+                                "Choose another name." % other["name"])
+        return True
+
     def remove_job(self, pid, confirm=True):
+        """Every question first, then the folder moved to removed/, then the
+        project read again. 12-18: the unsaved-edits and unfinished-board
+        questions came after the folder had moved, and Cancel left the window
+        listing a job that was gone; the right-click menu removed the last
+        job; a folder still being read by the engine was left half deleted."""
         from vision_station.core import job as jobmod
+        if self._locked_out() or pid not in self.station.projects or "/" not in pid \
+                or not self.station.is_job_app():
+            return False
+        name = self.job_name(pid)
+        if len(self.station.jobs) <= 1:
+            QMessageBox.information(self, "Remove job", "%s is the only job of this project. "
+                                    "A project keeps at least one job." % name)
+            return False
         if confirm and QMessageBox.question(
                 self, "Remove job", "Remove %s from the application?\n\nIts folder is kept "
-                "under removed/ and can be moved back." % self.job_name(pid)) != QMessageBox.Yes:
+                "under removed/ and can be moved back." % name) != QMessageBox.Yes:
+            return False
+        if self._cycle_open() and QMessageBox.question(
+                self, "Remove job", "Board %s is not finished (%d of %d pictures taken). "
+                "Remove %s and drop the board?" % (self.cycle.code, self.cycle.taken,
+                                                   self.cycle.total, name),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        # this job's own unsaved edits go with it; the others are asked about
+        mine = pid in self.dirty
+        self.dirty.discard(pid)
+        if self.dirty and not self._confirm_discard(revert=False):
+            if mine:
+                self.dirty.add(pid)
             return False
         # Its results database is open, and Windows will not move a folder
         # holding an open file: removing a job failed with "Access is denied".
@@ -8710,9 +8767,22 @@ class QuickBuild(QMainWindow):
         ed = self._job_editors.get(pid)
         if ed is not None:
             ed.close()
-        jobmod.Job(self.station.app_folder()).remove_side(pid.split("/", 1)[1])
-        self.dirty.discard(pid)
-        self._clear_draft(pid)
+        try:
+            jobmod.Job(self.station.app_folder()).remove_side(pid.split("/", 1)[1])
+        except OSError as e:
+            self.station._open_logs()            # nothing changed: keep logging it
+            if mine:
+                self.dirty.add(pid)
+            self._refresh_jobs()
+            QMessageBox.warning(
+                self, "Remove job", "%s was not removed: another program is using its "
+                "folder.\n\n%s\n\nClose Vision Result or any window showing that folder, "
+                "wait a moment and try again. Nothing was changed." % (name, e))
+            return False
+        for p in [pid] + list(self.dirty):       # answered above: not asked again
+            self._clear_draft(p)
+        self.dirty.clear()
+        self.cycle = self.last_cycle = None
         self.station.store.cache.pop(pid, None)
         self.open_application(self.station.app_id)
         return True

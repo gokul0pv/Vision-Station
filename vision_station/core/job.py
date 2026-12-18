@@ -31,6 +31,10 @@ from vision_station.core import atomic, imio
 from vision_station.core.engine import Context, Project
 from vision_station.tools import make_tool
 
+# how long a job's folder may stay busy (the engine process reading its
+# pictures, a virus scan of a new reference) before a delete gives up
+REMOVE_WAIT_S = 6.0
+
 IMG_EXT = (".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")
 
 
@@ -303,23 +307,59 @@ class Job:
         self.save()
         self.load()
 
-    def remove_side(self, side_id):
+    def remove_side(self, side_id, wait_s=None):
         """Take a side out of the job. Its folder is moved to removed/, not
         deleted: a misclick on a line PC must not destroy a trained job, and
-        moving it back restores it."""
-        import shutil
-        self.spec["sides"] = [m for m in self.spec.get("sides", []) if m["id"] != side_id]
-        self.save()
+        moving it back restores it.
+
+        The folder is moved first, in one rename, and only then is the side
+        taken out of job.json. 12-18: job.json was written first and
+        shutil.move fell back to copy-and-delete when the engine process was
+        still reading the job's pictures -- the job vanished from the list
+        with half its files in removed/ and half left in sides/. A folder
+        still busy after wait_s raises OSError and nothing is changed."""
+        wait_s = REMOVE_WAIT_S if wait_s is None else wait_s
         src = os.path.join(self.folder, "sides", side_id)
+        moved = None
         if os.path.isdir(src):
             dst_root = os.path.join(self.folder, "removed")
             os.makedirs(dst_root, exist_ok=True)
-            dst = os.path.join(dst_root, "%s_%d" % (side_id, int(time.time())))
-            shutil.move(src, dst)
+            base = dst = os.path.join(dst_root, "%s_%d" % (side_id, int(time.time())))
+            n = 2
+            while os.path.exists(dst):           # removed twice in one second
+                dst, n = "%s_%d" % (base, n), n + 1
+            t_end = time.monotonic() + wait_s
+            while True:
+                try:
+                    os.rename(src, dst)          # all or nothing, never a copy
+                    moved = dst
+                    break
+                except OSError:
+                    if time.monotonic() >= t_end:
+                        if not os.listdir(dst_root):
+                            os.rmdir(dst_root)
+                        raise
+                    time.sleep(0.25)             # another program reading it: wait
+        self.spec["sides"] = [m for m in self.spec.get("sides", []) if m["id"] != side_id]
+        try:
+            self.save()
+        except OSError:
+            if moved is not None:
+                os.rename(moved, src)            # put it back: the job stays as it was
+            self.load()
+            raise
         self.load()
+
+    # folder names Windows keeps for its devices: "CON" made sides\con
+    RESERVED = {"con", "prn", "aux", "nul"} | {"com%d" % i for i in range(1, 10)} \
+        | {"lpt%d" % i for i in range(1, 10)}
+    ID_MAX = 40          # a 240-letter name made a path Windows could not create
 
     def unique_side_id(self, name):
         base = "".join(c if c.isalnum() else "_" for c in name.lower()).strip("_") or "job"
+        base = base[:self.ID_MAX].strip("_") or "job"
+        if base in self.RESERVED:
+            base = "job_" + base
         ids = {m["id"] for m in self.spec.get("sides", [])}
         sid, n = base, 2
         while sid in ids or os.path.exists(os.path.join(self.folder, "sides", sid)):

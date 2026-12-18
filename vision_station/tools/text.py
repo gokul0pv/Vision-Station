@@ -513,6 +513,24 @@ def _unscaled(line, scale):
                      int(round(w / scale)), int(round(h / scale))])
 
 
+def even_contrast(crop):
+    """The print's contrast evened out over the region (CLAHE on lightness,
+    2.0, 4 x 4 tiles), colour kept.
+
+    12-18 live, one unmoved board, 25 frames: faint print on a dark
+    body (R15, the R at 0.26 between 2, 8 and R) and a sideways R50 on a
+    shiny body (read upside down as '058') flipped between runs with nothing
+    but sensor noise changing -- averaging frames or more light did not
+    help, glare made R50 worse. Read evened: R50 25/25 (20 before), every
+    other region unchanged; on 695 region-pictures of the other jobs 12 more
+    read right ('215' -> 'R15') and none read worse."""
+    if crop.ndim == 2:
+        return cv2.createCLAHE(2.0, (4, 4)).apply(crop)
+    lab = cv2.cvtColor(crop[:, :, :3], cv2.COLOR_BGR2LAB)
+    lab[:, :, 0] = cv2.createCLAHE(2.0, (4, 4)).apply(lab[:, :, 0])
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+
 def read_region(tool, image, ctx):
     """Every line of text in the tool's region:
     (lines, unsure, (ox, oy), engine).
@@ -527,9 +545,14 @@ def read_region(tool, image, ctx):
     crop, (ox, oy) = tool.crop(image, ctx)
     if crop is None or crop.size == 0:
         raise ValueError("empty region")
+    p = tool.p
+    even = getattr(tool, "_even_now", None)
+    if even is None:
+        even = p.get("even_contrast", getattr(tool, "_even_default", False))
+    if even:
+        crop = even_contrast(crop)
     # Ocv reads its pieces again as one line, in the region's own coordinates
     tool._read_crop = crop
-    p = tool.p
     scale = 1
     if p.get("ai_upscale", False):
         # Sharpen small text (AI): read a 2x ESPCN enlargement; the lines'
@@ -740,7 +763,29 @@ class Ocv(Tool):
     marking must match, either as the whole of what the region holds or as
     one of its lines."""
 
+    # Verify reads the region with its contrast evened out unless its
+    # settings say no ("even_contrast"): recipes made before 12-18 get it too
+    _even_default = True
+
     def run(self, image, ctx):
+        """Read evened (even_contrast); a fail is read once more as taken and
+        stands only if that read fails too. Live 12-18: evened read 61/61
+        frames right at the job's light levels (7 wrong as taken), but at
+        nearly 3x the light glare on a shiny R50 lost it in 7 of 12 frames,
+        where as taken it read 11."""
+        self._even_now = None
+        r = self._run(image, ctx)
+        if r.status == "pass" or not self.p.get("even_contrast", True):
+            return r
+        self._even_now = False
+        try:
+            r2 = self._run(image, ctx)
+        finally:
+            self._even_now = None
+        r2.ms += r.ms
+        return r2 if r2.status == "pass" else r
+
+    def _run(self, image, ctx):
         t0 = time.perf_counter()
         self._specks, self._sure_by_core = self._speck_chars(), True
         try:

@@ -61,12 +61,21 @@ class _Engine:
         from vision_station.core.engine import ProjectStore
         t0 = time.perf_counter()
         self.store = ProjectStore(root)
+
+        def read(pid):
+            # a job deleted while this ran: skipped, the engine stays up (12-18
+            # one missing folder ended the whole engine process)
+            try:
+                return self.store.reload(pid)
+            except Exception as e:
+                print("[engine] %s not loaded: %s" % (pid, e))
+                return None
         if len(pids) > 1:
             with ThreadPoolExecutor(min(8, len(pids)), thread_name_prefix="job-load") as ex:
-                loaded = list(ex.map(self.store.reload, pids))
+                loaded = list(ex.map(read, pids))
         else:
-            loaded = [self.store.reload(pid) for pid in pids]
-        self.projects = dict(zip(pids, loaded))
+            loaded = [read(pid) for pid in pids]
+        self.projects = {pid: p for pid, p in zip(pids, loaded) if p is not None}
         self.send(("loaded", len(self.projects), time.perf_counter() - t0))
         threading.Thread(target=self.warm, name="engine-warm-up", daemon=True).start()
 
