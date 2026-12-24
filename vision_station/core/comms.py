@@ -67,6 +67,8 @@ class LineServer(QObject):
         station.jobResult.connect(self._on_result)
         station.runError.connect(self._on_error)
         station.runFinished.connect(self._on_finished)
+        if hasattr(station, "noPicture"):
+            station.noPicture.connect(self._no_picture)
         self.error = ""
 
     # ------------------------------------------------------------ server
@@ -251,6 +253,8 @@ class LineServer(QObject):
 
     def _on_result(self, pid, res):
         self._run["results"][pid] = res
+        if self._pending is None:
+            self._run["errors"].pop(pid, None)     # inspected after all
         if self.broadcast:
             for sock in self.clients:
                 if not (self._pending and sock is self._pending["sock"]):
@@ -262,12 +266,21 @@ class LineServer(QObject):
     def _on_finished(self):
         if self._pending is not None:
             self._finish()
-        elif self.broadcast and self._run["results"]:
-            verdict = self._verdict(list(self._run["results"]),
-                                    self._run["results"], self._run["errors"])
+            return
+        run, self._run = self._run, {"results": {}, "errors": {}}
+        # a job without a picture has an error and no result: it counts too,
+        # or a controller that only listens lets the part go
+        pids = list(run["results"]) + [p for p in run["errors"] if p not in run["results"]]
+        if self.broadcast and pids:
+            verdict = self._verdict(pids, run["results"], run["errors"])
             for sock in self.clients:
-                self._send(sock, "DONE %s %d" % (verdict, len(self._run["results"])))
-            self._run = {"results": {}, "errors": {}}
+                self._send(sock, "DONE %s %d" % (verdict, len(pids)))
+
+    def _no_picture(self):
+        """No job had a picture and the run never began (picture files). A
+        client's trigger is answered by _trigger itself."""
+        if self._pending is None:
+            self._on_finished()
 
     @staticmethod
     def _verdict(pids, results, errors):

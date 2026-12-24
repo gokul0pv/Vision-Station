@@ -729,6 +729,7 @@ class Station(QObject):
     runFinished = Signal()
     codeRunDone = Signal(str, object)        # code read by the camera, {pid: result}
     runError = Signal(str, str)
+    noPicture = Signal()                     # no job had one: the run never began
     _start = Signal(int, object)
     _grabbed = Signal(int, object)           # the camera thread's pictures
     _warm = Signal()
@@ -1090,6 +1091,7 @@ class Station(QObject):
         finally:
             self._light_off(token)
         if work is None:
+            self.noPicture.emit()            # the line: DONE INCOMPLETE
             return False
         self._seq += 1
         self._codes = {self._seq: code}
