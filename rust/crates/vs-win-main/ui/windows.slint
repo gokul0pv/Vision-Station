@@ -1,0 +1,311 @@
+// The windows opened from the main one: production history, Open project, the
+// live test, the jobs popup, the installation report.
+import { Theme, AppWindow, Button, ButtonKind, ToolButton, ComboBox, PageTitle, Table, Column, TableRow, List, ListRow, TextField, TextArea, Separator, SplitHandle, Tip, Press, ScrollView } from "@vs/all.slint";
+import { AboutSlint, Palette } from "std-widgets.slint";
+import { VisionDisplay } from "@canvas/display.slint";
+import { Middle } from "parts.slint";
+
+component Head inherits HorizontalLayout {
+    in property <string> text;
+    padding-left: 4px;
+    padding-top: 6px;
+    Text { text: root.text; color: Theme.text; font-size: Theme.t-callout; font-weight: 600; }
+}
+export component HistoryWindow inherits AppWindow {
+    title: "Production History";
+    min-width: 560px;
+    min-height: 420px;
+    preferred-width: 1000px;
+    preferred-height: 628px;
+    in property <string> noun: "Inspection";
+    in property <[TableRow]> jobs;
+    in property <[TableRow]> failing;
+    in property <bool> reading;
+    in-out property <int> period: 2;
+    callback refresh();
+    callback export();
+    callback gone();
+    // the checks' column is as wide as the longest name
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        clip: true;
+        names := VerticalLayout { x: 0px; y: 0px; width: self.preferred-width; Text { text: "Check"; font-size: Theme.t-small; font-weight: 600; } for r in root.failing: Text { text: r.cells[1].text; } }
+    }
+    // a dialog or file window over it took the focus
+    property <bool> blocked: Theme.blocked;
+    changed blocked => { if !self.blocked { keys.focus(); } }
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { if e.text == Key.Escape { root.gone(); return accept; } reject }
+        VerticalLayout {
+            padding: 14px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            PageTitle { text: "Production history"; }
+            HorizontalLayout {
+                spacing: 9px;
+                Text { text: "Period:"; color: Theme.text; vertical-alignment: center; }
+                ComboBox { width: 147px; label: "Period"; choices: ["Last hour", "Last 8 hours", "Last 24 hours", "Last 7 days", "Everything"]; index <=> root.period; chosen(i, t) => { root.refresh(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Refresh"; icon: "reset"; enabled: !root.reading; clicked => { root.refresh(); } }
+                Button { text: "Export CSV..."; icon: "export"; clicked => { root.export(); } }
+            }
+            Head { text: root.noun == "Job" ? "Yield by job" : "Yield by inspection"; }
+            Table {
+                sortable: false;
+                empty-text: root.reading ? "" : "No parts inspected in this period.";
+                columns: [{ title: root.noun }, { title: "Inspected", width: 100px }, { title: "Accepted", width: 100px }, { title: "Yield", width: 100px }, { title: "Avg cycle" }];
+                rows: root.jobs;
+            }
+            Head { text: "Checks rejecting parts, most first"; }
+            Table {
+                sortable: false;
+                empty-text: root.reading ? "" : "No rejected parts in this period.";
+                columns: [{ title: root.noun }, { title: "Check", width: names.preferred-width + 22px }, { title: "Rejected parts" }];
+                rows: root.failing;
+            }
+        }
+    }
+}
+
+export component OpenWindow inherits AppWindow {
+    title: "Open project";
+    min-width: 460px;
+    min-height: 300px;
+    preferred-width: 620px;
+    preferred-height: 460px;
+    in property <string> place;
+    in property <[ListRow]> projects;
+    in-out property <int> current: -1;
+    callback browse();
+    callback new();
+    callback open();
+    callback cancel();
+    // a dialog or file window over it took the focus
+    property <bool> blocked: Theme.blocked;
+    changed blocked => { if !self.blocked { list.focus-it(); } }
+    FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.cancel(); return accept; }
+            if e.text == Key.Return && root.current >= 0 { root.open(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 11px;
+            spacing: 6px;
+            Text { text: root.place; color: Theme.text3; wrap: word-wrap; }
+            list := List { rows: root.projects; current <=> root.current; activated(i) => { root.open(); } }
+            HorizontalLayout {
+                spacing: 7px;
+                Button { text: "Browse..."; tip: "Open a project folder from anywhere - a USB stick, the network, another PC's projects folder"; clicked => { root.browse(); } }
+                Button { text: "New project..."; clicked => { root.new(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Cancel"; clicked => { root.cancel(); } }
+                Button { text: "Open"; primary: true; enabled: root.current >= 0; clicked => { root.open(); } }
+            }
+        }
+        init => { list.focus-it(); }
+    }
+}
+
+export component LiveWindow inherits AppWindow {
+    min-width: 700px;
+    min-height: 420px;
+    preferred-width: 1250px;
+    preferred-height: 800px;
+    in property <string> heading;
+    title: heading;
+    in property <string> head;
+    in property <string> tone;
+    in property <string> status;
+    in property <[TableRow]> rows;
+    in-out property <bool> paused;
+    in-out property <length> table-width: 670px;
+    callback reset();
+    callback pause(on: bool);
+    callback done();
+    // a dialog or file window over it took the focus
+    property <bool> blocked: Theme.blocked;
+    changed blocked => { if !self.blocked { keys.focus(); } }
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { if e.text == Key.Escape { root.done(); return accept; } reject }
+        VerticalLayout {
+            padding: 12px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 6px;
+            Text { text: root.head; color: root.tone == "pass" || root.tone == "fail" ? Theme.tone-text(root.tone) : Theme.text; font-size: Theme.t-body * 1.25; font-weight: 700; }
+            Text { text: "Move and tilt the board as it can lie on the line. Each check shows whether it passes now, the AI's confidence now, and the lowest it has been since the test started. Nothing is saved."; color: Theme.text3; font-size: Theme.t-small; wrap: word-wrap; }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                VisionDisplay { canvas-id: 0; horizontal-stretch: 1; }
+                SplitHandle { size <=> root.table-width; after: true; line: false; minimum: 260px; maximum: root.width - 320px; }
+                Table {
+                    width: root.table-width;
+                    sortable: false;
+                    striped: false;
+                    columns: [{ title: "Check" }, { title: "Now", width: 72px }, { title: "AI now", width: 72px }, { title: "AI lowest", width: 84px }];
+                    rows: root.rows;
+                }
+            }
+            HorizontalLayout {
+                spacing: 7px;
+                Text { text: root.status; color: Theme.text3; font-size: Theme.t-small; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Button { text: "Reset lowest"; clicked => { root.reset(); } }
+                Button { text: root.paused ? "Resume" : "Pause"; checked: root.paused; clicked => { root.paused = !root.paused; root.pause(root.paused); } }
+                Button { text: "Close"; primary: true; clicked => { root.done(); } }
+            }
+        }
+    }
+}
+
+export struct PopupJob { pid: string, name: string, current: bool, editing: bool }
+// Every job of the project by the place it was asked from; it goes when
+// something else is clicked.
+export component JobsWindow inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: Theme.page;
+    default-font-family: Theme.font;
+    default-font-size: 9.75pt;
+    title: "Jobs";
+    in property <string> heading;
+    in property <[PopupJob]> jobs;
+    in property <bool> can-rename;
+    in property <bool> can-delete;
+    in property <bool> can-add;
+    in-out property <string> name;           // while a job is renamed
+    callback pick(pid: string);
+    callback rename(pid: string);
+    callback renamed();
+    callback delete(pid: string);
+    callback add();
+    callback escape();
+    callback left();                         // another window was clicked
+    public function focus-it() { keys.focus(); }
+    width: box.preferred-width;
+    height: box.preferred-height;
+    Rectangle { border-width: 1px; border-color: Theme.stroke-strong; background: Theme.bg; }
+    keys := FocusScope {
+        init => { self.focus(); }
+        focus-lost(reason) => { if reason == FocusReason.window-activation { root.left(); } }
+        key-pressed(e) => { if e.text == Key.Escape { root.escape(); return accept; } reject }
+        box := VerticalLayout {
+            padding: 9px;
+            spacing: 4px;
+            Text { text: root.heading; color: Theme.text3; }
+            VerticalLayout {
+                spacing: 2px;
+                for j in root.jobs: HorizontalLayout {
+                    spacing: 2px;
+                    if j.editing: TextField { horizontal-stretch: 1; label: "Name"; text <=> root.name; accepted => { root.renamed(); } init => { self.focus-it(); self.select-all(); } changed has-focus => { if !self.has-focus { root.left(); } } }
+                    if j.editing: ToolButton { text: "OK"; clicked => { root.renamed(); } }
+                    if !j.editing: Rectangle {
+                        height: 34px;
+                        min-width: 200px;
+                        horizontal-stretch: 1;
+                        border-radius: Theme.r-control;
+                        background: name.hovered ? Theme.subtle-hover : transparent;
+                        accessible-role: button;
+                        accessible-label: j.name;
+                        accessible-action-default => { root.pick(j.pid); }
+                        HorizontalLayout { padding-left: 11px; padding-right: 11px; Text { text: j.name + (j.current ? "   ✓" : ""); color: Theme.text; font-weight: j.current ? 700 : 500; vertical-alignment: center; overflow: elide; } }
+                        name := Press { tip: "Open " + j.name; cursor: pointer; focus-on-click: false; clicked => { root.pick(j.pid); } }
+                    }
+                    if !j.editing: Middle { ToolButton { icon: "rename"; icon-size: 16px; tip: "Rename " + j.name; enabled: root.can-rename; clicked => { root.rename(j.pid); } } }
+                    if !j.editing: Middle { ToolButton { icon: "delete"; icon-size: 16px; tip: root.can-delete ? "Delete " + j.name + " (its folder is kept under removed\\)" : "A project keeps at least one job"; enabled: root.can-delete; clicked => { root.delete(j.pid); } } }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.stroke-strong; }
+            HorizontalLayout { alignment: start; Button { kind: ButtonKind.flat; icon: "add"; text: "  Add job"; tip: "Add a job to this project   (Ctrl+J)"; enabled: root.can-add; clicked => { root.add(); } } }
+        }
+    }
+}
+
+export component ReportWindow inherits AppWindow {
+    title: "Check installation";
+    min-width: 480px;
+    min-height: 260px;
+    preferred-width: 720px;
+    preferred-height: 480px;
+    in property <string> report: "Looking at this PC...";
+    callback done();
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { if e.text == Key.Escape { root.done(); return accept; } reject }
+        VerticalLayout {
+            padding: 11px;
+            spacing: 8px;
+            TextArea { vertical-stretch: 1; read-only: true; mono: true; text: root.report; }
+            HorizontalLayout { alignment: end; Button { text: "OK"; primary: true; clicked => { root.done(); } } }
+        }
+    }
+}
+
+export struct KeyRow { keys: string, text: string }    // no text: a heading
+export component KeysWindow inherits AppWindow {
+    title: "Keyboard shortcuts";
+    min-width: 420px;
+    min-height: 300px;
+    preferred-width: 560px;
+    preferred-height: 760px;
+    in property <[KeyRow]> rows;
+    callback done();
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { if e.text == Key.Escape || e.text == Key.Return { root.done(); return accept; } reject }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            area := ScrollView {
+                vertical-stretch: 1;
+                min-width: 380px;
+                content-width: self.width;
+                content-height: lines.preferred-height;
+                lines := VerticalLayout {
+                    width: root.width - 42px;
+                    spacing: 4px;
+                    for r in root.rows: HorizontalLayout {
+                        spacing: 12px;
+                        padding-top: r.text == "" ? 10px : 0px;
+                        Text { min-width: 140px; horizontal-stretch: r.text == "" ? 1 : 0; text: r.keys; color: Theme.text; font-weight: 600; }
+                        if r.text != "": Text { text: r.text; color: Theme.text2; wrap: word-wrap; horizontal-stretch: 1; }
+                    }
+                }
+            }
+            HorizontalLayout { alignment: end; Button { text: "OK"; primary: true; clicked => { root.done(); } } }
+        }
+    }
+}
+
+// The program and, as Slint's free licence asks, what its windows are made
+// with. Python has no such window.
+export component AboutWindow inherits AppWindow {
+    title: "About Vision Station";
+    min-width: 360px;
+    min-height: 330px;
+    preferred-width: 420px;
+    preferred-height: 360px;
+    in property <string> version;
+    callback done();
+    property <bool> dark: Theme.dark;
+    function look() { Palette.color-scheme = self.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { self.look(); }
+    init => { self.look(); }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { if e.text == Key.Escape || e.text == Key.Return { root.done(); return accept; } reject }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            HorizontalLayout { alignment: center; Image { source: @image-url("../../vs-ui/assets/icon/vision_station_256.png"); width: 64px; height: 64px; accessible-label: "Vision Station"; } }
+            Text { text: "Vision Station"; color: Theme.text; font-size: Theme.t-title3; font-weight: 700; horizontal-alignment: center; }
+            Text { text: "Version " + root.version; color: Theme.text2; horizontal-alignment: center; }
+            AboutSlint { vertical-stretch: 1; }
+            HorizontalLayout { alignment: end; Button { text: "OK"; primary: true; clicked => { root.done(); } } }
+        }
+    }
+}

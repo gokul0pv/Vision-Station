@@ -1,0 +1,17 @@
+{
+  "name": "Board",
+  "sides": [
+    {
+      "id": "job_1",
+      "name": "Job 1"
+    },
+    {
+      "id": "top",
+      "name": "Top"
+    },
+    {
+      "id": "bottom",
+      "name": "Bottom"
+    }
+  ]
+}

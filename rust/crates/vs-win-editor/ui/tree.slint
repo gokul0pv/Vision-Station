@@ -1,0 +1,160 @@
+// The job's checks as current design tools list layers: a tinted tile with
+// the check's icon, its name, its last result as a pill (modern.py); under
+// each, in Advanced mode, its inputs and outputs, linked by dragging.
+import { Theme, Icon, Glyph, GlyphKind, ListView, TipBox } from "@vs/all.slint";
+
+export struct CheckRow {
+    text: string,
+    pill: string,
+    pill-colour: color,
+    plain-pill: bool,           // "off": a quiet outline
+    time: string,
+    tip: string,
+    icon: string,               // "" on a terminal's row
+    tile: color,
+    end: bool,                  // an input or output
+    output: bool,
+    parent: bool,
+    open: bool,
+    off: bool,
+    top: length,
+    tall: length,
+}
+
+export component CheckTree inherits Rectangle {
+    in property <[CheckRow]> rows;
+    in property <length> content;
+    in-out property <int> current;
+    in property <bool> simple;
+    callback chosen(index: int);
+    callback opened(index: int);
+    callback toggled(index: int);
+    callback menu-asked(index: int, x: length, y: length);
+    callback key(text: string) -> bool;
+    callback linked(from: int, to: int);
+    // the input under y that this output may go to, or -1
+    pure callback target(from: int, y: length) -> int;
+    property <int> onto: -1;
+    // where the first row is, scrolled or not
+    out property <length> rows-y: view.absolute-position.y + view.content-y;
+    public function focus-it() { scope.focus(); }
+    public function reveal(i: int) { if i >= 0 && i < rows.length { view.reveal(rows[i].top, rows[i].tall); } }
+    function go(i: int) { if i >= 0 && i < rows.length { current = i; reveal(i); chosen(i); } }
+    min-height: 90px;
+    min-width: 200px;
+    clip: true;
+    accessible-role: list;
+    accessible-label: "Checks";
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: scope.has-focus ? Theme.stroke-strong : Theme.stroke;
+    background: Theme.layer;
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.modifiers.control || e.modifiers.alt { return reject; }
+            if e.text == Key.DownArrow { root.go(min(root.rows.length - 1, root.current + 1)); return accept; }
+            if e.text == Key.UpArrow { root.go(max(0, root.current - 1)); return accept; }
+            if e.text == Key.Home { root.go(0); return accept; }
+            if e.text == Key.End { root.go(root.rows.length - 1); return accept; }
+            if root.current >= 0 && root.current < root.rows.length && root.rows[root.current].parent
+                && ((e.text == Key.RightArrow && !root.rows[root.current].open) || (e.text == Key.LeftArrow && root.rows[root.current].open)) {
+                root.toggled(root.current);
+                return accept;
+            }
+            root.key(e.text) ? accept : reject
+        }
+        TouchArea {
+            clicked => { scope.focus(); }
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.right { root.menu-asked(-1, self.mouse-x, self.mouse-y); } }
+        }
+        view := ListView {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            content-width: self.visible-width;
+            content-height: root.content;
+            for row[i] in root.rows: Rectangle {
+                property <bool> chosen: root.current == i;
+                y: row.top;
+                height: row.tall;
+                width: view.visible-width;
+                background: root.onto == i ? Theme.accent-subtle : chosen ? Theme.selected : area.has-hover ? Theme.subtle-hover : transparent;
+                accessible-role: list-item;
+                accessible-label: row.text;
+                accessible-description: row.pill;
+                accessible-item-selected: chosen;
+                accessible-action-default => { root.go(i); }
+                area := TouchArea {
+                    property <bool> dragging;
+                    mouse-cursor: dragging ? (root.onto >= 0 ? MouseCursor.alias : MouseCursor.no-drop) : MouseCursor.default;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down {
+                            scope.focus();
+                            if root.current != i { root.current = i; root.chosen(i); }
+                            if e.button == PointerEventButton.right { root.menu-asked(i, self.absolute-position.x - root.absolute-position.x + self.mouse-x, self.absolute-position.y - root.absolute-position.y + self.mouse-y); }
+                        }
+                        if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                            if self.dragging && root.onto >= 0 && e.kind == PointerEventKind.up { root.linked(i, root.onto); }
+                            self.dragging = false;
+                            root.onto = -1;
+                        }
+                    }
+                    moved => {
+                        if self.pressed && row.end && row.output {
+                            if abs(self.mouse-y - self.pressed-y) > 6px { self.dragging = true; }
+                            if self.dragging { root.onto = root.target(i, row.top + self.mouse-y); }
+                        }
+                    }
+                    double-clicked => { root.opened(i); }
+                    if row.tip != "" && !dragging: Rectangle { Tooltip { TipBox { text: row.tip; } } }
+                }
+                HorizontalLayout {
+                    padding-left: row.end ? 32px : 0px;
+                    padding-right: 16px;     // the scroll bar's place
+                    spacing: 6px;
+                    if !row.end: Rectangle {
+                        width: 14px;
+                        if row.parent: Glyph { kind: row.open ? GlyphKind.down : GlyphKind.right; size: 14px; colour: Theme.text3; }
+                        if row.parent: TouchArea { clicked => { root.toggled(i); } }
+                    }
+                    if row.icon != "": VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 24px;
+                            height: 24px;
+                            border-radius: 7px;
+                            background: row.tile;
+                            Icon { name: row.icon; enabled: !row.off; }
+                        }
+                    }
+                    Text {
+                        text: row.text;
+                        color: row.off ? Theme.text-disabled : row.end ? Theme.text2 : Theme.text;
+                        font-weight: row.end ? 400 : chosen ? 600 : 500;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    if row.pill != "": VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 20px;
+                            border-radius: 10px;
+                            border-width: row.plain-pill ? 1px : 0px;
+                            border-color: Theme.stroke-strong;
+                            background: row.plain-pill ? transparent : row.pill-colour.with-alpha(0.133);
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text { text: row.pill; color: row.plain-pill ? Theme.text3 : row.pill-colour; font-size: Theme.t-small; font-weight: 600; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                    if !root.simple && row.time != "": Text { text: row.time; color: Theme.text2; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+}

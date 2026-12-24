@@ -1,0 +1,12 @@
+[package]
+name = "vs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vision Station's rules without pictures: barcode, board cycle, XML, terminals, schema"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+regex = "1"
+roxmltree = "0.20"

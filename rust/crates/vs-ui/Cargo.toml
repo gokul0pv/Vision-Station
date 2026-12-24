@@ -1,0 +1,30 @@
+[package]
+name = "vs-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The look: colours, fonts, icons and controls every window shares"
+
+[features]
+# windows drawn without a screen, for tests: vs_ui::testing
+testing = ["dep:png"]
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "software-renderer-systemfonts", "software-renderer-path", "unstable-winit-030", "unstable-fontique-012", "raw-window-handle-06"] }
+rfd = "0.15"
+png = { version = "0.18", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+vs-ui-build = { path = "build" }
+
+[dev-dependencies]
+vs-ui = { path = ".", features = ["testing"] }
+
+[[example]]
+name = "gallery"
+path = "examples/gallery/main.rs"

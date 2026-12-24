@@ -1,0 +1,129 @@
+// Advanced training: over the main window, no way out but Cancel.
+import { Theme, AppWindow, Button, CheckBox, Small, Tip } from "@vs/all.slint";
+
+export struct ResultLine { name: string, value: string, tip: string }
+export component TrainWindow inherits AppWindow {
+    title: "Advanced training";
+    preferred-width: 560px;
+    min-width: 560px;
+    in property <string> heading;
+    in property <string> job;
+    in property <string> stage;
+    in property <float> progress;
+    in property <string> percent;
+    in property <string> elapsed;
+    in property <string> left;
+    in property <string> detail;
+    in property <string> note;
+    in property <bool> note-shown;
+    in property <bool> rounds;
+    in property <string> round-help;
+    in property <image> thumb;
+    in property <bool> has-thumb;
+    in property <string> earlier;
+    in property <bool> can-keep;
+    in-out property <bool> keep: true;
+    in property <string> train-text;
+    in property <bool> can-train;
+    in property <string> take-text;
+    in property <bool> can-take;
+    in property <[ResultLine]> results;
+    in property <string> extra;
+    in property <bool> cancel-shown;
+    in property <bool> can-cancel;
+    in property <bool> test-shown;
+    in property <string> ok-text;
+    callback take();
+    callback train();
+    callback keep-toggled(bool);
+    callback cancel();
+    callback test();
+    callback ok();
+
+    forward-focus: scope;
+    // the focus goes with what had it: the cover under a question, a button that is no longer shown
+    property <bool> blocked: Theme.blocked;
+    property <int> parts: (root.rounds ? 1 : 0) + (root.cancel-shown ? 2 : 0) + (root.ok-text != "" ? 4 : 0);
+    changed blocked => { if !self.blocked { scope.focus(); } }
+    changed parts => { if !self.blocked { scope.focus(); } }
+    scope := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.cancel(); return accept; }
+            if e.text == Key.Return && root.ok-text != "" { root.ok(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 28px;
+            padding-top: 24px;
+            padding-bottom: 20px;
+            spacing: 8px;
+            Text { text: root.heading; color: Theme.text; font-size: Theme.t-body * 1.35; font-weight: 700; wrap: word-wrap; }
+            if root.job != "": Small { text: root.job; }
+            Rectangle { height: 6px; }
+            Text { text: root.stage; color: Theme.text; font-weight: 700; wrap: word-wrap; }
+            Rectangle {
+                height: 26px;
+                border-radius: 5px;
+                background: Theme.segment-bg;
+                clip: true;
+                accessible-role: progress-indicator;
+                accessible-value: root.percent;      // Python draws these words transparent
+                Rectangle { x: 0px; width: parent.width * root.progress; background: Theme.accent; }
+            }
+            HorizontalLayout {
+                Text { text: root.elapsed; color: Theme.text; horizontal-stretch: 1; }
+                Text { text: root.left; color: Theme.text; horizontal-alignment: right; }
+            }
+            if root.detail != "": Small { text: root.detail; }
+            if root.note-shown: Small { text: root.note; }
+            if root.rounds: VerticalLayout {
+                padding-top: 6px;
+                spacing: 6px;
+                Small { text: root.round-help; }
+                if root.has-thumb: HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: root.thumb.width * 1px;
+                        height: root.thumb.height * 1px;
+                        Image { source: root.thumb; width: 100%; height: 100%; }
+                        Tip { text: "The last picture taken"; }
+                    }
+                }
+                if root.earlier != "": CheckBox {
+                    text: root.earlier;
+                    checked <=> root.keep;
+                    enabled: root.can-keep;
+                    tip: "Untick to start over: the earlier pictures are deleted when this training is installed.";
+                    toggled(on) => { root.keep-toggled(on); }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 6px;
+                    Button { min-width: 110px; text: root.train-text; primary: true; enabled: root.can-train; clicked => { root.train(); } }
+                    Button { min-width: 150px; text: root.take-text; primary: true; enabled: root.can-take; clicked => { root.take(); } }
+                }
+            }
+            if root.results.length > 0: VerticalLayout {
+                padding-top: 8px;
+                spacing: 6px;
+                for r in root.results: Rectangle {
+                    HorizontalLayout {
+                        spacing: 24px;
+                        Text { text: r.name; color: Theme.text; horizontal-stretch: 1; }
+                        Text { text: r.value; color: Theme.text; font-weight: 700; horizontal-alignment: right; }
+                    }
+                    Tip { text: r.tip; }
+                }
+            }
+            if root.extra != "": Small { text: root.extra; }
+            Rectangle { height: 8px; vertical-stretch: 1; }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 6px;
+                if root.cancel-shown: Button { min-width: 110px; text: "Cancel"; primary: !root.rounds; enabled: root.can-cancel; clicked => { root.cancel(); } }
+                if root.test-shown: Button { min-width: 150px; text: "Test on live camera"; clicked => { root.test(); } }
+                if root.ok-text != "": Button { min-width: 110px; text: root.ok-text; primary: true; clicked => { root.ok(); } }
+            }
+        }
+    }
+}

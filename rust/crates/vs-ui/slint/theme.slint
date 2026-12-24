@@ -1,0 +1,139 @@
+// The one place that decides how Vision Station looks: colours, sizes, times.
+// Same names and values as vision_station/ui/design.py (tests/design.rs
+// compares them), with "-" for "_". Every window has its own copy of this
+// global; vs_ui::follow_theme!(window) fills it and keeps it up to date.
+
+// What an icon is drawn from (assets/icons.tsv), on a 24 x 24 grid.
+export struct IconArt {
+    fill: string,           // filled in the icon's colour
+    ink-stroke: string,     // the few drawn icons: lines in the ink,
+    accent-stroke: string,  //   lines in the accent
+    accent-fill: string,    //   and areas in it
+    line: float,            // how wide its lines are, on the 24 x 24 grid
+    ink-on-top: bool,       // the lines in the ink lie over those in the accent
+    own-colour: bool,       // `fill` is drawn in `colour`, not in the ink
+    colour: color,
+}
+
+export global Theme {
+    in-out property <bool> dark;
+    // Glass effect: see-through panels over the page (no live blur, see the note)
+    in-out property <bool> glass;
+    // false: everything appears at once
+    in-out property <bool> motion;
+    // another window is open on top and waits for an answer
+    in-out property <bool> blocked;
+    // set by vs_ui::follow_theme!; until then hints keep their keys
+    in-out property <bool> attached;
+    callback blocked-clicked();
+    pure callback icon-art(name: string) -> IconArt;
+    // a hint without its "(F5)" unless Settings asks for them
+    pure callback without-keys(text: string) -> string;
+    public pure function hint(text: string) -> string { attached ? without-keys(text) : text }
+
+    // the page behind everything, solid with glass too
+    out property <color> page: dark ? #0d1822 : #e9eff4;
+    // surfaces, back to front
+    out property <color> bg: glass ? transparent : dark ? #0d1822 : #e9eff4;
+    out property <color> bg-alt: glass ? transparent : dark ? #0a131b : #e1e8ee;
+    out property <color> sidebar: glass ? transparent : dark ? #0d1822 : #e9eff4;
+    out property <color> layer: glass ? (dark ? #ffffff0d : #ffffffb3) : dark ? #12212e : #ffffff;
+    out property <color> layer-alt: glass ? (dark ? #12212e4d : #ffffff80) : dark ? #152635 : #f4f7fa;
+    out property <color> flyout: glass ? (dark ? #182b3ab3 : #ffffffbf) : dark ? #182b3a : #ffffff;
+    out property <color> float: glass ? (dark ? #182b3ad1 : #ffffffe0) : dark ? #12212ef0 : #fffffff0;
+    out property <color> canvas: dark ? #07090c : #07090c;
+    // controls
+    out property <color> control: glass ? (dark ? #ffffff0f : #ffffffb3) : dark ? #182b3a : #0e1a240f;
+    out property <color> control-hover: glass ? (dark ? #ffffff14 : #f9f9f980) : dark ? #1e3446 : #0e1a2417;
+    out property <color> control-pressed: glass ? (dark ? #ffffff08 : #f9f9f94d) : dark ? #243d52 : #0e1a2421;
+    out property <color> control-disabled: glass ? (dark ? #ffffff0a : #f9f9f94d) : dark ? #ffffff0a : #0e1a2408;
+    out property <color> subtle-hover: dark ? #ffffff0f : #0e1a240d;
+    out property <color> subtle-pressed: dark ? #ffffff1a : #0e1a2417;
+    out property <color> selected: dark ? #22a6e038 : #0973a81f;
+    out property <color> segment-bg: glass ? (dark ? #ffffff0a : #0000000a) : dark ? #182b3a : #0e1a2412;
+    // lines
+    out property <color> stroke: glass ? (dark ? #ffffff14 : #0000000f) : dark ? #22394c : #c9d6e2;
+    out property <color> stroke-strong: glass ? (dark ? #ffffff1f : #0000001a) : dark ? #2d4a61 : #afc0cf;
+    out property <color> divider: glass ? (dark ? #ffffff14 : #00000014) : dark ? #1c3142 : #d6e0e9;
+    out property <color> input-bottom: dark ? #3e5a72 : #9db0c1;
+    // words
+    out property <color> text: dark ? #e8f0f7 : #0e1a24;
+    out property <color> text2: dark ? #a6b8c8 : #3e5366;
+    out property <color> text3: dark ? #6f8597 : #5c7083;
+    out property <color> text-disabled: dark ? #4a6073 : #a3b3c1;
+    // accent
+    out property <color> accent: dark ? #22a6e0 : #0973a8;
+    out property <color> accent-hover: dark ? #3db4ea : #0b82be;
+    out property <color> accent-pressed: dark ? #1a8dc0 : #075d88;
+    out property <color> on-accent: dark ? #04121c : #ffffff;
+    out property <color> accent-subtle: dark ? #22a6e02e : #0973a81f;
+    out property <color> accent-text: dark ? #5cc3f0 : #0a6fa1;
+    out property <color> ink: dark ? #c9d8e5 : #2a3c4c;
+    // tooltip and scroll bars
+    out property <color> tooltip: glass ? (dark ? #182b3acc : #ffffffd9) : dark ? #182b3a : #ffffff;
+    out property <color> scroll: dark ? #ffffff38 : #0e1a2440;
+    out property <color> scroll-hover: dark ? #ffffff66 : #0e1a246b;
+    // results as surfaces and as words
+    out property <color> success-bg: dark ? #2fd46b24 : #2fd46b24;
+    out property <color> success-text: dark ? #5be58c : #167a3c;
+    out property <color> critical-bg: dark ? #ff4d4f29 : #ff4d4f1f;
+    out property <color> critical-text: dark ? #ff7b7c : #c0262a;
+    out property <color> caution-bg: dark ? #ffb02026 : #ffb02029;
+    out property <color> caution-text: dark ? #ffc757 : #8a5700;
+    out property <color> success-solid: dark ? #16833a : #16833a;
+    out property <color> critical-solid: dark ? #c42b1c : #c42b1c;
+    out property <color> caution-solid: dark ? #b35c00 : #b35c00;
+    // result markers: dots, outlines, strips
+    out property <color> pass: #2fd46b;
+    out property <color> fail: #ff4d4f;
+    out property <color> warn: #ffb020;
+    out property <color> idle: #6f8597;
+    out property <color> icon-disabled: #a0a4aa;
+    // the drawn icons switched off: Qt makes them grey itself, from their two colours
+    out property <color> icon-disabled-ink: dark ? #b1bcc6 : #7d8083;
+    out property <color> icon-disabled-accent: dark ? #939ea8 : #8f9396;
+    // a control's lower edge with glass
+    out property <color> edge-low: dark ? #00000040 : #00000029;
+
+    // tone: "pass" | "fail" | "warn" | "idle" | ""
+    public pure function tone-text(tone: string) -> color {
+        tone == "pass" ? success-text : tone == "fail" ? critical-text : tone == "warn" ? caution-text : text2
+    }
+    public pure function tone-mark(tone: string) -> color {
+        tone == "pass" ? pass : tone == "fail" ? fail : tone == "warn" ? warn : idle
+    }
+    public pure function tone-bg(tone: string) -> color {
+        tone == "pass" ? success-bg : tone == "fail" ? critical-bg : tone == "warn" ? caution-bg : selected
+    }
+    public pure function tone-solid(tone: string) -> color {
+        tone == "pass" ? success-solid : tone == "fail" ? critical-solid : tone == "warn" ? caution-solid : text3
+    }
+
+    // typefaces: the first of design.py's lists this PC has
+    in-out property <string> font: "Inter";
+    in-out property <string> mono: "Consolas";
+    // text sizes
+    out property <length> t-caption: 8pt;
+    out property <length> t-small: 8.75pt;
+    out property <length> t-body: 9.75pt;
+    out property <length> t-callout: 10.5pt;
+    out property <length> t-title3: 12pt;
+    out property <length> t-title2: 14pt;
+    out property <length> t-title1: 17pt;
+    out property <length> t-figure: 14pt;
+    out property <length> t-verdict: 30pt;
+    // corners, heights, padding
+    out property <length> r-control: 5px;
+    out property <length> r-card: 8px;
+    out property <length> r-large: 10px;
+    out property <length> control-min-h: 20px;
+    out property <length> control-h: 30px;    // with padding and border
+    out property <length> row-h: 30px;           // a table's row
+    out property <length> item-h: 36px;          // a list's or tree's: Qt adds the item's padding to row-h
+    out property <length> sidebar-row-h: 32px;
+    out property <length> strip: 4px;
+    // times
+    out property <duration> fade: motion ? 110ms : 0ms;
+    out property <duration> glide: motion ? 200ms : 0ms;
+    out property <duration> switch: motion ? 150ms : 0ms;
+}

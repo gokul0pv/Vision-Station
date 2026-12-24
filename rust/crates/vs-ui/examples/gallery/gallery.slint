@@ -1,0 +1,307 @@
+// Every control once; the pages are what tests/pictures.rs draws.
+import { Theme, Icon, IconArt, Dot, MenuRow, ContextMenu, AppMenuBar, Button, ButtonKind, LinkButton, BigChoice, ToolButton, RunButton, MenuButton,
+    Switch, CheckBox, RadioGroup, Segmented, Slider, TextField, PasswordField, SearchField, TextArea, NumberField, ComboBox,
+    Title, PageTitle, SectionTitle, Body, Secondary, Hint, Small, Caption, Mono, StatusLine, Card, Badge, Pill, Kpi, ProgressBar, Spinner,
+    PageHeader, FormGroup, FormRow, FormWide, Labelled, EmptyState, Toast, Toolbar, ToolbarSeparator, FloatBar, StatusBar, StatusText,
+    TabItem, Tabs, SplitHandle, SidePanel, PanelSide, ListRow, Cell, Column, TableRow, TreeRow, List, Table, Tree, Thumb, Thumbs, DropPlace,
+    ChartBar, BarList, BarChart, ChartLine, LineChart, Swatch, ColourPicker, ScrollPage, AppWindow, SettingKind, Setting, PropertyForm, SheetHeader, SheetRow, TabPages, GroupBox, DialogButtons, TrainingColumns, FadeIn } from "../../slint/all.slint";
+export { Theme, MenuRow, ListRow, TableRow, TreeRow, Cell, Column, Thumb, ChartBar, ChartLine, Swatch, TabItem, DropPlace, Setting, SettingKind }
+
+component Controls inherits HorizontalLayout {
+    padding: 16px;
+    spacing: 16px;
+    VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        horizontal-stretch: 1;
+        SectionTitle { text: "Buttons"; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Secondary"; }
+            Button { text: "Primary"; primary: true; }
+            Button { text: "Flat"; kind: ButtonKind.flat; }
+            Button { text: "Delete"; kind: ButtonKind.danger; icon: "delete"; }
+            Button { text: "Checked"; checked: true; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Disabled"; enabled: false; }
+            Button { text: "Disabled"; primary: true; enabled: false; }
+            Button { text: "Save"; icon: "save"; tip: "Save the job (Ctrl+S)"; }
+            Button { icon: "gear"; tip: "Settings"; }
+            MenuButton { text: "Add tool"; icon: "add"; menu: GalleryData.menu; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            RunButton { menu: GalleryData.menu; }
+            RunButton { text: "Stop"; icon: "stop"; running: true; }
+            RunButton { enabled: false; }
+            LinkButton { text: "Open in Tool Editor"; }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            ToolButton { icon: "run_continuous"; text: "Continuous"; }
+            ToolButton { icon: "open"; tile: true; }
+            ToolButton { icon: "save"; tile: true; }
+            ToolButton { icon: "grid"; checked: true; }
+            ToolButton { icon: "pointer"; checked: true; solid-check: true; }
+            ToolButton { icon: "delete"; enabled: false; }
+        }
+        SectionTitle { text: "Choices"; }
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: start;
+            Switch { checked: true; }
+            Switch { }
+            Switch { checked: true; enabled: false; }
+            CheckBox { text: "Ticked"; checked: true; }
+            CheckBox { text: "Empty"; }
+            CheckBox { text: "Some"; partial: true; }
+            CheckBox { text: "Off"; checked: true; enabled: false; }
+        }
+        RadioGroup { choices: ["Trigger", "Free run", "Fixed"]; across: true; index: 1; }
+        HorizontalLayout { alignment: start; Segmented { choices: ["Run", "Build", "History"]; } }
+        Slider { value: 40; }
+        Slider { value: 70; enabled: false; }
+        BigChoice { title: "Is a part there?"; detail: "Draw a box on the part; the check learns how it looks."; icon: "tool:presence"; }
+    }
+    VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        horizontal-stretch: 1;
+        SectionTitle { text: "Fields"; }
+        TextField { text: "LED panel rev C"; }
+        TextField { placeholder: "192.168.0.10"; }
+        TextField { text: "not good"; invalid: true; }
+        TextField { text: "Disabled"; enabled: false; }
+        PasswordField { text: "secret"; }
+        SearchField { text: "led"; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            NumberField { value: 150; maximum: 255; }
+            NumberField { value: 0.7; decimals: 2; step: 0.05; maximum: 1; }
+            NumberField { value: 20; unit: " ms"; }
+            NumberField { value: 0; special: "auto"; }
+            NumberField { value: 3; enabled: false; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            ComboBox { choices: ["hsv_v", "grey", "red", "green"]; }
+            ComboBox { choices: ["Camera"]; icons: ["image_source"]; }
+            ComboBox { choices: ["Nothing"]; index: -1; placeholder: "Choose"; }
+            ComboBox { choices: ["Off"]; enabled: false; }
+        }
+        TextArea { text: "Several lines\nof text that is long enough to wrap to the next line when there is no room for it any more"; }
+        SectionTitle { text: "Words"; }
+        PageTitle { text: "Page title"; }
+        Title { text: "Settings page"; }
+        Body { text: "Body text, 9.75 points"; }
+        Secondary { text: "Secondary text"; }
+        Hint { text: "A hint"; }
+        Small { text: "Small print"; }
+        Caption { text: "Caption"; }
+        Mono { text: "0x1F 12.50 ms"; }
+        HorizontalLayout { spacing: 12px; alignment: start; StatusLine { text: "Connected"; tone: "pass"; } StatusLine { text: "No answer"; tone: "fail"; } StatusLine { text: "Slow"; tone: "warn"; } }
+    }
+}
+
+component Cards inherits VerticalLayout {
+    padding: 16px;
+    spacing: 12px;
+    HorizontalLayout {
+        spacing: 12px;
+        for t in ["pass", "fail", "warn", "idle"]: Card {
+            tone: t;
+            pad: 12px;
+            spacing: 6px;
+            HorizontalLayout { SectionTitle { text: "Fan front"; horizontal-stretch: 1; } Pill { text: t == "pass" ? "ACCEPT" : t == "fail" ? "REJECT" : t == "warn" ? "CHECK" : "READY"; tone: t; } }
+            Secondary { text: "674 ms"; }
+            HorizontalLayout { alignment: start; Badge { text: t; tone: t; } }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Kpi { caption: "Accepted"; value: "1,204"; tone: "pass"; }
+        Kpi { caption: "Rejected"; value: "17"; tone: "fail"; }
+        Kpi { caption: "Yield"; value: "98.6%"; }
+        Kpi { caption: "Last cycle"; value: "674 ms"; bare: true; }
+        Spinner { }
+        VerticalLayout { alignment: center; spacing: 8px; ProgressBar { width: 160px; value: 0.6; } ProgressBar { width: 160px; value: -1; } }
+    }
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            PageHeader { title: "Camera"; subtitle: "Which camera takes the pictures, and how."; }
+            FormGroup {
+                title: "Connection";
+                footer: "An IP address always works.";
+                FormRow { first: true; label: "Address"; help: "The camera's IP address"; TextField { width: 180px; text: "192.168.0.10"; } }
+                FormRow { label: "Exposure"; NumberField { value: 1200; maximum: 100000; unit: " µs"; } }
+                FormRow { label: "Trigger from the line"; help: "Only with the cable connected"; help-tone: "warn"; Switch { checked: true; } }
+                FormRow { label: "Pixel format"; ComboBox { choices: ["Mono8", "BGR8"]; } }
+                FormWide { StatusLine { text: "Connected: 12 pictures a second"; tone: "pass"; } HorizontalLayout { alignment: start; spacing: 8px; Button { text: "Test"; } Button { text: "Find cameras"; } } }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 10px;
+            Card { pad: 12px; spacing: 6px; SectionTitle { text: "What rejects the most"; } BarList { bars: GalleryData.pareto; most: 40; } }
+            Card { pad: 12px; spacing: 6px; SectionTitle { text: "Parts per hour"; } BarChart { height: 110px; bars: GalleryData.hours; most: 100; } }
+            Card { pad: 12px; spacing: 6px; SectionTitle { text: "Yield"; } LineChart { height: 90px; lines: GalleryData.lines; top: "100%"; bottom: "80%"; left: "08:00"; right: "16:00"; limit: 0.75; } }
+        }
+    }
+}
+
+component Lists inherits VerticalLayout {
+    HorizontalLayout {
+        SidePanel {
+            side: PanelSide.left;
+            size: 220px;
+            title: "Jobs";
+            card: false;
+            List { sidebar: true; rows: GalleryData.jobs; current: 1; }
+        }
+        VerticalLayout {
+            padding: 8px;
+            spacing: 8px;
+            Table { columns: GalleryData.columns; rows: GalleryData.table; current: 1; sort-column: 0; }
+            HorizontalLayout {
+                spacing: 8px;
+                Table { columns: GalleryData.columns; empty-text: "No parts yet. Press Run (F5) to inspect the first one."; }
+                Thumbs { thumbs: GalleryData.thumbs; thumb-width: 90px; thumb-height: 60px; current: 0; }
+            }
+        }
+        SidePanel {
+            title: "Layers";
+            size: 340px;
+            Tree { bare: true; movable: true; columns: GalleryData.tree-columns; rows: GalleryData.tree; current: 2; dropped(f, o, p) => { GalleryData.dropped(f, o, p); } toggled(i, on) => { GalleryData.toggled(i, on); } }
+        }
+    }
+}
+
+component Sheet inherits HorizontalLayout {
+    padding: 16px;
+    spacing: 16px;
+    for simple in [false, true]: VerticalLayout {
+        width: 340px;
+        horizontal-stretch: 0;
+        SheetHeader { title: "led_row    —  Count by brightness"; text: "Counts LEDs, holes or pads by thresholding."; }
+        pages := TabPages {
+            tabs: [{ text: "Settings" }, { text: "Region" }, { text: "Last result" }];
+            fill: self.index == 2;
+            if self.index == 0: FadeIn { PropertyForm { settings: simple ? GalleryData.simple : GalleryData.settings; number(k, v) => { GalleryData.last = k + " " + v; } text(k, v) => { GalleryData.last = k + " " + v; } chosen(k, i, v) => { GalleryData.last = k + " " + v; } toggled(k, on) => { GalleryData.last = k + (on ? " on" : " off"); } clicked(k) => { GalleryData.last = k; } } }
+            if self.index == 1: VerticalLayout {
+                padding: 11px;
+                spacing: 8px;
+                alignment: start;
+                GroupBox { title: "Region"; SheetRow { left: true; label: "Shape"; label-width: 80px; ComboBox { horizontal-stretch: 1; choices: ["Rectangle", "Ellipse / circle", "Polygon"]; } } SheetRow { left: true; label: "Angle"; label-width: 80px; NumberField { horizontal-stretch: 1; unit: " deg"; decimals: 2; minimum: -180; maximum: 180; } } }
+                Hint { text: "Drag the region on the image, or type exact values here."; }
+            }
+            if self.index == 2: Table { bare: true; columns: [{ title: "Value", width: 100px }, { title: "Reading" }]; empty-text: "Run the job to see what this tool measured."; }
+        }
+    }
+    VerticalLayout {
+        spacing: 12px;
+        horizontal-stretch: 1;
+        TrainingColumns { vertical-stretch: 1; good: GalleryData.thumbs; bad: []; thumb-width: 90px; thumb-height: 60px; add(l) => { GalleryData.last = "add " + l; } }
+        DialogButtons { ok => { GalleryData.last = "ok"; } cancel => { GalleryData.last = "cancel"; } }
+    }
+}
+
+component Colours inherits HorizontalLayout {
+    padding: 16px;
+    spacing: 24px;
+    VerticalLayout {
+        alignment: start;
+        Card {
+            pad: 16px;
+            ColourPicker { name: "OK"; colour: #0078d7; hex: "#0078D7"; recent: GalleryData.recent; swatches: GalleryData.swatches; }
+        }
+    }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        SectionTitle { text: "Icons"; }
+        Rectangle {
+            vertical-stretch: 1;
+            for n[i] in GalleryData.icons: Rectangle {
+                x: Math.mod(i, 10) * 86px;
+                y: Math.floor(i / 10) * 56px;
+                width: 86px;
+                height: 56px;
+                Icon { y: 4px; name: n; size: 24px; }
+                Text { y: 34px; width: parent.width - 4px; text: n; font-size: 9px; color: Theme.text3; horizontal-alignment: center; overflow: elide; }
+            }
+        }
+    }
+}
+
+export global GalleryData {
+    in-out property <[MenuRow]> menu;
+    in-out property <[MenuRow]> bar;
+    in-out property <[ListRow]> jobs;
+    in-out property <[Column]> columns;
+    in-out property <[TableRow]> table;
+    in-out property <[Column]> tree-columns;
+    in-out property <[TreeRow]> tree;
+    in-out property <[Thumb]> thumbs;
+    in-out property <[ChartBar]> pareto;
+    in-out property <[ChartBar]> hours;
+    in-out property <[ChartLine]> lines;
+    in-out property <[Swatch]> recent;
+    in-out property <[Swatch]> swatches;
+    in-out property <[string]> icons;
+    in-out property <[Setting]> settings;
+    in-out property <[Setting]> simple;
+    in-out property <string> last;
+    callback act(id: string);
+    callback dropped(from: int, onto: int, place: DropPlace);
+    callback toggled(index: int, open: bool);
+}
+
+export component Gallery inherits AppWindow {
+    title: "Vision Station: controls";
+    preferred-width: 1280px;
+    preferred-height: 820px;
+    in-out property <int> page;
+    public function toast-now() { toast.show-text("The job was saved.", "pass"); }
+    VerticalLayout {
+        AppMenuBar { entries: GalleryData.bar; chosen(id) => { GalleryData.act(id); } }
+        Toolbar {
+            RunButton { tip: "Inspect one part (F5)"; menu: GalleryData.menu; clicked => { root.toast-now(); } chosen(id) => { GalleryData.act(id); } }
+            ToolbarSeparator { }
+            ToolButton { icon: "open"; tile: true; tip: "Open a job (Ctrl+O)"; }
+            Segmented { choices: ["Controls", "Cards", "Lists", "Colours", "Sheet"]; index <=> root.page; }
+            Rectangle { }
+            Button { text: "Dark"; checked: Theme.dark; clicked => { GalleryData.act("dark"); } }
+            Button { text: "Glass"; checked: Theme.glass; clicked => { GalleryData.act("glass"); } }
+            Button { text: "Dialogs"; clicked => { GalleryData.act("ask"); } }
+            Kpi { caption: "Yield"; value: "98.6%"; tone: "pass"; }
+        }
+        Tabs { documents: true; tabs: [{ text: "Run View", icon: "run_view" }, { text: "Job: LED panel rev C", icon: "build", closable: true }, { text: "History", dot: "pass" }]; index: 1; }
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-alt;
+            if root.page == 0: Controls { }
+            if root.page == 1: Cards { }
+            if root.page == 2: Lists { }
+            if root.page == 3: Colours { }
+            if root.page == 4: Sheet { }
+        }
+        StatusBar {
+            StatusText { text: "Reject"; dot: "fail"; tone: "fail"; }
+            StatusText { text: "674 ms"; }
+            Rectangle { }
+            StatusText { text: "Engines ready"; tone: "pass"; }
+        }
+    }
+    toast := Toast { action: "Undo"; }
+}

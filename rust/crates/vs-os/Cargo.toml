@@ -1,0 +1,13 @@
+[package]
+name = "vs-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What Vision Station asks the computer itself: what is in it, and which programs run on it"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sysinfo = { version = "0.39", default-features = false, features = ["system", "disk"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

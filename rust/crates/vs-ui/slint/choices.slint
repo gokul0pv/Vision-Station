@@ -1,0 +1,325 @@
+// Switch, check box, radio button, segmented choice, slider.
+import { Theme } from "theme.slint";
+import { Icon, Glyph, GlyphKind } from "icons.slint";
+import { Press, Tip } from "press.slint";
+
+export component Switch inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    in property <string> label;              // for screen readers and tests
+    callback toggled(on: bool);
+    property <float> at: checked ? 1 : 0;
+    animate at { duration: Theme.switch; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+    property <length> knob: press.pressed ? 24px : 18px;
+    function flip() { checked = !checked; toggled(checked); }
+    width: 42px;
+    height: 24px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    accessible-role: switch;
+    accessible-label: label;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.flip(); } }
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: 40px;
+        height: 22px;
+        border-radius: 11px;
+        background: Theme.accent.mix(Theme.stroke-strong, root.at).with-alpha(root.enabled ? 1 : 0.4);
+        Rectangle { x: k.x; y: 2.8px; width: k.width; height: 18px; border-radius: 9px; background: #00000023; }
+        k := Rectangle {
+            x: 2px + (40px - 4px - self.width) * root.at;
+            y: 2px;
+            width: root.knob;
+            height: 18px;
+            border-radius: 9px;
+            background: white;
+        }
+    }
+    if press.has-focus: Rectangle { border-radius: 12px; border-width: 1.5px; border-color: Theme.accent; }
+    press := Press { enter: false; enabled: root.enabled; tip: root.tip; cursor: pointer; focus-on-click: false; clicked => { root.flip(); } }
+}
+
+export component CheckBox inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    in-out property <bool> partial;          // neither: some of a group
+    in property <bool> enabled: true;
+    in property <string> tip;
+    in property <bool> wraps;
+    in property <string> label;              // its name when there is no text beside it
+    callback toggled(on: bool);
+    property <bool> on: checked || partial;
+    function flip() { partial = false; checked = !checked; toggled(checked); }
+    min-height: 20px;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    accessible-role: checkbox;
+    accessible-label: text != "" ? text : label;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.flip(); } }
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 6px;
+                border-width: press.has-focus ? 1px : 2px;
+                border-color: !root.enabled ? Theme.stroke : root.on || press.has-focus ? Theme.accent : Theme.input-bottom;
+                background: !root.enabled ? Theme.control-disabled : root.on ? Theme.accent : Theme.layer;
+                if root.on: Glyph { kind: root.partial ? GlyphKind.dash : GlyphKind.check; }
+            }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.enabled ? Theme.text : Theme.text-disabled;
+            vertical-alignment: center;
+            wrap: root.wraps ? word-wrap : no-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+    press := Press { enter: false; enabled: root.enabled; tip: root.tip; clicked => { root.flip(); } }
+}
+
+export component RadioButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;              // bind it: checked: choice == 2
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked();
+    min-height: 20px;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    accessible-role: radio-button;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                border-width: press.has-focus ? 1px : 2px;
+                border-color: !root.enabled ? Theme.stroke : root.checked || press.has-focus ? Theme.accent : Theme.input-bottom;
+                background: !root.enabled ? Theme.control-disabled : root.checked ? Theme.accent : Theme.layer;
+                if root.checked: Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.on-accent; }
+            }
+        }
+        if root.text != "": Text { text: root.text; color: root.enabled ? Theme.text : Theme.text-disabled; vertical-alignment: center; horizontal-stretch: 1; }
+    }
+    press := Press { enter: false; enabled: root.enabled; tip: root.tip; clicked => { root.clicked(); } }
+}
+
+// Radio buttons under or beside each other: one number says which is chosen.
+export component RadioGroup inherits Rectangle {
+    in property <[string]> choices;
+    in-out property <int> index;
+    in property <bool> across;
+    in property <bool> enabled: true;
+    callback chosen(index: int);
+    vertical-stretch: 0;
+    if !across: VerticalLayout {
+        spacing: 6px;
+        for c[i] in root.choices: RadioButton { text: c; checked: root.index == i; enabled: root.enabled; clicked => { root.index = i; root.chosen(i); } }
+    }
+    if across: HorizontalLayout {
+        spacing: 16px;
+        alignment: start;
+        for c[i] in root.choices: RadioButton { text: c; checked: root.index == i; enabled: root.enabled; clicked => { root.index = i; root.chosen(i); } }
+    }
+}
+
+// Run | Build | History: one of a few, the white thumb gliding to it.
+export component Segmented inherits Rectangle {
+    in property <[string]> choices;
+    in property <[string]> icons;
+    in property <[string]> tips;
+    in property <[bool]> locked;             // these cannot be chosen now
+    in property <length> icon-size: 16px;
+    in property <bool> bare;                 // only the icons; the words are for screen readers
+    in property <length> bare-pad: 21px;     // beside each icon then
+    in-out property <int> index;
+    in property <bool> enabled: true;
+    callback chosen(index: int);
+    // place of the chosen part, told by the part itself
+    property <length> thumb-x: 3px;
+    property <length> thumb-width;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    min-width: row.min-width;
+    height: 37px;
+    border-radius: Theme.r-card;
+    background: Theme.segment-bg;
+    accessible-role: tab-list;
+    if root.index >= 0: Rectangle {
+        x: root.thumb-x;
+        y: 3px;
+        width: root.thumb-width;
+        height: parent.height - 6px;
+        border-radius: Theme.r-control;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.layer;
+        animate x, width { duration: Theme.glide; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+    }
+    row := HorizontalLayout {
+        padding-left: 3px;
+        padding-right: 3px;
+        for c[i] in root.choices: part := Rectangle {
+            property <bool> free: root.enabled && !root.locked[i];
+            property <bool> on: root.index == i;
+            function mark() { if self.on { root.thumb-x = self.x; root.thumb-width = self.width; } }
+            changed on => { self.mark(); }
+            changed x => { self.mark(); }
+            changed width => { self.mark(); }
+            init => { self.mark(); }
+            horizontal-stretch: 1;
+            accessible-role: tab;
+            accessible-label: c;
+            accessible-enabled: free;
+            accessible-checked: on;
+            accessible-action-default => { if part.free { press.clicked(); } }
+            HorizontalLayout {
+                padding-left: root.bare ? root.bare-pad : 21px;
+                padding-right: root.bare ? root.bare-pad : root.icons.length > 0 ? 28px : 21px;
+                spacing: 2px;
+                alignment: center;
+                if i < root.icons.length && root.icons[i] != "": VerticalLayout { alignment: center; Icon { name: root.icons[i]; size: root.icon-size; enabled: part.free; } }
+                if !root.bare: Text {
+                    text: c;
+                    color: !part.free ? Theme.text-disabled : part.on || press.hovered ? Theme.text : Theme.text2;
+                    font-weight: part.on ? 600 : 500;
+                    vertical-alignment: center;
+                }
+            }
+            if press.has-focus: Rectangle { y: 3px; height: parent.height - 6px; border-radius: Theme.r-control; border-width: 1px; border-color: Theme.accent; }
+            press := Press { enabled: part.free; tip: i < root.tips.length ? root.tips[i] : ""; cursor: pointer; focus-on-click: false; clicked => { root.index = i; root.chosen(i); } }
+        }
+    }
+}
+
+// changed() while it moves, released() when let go. The wheel moves it only
+// when it has the focus.
+export component Slider inherits Rectangle {
+    in-out property <float> value;
+    in property <float> minimum;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    in property <string> label;
+    in property <color> colour: Theme.accent;
+    callback edited(value: float);
+    callback released(value: float);
+    property <float> part: maximum <= minimum ? 0 : ((value - minimum) / (maximum - minimum)).clamp(0, 1);
+    function put(v: float) {
+        to = (step <= 0 ? v : minimum + Math.round((v - minimum) / step) * step).clamp(minimum, maximum);
+        if to != value { value = to; edited(value); }
+    }
+    property <float> to;      // rounded to the step, counted from the minimum
+    min-width: 80px;
+    preferred-width: 160px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    height: 24px;
+    accessible-role: slider;
+    accessible-label: label;
+    accessible-value: value;
+    accessible-value-minimum: minimum;
+    accessible-value-maximum: maximum;
+    accessible-value-step: step;
+    accessible-enabled: enabled;
+    accessible-action-increment => { root.put(root.value + root.step); root.released(root.value); }
+    accessible-action-decrement => { root.put(root.value - root.step); root.released(root.value); }
+    accessible-action-set-value(v) => { if v.is-float() { root.put(v.to-float()); root.released(root.value); } }
+    Rectangle { y: 10px; height: 4px; border-radius: 2px; background: root.enabled ? Theme.stroke-strong : Theme.stroke; }
+    Rectangle { x: 0px; y: 10px; width: 9px + (parent.width - 18px) * root.part; height: 4px; border-radius: 2px; background: root.colour; }
+    Rectangle {
+        x: (parent.width - 18px) * root.part;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        border-width: 4px;
+        border-color: root.colour != Theme.accent ? root.colour : area.has-hover ? Theme.accent-hover : Theme.accent;
+        background: white;
+    }
+    if focus.has-focus: Rectangle {
+        x: (parent.width - 18px) * root.part - 2px;
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        border-width: 1px;
+        border-color: Theme.accent;
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.RightArrow || e.text == Key.UpArrow { root.put(root.value + root.step); root.released(root.value); return accept; }
+            if e.text == Key.LeftArrow || e.text == Key.DownArrow { root.put(root.value - root.step); root.released(root.value); return accept; }
+            if e.text == Key.PageUp { root.put(root.value + 10 * root.step); root.released(root.value); return accept; }
+            if e.text == Key.PageDown { root.put(root.value - 10 * root.step); root.released(root.value); return accept; }
+            if e.text == Key.Home { root.put(root.minimum); root.released(root.value); return accept; }
+            if e.text == Key.End { root.put(root.maximum); root.released(root.value); return accept; }
+            reject
+        }
+        area := TouchArea {
+            enabled: root.enabled;
+            // as Qt: the knob keeps the place it was taken at, a click beside it moves one page
+            property <length> knob: Math.round((root.width - 18px) * root.part / 1px) * 1px;
+            property <length> taken: -1px;       // where on the knob; below 0: not held
+            property <float> want;
+            property <float> turned;
+            property <int> whole;
+            pure function value-at(x: length) -> float { root.minimum + (root.maximum - root.minimum) * (x / max(1px, root.width - 18px)).clamp(0, 1) }
+            function page() {
+                if want > root.value { root.put(min(want, root.value + 10 * root.step)); }
+                else if want < root.value { root.put(max(want, root.value - 10 * root.step)); }
+            }
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                    focus.focus();
+                    if self.mouse-x >= knob && self.mouse-x < knob + 18px { self.taken = self.mouse-x - knob; }
+                    else {
+                        self.want = value-at(self.mouse-x - 9px);
+                        root.put(root.value + (self.want > root.value ? 10 : -10) * root.step);
+                        held.running = true;
+                    }
+                }
+                if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                    held.running = false;
+                    again.running = false;
+                    self.taken = -1px;
+                    if e.button == PointerEventButton.left { root.released(root.value); }
+                }
+            }
+            moved => { if self.taken >= 0px { root.put(value-at(self.mouse-x - self.taken)); } }
+            scroll-event(e) => {
+                if e.delta-y == 0 { return reject; }
+                self.turned += e.delta-y / 20px;                      // three steps a notch
+                if abs(self.turned) >= 1 {
+                    self.whole = self.turned > 0 ? Math.floor(self.turned) : Math.ceil(self.turned);
+                    self.turned -= self.whole;
+                    root.put(root.value + self.whole * root.step);
+                    root.released(root.value);
+                }
+                accept
+            }
+        }
+        held := Timer { interval: 500ms; running: false; triggered => { self.running = false; again.running = true; } }
+        again := Timer { interval: 50ms; running: false; triggered => { area.page(); } }
+    }
+    if root.tip != "": Tip { text: root.tip; }
+}

@@ -1,0 +1,304 @@
+// The run page made of cards: the verdict with the board and the figures, the
+// board panel, every job's picture, the failed checks; and the welcome page.
+import { Theme, Kpi, Icon, Tip, Pill, Badge, ToolButton, Button, LinkButton, TextField, Spinner, ProgressBar, BigChoice, Card, PageTitle, ScrollView } from "@vs/all.slint";
+import { VisionDisplay } from "@canvas/display.slint";
+import { Main, FailedRow, TileRow } from "state.slint";
+import { Middle } from "parts.slint";
+
+
+// What to scan, what the scan did, and where the board is in its loop.
+component BarcodeBar inherits VerticalLayout {
+    spacing: 8px;
+    HorizontalLayout {
+        height: 34px;
+        spacing: 10px;
+        alignment: start;
+        Middle { Icon { name: "barcode"; size: 22px; colour: Theme.accent; } }
+        Middle { Text { text: "Barcode"; color: Theme.text; font-size: Theme.t-callout; font-weight: 600; } }
+        Middle {
+            Rectangle {
+                width: 160px;
+                TextField { read-only: true; enabled: !Main.code-camera; text: Main.code; label: "Barcode"; placeholder: Main.code-camera ? "Read by the camera - no scan needed" : "Read by the scanner"; }
+                Tip { text: Main.code-rule; }
+            }
+        }
+        Middle {
+            Rectangle {
+                height: 21px;
+                HorizontalLayout { padding-left: 14px; padding-right: 8px; Text { text: Main.code-state; color: Theme.tone-text(Main.code-tone); font-weight: 600; vertical-alignment: center; overflow: elide; } }
+                Tip { text: Main.code-state; }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 34px;
+        spacing: 10px;
+        loop := Rectangle {
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                spacing: 6px;
+                for step[i] in ["Read code", "Take jobs", "Result", "Next board"]: HorizontalLayout {
+                    spacing: 6px;
+                    if Main.code-step == i: Middle { Rectangle { width: 9px; height: 9px; border-radius: 4.5px; background: Theme.accent; } }
+                    Text { text: step; color: Main.code-step == i ? Theme.accent : Theme.text2; font-weight: Main.code-step == i ? 700 : 400; vertical-alignment: center; }
+                    if i < 3: Text { text: "›"; color: Theme.text2; vertical-alignment: center; }
+                }
+            }
+            Tip { text: Main.code-step-tip; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if Main.code-folder != "": Middle { LinkButton { text: Main.code-folder; tip: "Open this part's folder"; clicked => { Main.act("code-folder"); } } }
+        if Main.scan-shown: Middle { Button { primary: true; text: Main.scan-text; enabled: Main.scan-enabled; tip: "Read the board's code now (F6)"; clicked => { Main.act("scan"); } } }
+        if Main.again-shown: Middle { Button { text: "Read again"; tip: "Take the code under the scanner once more - the same board inspected again (after its result was deleted, or a board cancelled)"; clicked => { Main.act("read-again"); } } }
+        Middle { ToolButton { icon: "gear"; tip: "Barcode rule and scanner..."; clicked => { Main.act("barcode"); } } }
+    }
+}
+
+// Its tone never colours the number: Python sets it but does not style the
+// number again.
+component Figure inherits VerticalLayout {
+    in property <string> caption;
+    in property <string> value;
+    in property <string> note;
+    in property <string> tip;
+    width: 141px;
+    alignment: start;
+    Kpi { bare: true; caption: root.caption; value: root.value; note: root.note; tip: root.tip; }
+}
+
+component Verdict inherits Rectangle {
+    property <bool> strip: Main.tone != "idle";
+    min-height: 112px;
+    vertical-stretch: 0;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: Theme.stroke;
+    background: Theme.layer;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: Main.word + ". " + Main.sub + " " + Main.reason;
+    HorizontalLayout {
+        padding: 1px;
+        block := Rectangle {
+            width: 250px;
+            background: Main.tone == "idle" ? (Theme.dark ? Theme.layer-alt : #eef0ef) : Theme.tone-bg(Main.tone);
+            if root.strip: Rectangle { x: 0px; width: Theme.strip; background: Theme.tone-mark(Main.tone); }
+            VerticalLayout {
+                padding: 12px;
+                padding-left: 24px;
+                padding-right: 18px;
+                spacing: 2px;
+                alignment: center;
+                Rectangle {
+                    height: 48px;
+                    clip: true;
+                    // a long word shrinks to the block
+                    word := Text { x: 0px; text: Main.word; color: Main.tone == "idle" ? Theme.text : Theme.tone-text(Main.tone); font-weight: 700;
+                        font-size: Theme.t-verdict * min(1, parent.width / max(1px, probe.preferred-width)); vertical-alignment: center; }
+                    probe := Text { visible: false; text: Main.word; font-weight: 700; font-size: Theme.t-verdict; }
+                }
+                if Main.sub != "": Text { text: Main.sub; color: Main.tone == "idle" ? Theme.text2 : Theme.text; font-size: Theme.t-small; wrap: word-wrap; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 200px;
+            alignment: center;
+            padding: 12px;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 8px;
+            if Main.reason != "": Text { text: Main.reason; color: Theme.text2; font-size: Theme.t-callout; wrap: word-wrap; }
+            if Main.code-shown: BarcodeBar { }
+        }
+        Rectangle { width: 1px; background: Theme.divider; }
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            padding-left: 22px;
+            padding-right: 3px;
+            padding-top: 24px;
+            spacing: 4px;
+            Figure { caption: "Accepted"; value: Main.accepted; tip: "Parts accepted since the counts were reset"; }
+            Figure { caption: "Rejected"; value: Main.rejected; tip: "Parts rejected since the counts were reset"; }
+            Figure { caption: "Yield"; value: Main.yield; tip: "Accepted as a share of all inspected"; }
+            Figure { caption: "Cycle"; value: Main.cycle; note: Main.clock; }
+        }
+    }
+}
+
+component BoardPanel inherits Card {
+    tone: Main.board-tone;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 14px;
+        Middle { Spinner { size: 32px; running: Main.board-spin; colour: Main.board-tone == "pass" || Main.board-tone == "fail" ? Theme.tone-mark(Main.board-tone) : Theme.accent; } }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 7px;
+            HorizontalLayout {
+                Text { text: Main.board-title; color: Theme.text; font-size: Theme.t-callout; font-weight: 600; horizontal-stretch: 1; overflow: elide; }
+                Text { text: Main.board-count; color: Theme.text2; font-size: Theme.t-callout; }
+            }
+            Text { text: Main.board-next; color: Main.board-tone == "pass" || Main.board-tone == "fail" ? Theme.tone-text(Main.board-tone) : Theme.text; font-size: Theme.t-title3; font-weight: 600; wrap: word-wrap; }
+            ProgressBar { value: Main.board-done; }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 6px;
+                for c in Main.board-chips: Rectangle {
+                    height: 22px;
+                    HorizontalLayout { padding-left: 16px; padding-right: 16px; Text { text: c.text; color: Theme.tone-text(c.tone); font-size: Theme.t-small; font-weight: 600; vertical-alignment: center; } }
+                    Tip { text: c.tip; }
+                }
+            }
+        }
+        if Main.board-open: VerticalLayout {
+            alignment: center;
+            spacing: 6px;
+            Button { min-width: 170px; primary: true; icon: "run"; text: Main.capture; enabled: Main.can-capture; tip: "Take this job's picture and inspect it (F5)"; clicked => { Main.act("capture"); } }
+            Button { text: Main.undo; enabled: Main.can-undo; tip: "The board was placed the wrong way: delete the last job's picture and result, and take that job again"; clicked => { Main.act("undo-board"); } }
+            Button { text: "Cancel board"; enabled: Main.can-cancel; tip: "Stop this board without finishing it: no XML is written, and the next barcode can be scanned"; clicked => { Main.act("cancel-board"); } }
+        }
+    }
+}
+
+// The checks that did not pass, lowest value first.
+component Failed inherits Rectangle {
+    width: 330px;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: Theme.stroke;
+    background: Theme.layer;
+    clip: true;
+    VerticalLayout {
+        padding: 1px;
+        padding-bottom: 10px;
+        alignment: start;
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            height: 39px;
+            spacing: 8px;
+            Middle { Icon { name: "warning"; colour: Theme.critical-text; plain: true; } }
+            Text { text: "Failed checks"; color: Theme.text; font-size: Theme.t-callout; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+            Text { text: Main.failed-title; color: Theme.text3; font-size: Theme.t-small; vertical-alignment: center; }
+        }
+        Rectangle { height: 1px; background: Theme.divider; }
+        Rectangle { height: 4px; }
+        for f in Main.failed: Rectangle {
+            height: 30px;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                Text { text: f.check; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 10px; preferred-width: 0px; }
+                Text { text: f.value; color: Theme.critical-text; font-weight: 600; vertical-alignment: center; horizontal-alignment: right; overflow: elide; max-width: 230px; }
+                if f.limit != "": Text { text: f.limit; color: Theme.text3; font-size: Theme.t-small; vertical-alignment: center; horizontal-stretch: 0; }
+            }
+            Rectangle { y: parent.height - 1px; x: 16px; width: parent.width - 32px; height: 1px; background: Theme.divider; }
+            Tip { text: f.tip; }
+        }
+        if Main.failed-more != "": HorizontalLayout { padding: 16px; padding-top: 8px; padding-bottom: 0px; Text { text: Main.failed-more; color: Theme.text3; font-size: Theme.t-small; } }
+        if Main.failed.length == 0: HorizontalLayout { padding: 16px; padding-top: 12px; padding-bottom: 0px; Text { text: "Nothing failed"; color: Theme.text3; font-size: Theme.t-small; } }
+    }
+}
+
+component Tile inherits Rectangle {
+    in property <TileRow> job;
+    in property <int> index;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: Theme.stroke;
+    background: Theme.layer;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: job.name;
+    if job.tone == "pass" || job.tone == "fail" || job.tone == "warn": Rectangle { x: 0px; width: Theme.strip; background: Theme.tone-mark(job.tone); }
+    VerticalLayout {
+        padding: 1px;
+        padding-left: job.tone == "idle" ? 1px : 2px;
+        Rectangle {
+            height: 48px;
+            TouchArea { double-clicked => { Main.act("open-job:" + job.pid); } }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 8px;
+                spacing: 9px;
+                Text { text: job.name; color: Theme.text; font-size: Theme.t-callout; font-weight: 600; vertical-alignment: center; horizontal-stretch: 0; }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    Text { x: 0px; width: parent.width; text: job.status; color: Theme.text2; vertical-alignment: center; overflow: elide; }
+                    Tip { text: job.status; }
+                }
+                Middle { Rectangle { height: 34px; border-radius: 8px; background: job.tone == "idle" ? Theme.idle : Theme.tone-solid(job.tone);
+                    HorizontalLayout { padding-left: 13px; padding-right: 13px; Text { text: job.badge; color: white; font-size: Theme.t-caption; font-weight: 700; vertical-alignment: center; } } } }
+                if !Main.operator: Middle { ToolButton { icon: "build"; text: "Edit"; tip: "Open this job in the Job Editor (or double-click the image)"; clicked => { Main.act("open-job:" + job.pid); } } }
+            }
+        }
+        VisionDisplay { canvas-id: root.index + 1; vertical-stretch: 1; }
+    }
+}
+
+component Welcome inherits Rectangle {
+    card := Rectangle {
+        width: min(640px, max(420px, parent.width * 0.6667));
+        height: col.preferred-height;
+        y: max(0px, (parent.height - self.height) / 3);
+        border-radius: Theme.r-large;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.layer;
+        col := VerticalLayout {
+            padding: 30px;
+            padding-top: 26px;
+            padding-bottom: 26px;
+            spacing: 10px;
+            HorizontalLayout { alignment: start; Image { source: @image-url("../../vs-ui/assets/icon/vision_station_256.png"); width: 64px; height: 64px; accessible-label: "Vision Station"; } }
+            PageTitle { text: "Welcome to Vision Station"; }
+            Text { text: "Teach it what a good part looks like, draw the checks, and it tells you Accept or Reject for every part that follows."; color: Theme.text2; wrap: word-wrap; }
+            Rectangle { height: 0px; }
+            if Main.demo: BigChoice { title: "Try the demo"; detail: "A small LED panel with a good and a faulty part - see every kind of check at work."; icon: "job"; clicked => { Main.act("demo"); } }
+            BigChoice { title: "Start from a picture of a good part"; detail: "Choose a photo. You then draw the checks on it."; icon: "add"; clicked => { Main.act("new"); } }
+            BigChoice { title: "Open a project"; detail: "One already set up on this PC."; icon: "open"; clicked => { Main.act("open"); } }
+            BigChoice { title: "Import a package"; detail: "A .vsp file exported from another Vision Station."; icon: "import"; clicked => { Main.act("import"); } }
+        }
+    }
+}
+
+export component RunPage inherits VerticalLayout {
+    padding: 10px;
+    padding-bottom: 0px;
+    Verdict { }
+    if Main.board-shown: VerticalLayout { padding-top: 6px; BoardPanel { } }
+    HorizontalLayout {
+        vertical-stretch: 1;
+        spacing: 10px;
+        grid := Rectangle {
+            horizontal-stretch: 1;
+            min-width: 300px;
+            min-height: 200px;
+            property <int> rows: ceil(max(1, Main.tiles.length) / Main.tile-columns);
+            property <length> w: (self.width - 20px - (Main.tile-columns - 1) * 10px) / Main.tile-columns;
+            property <length> h: (self.height - 20px - (rows - 1) * 10px) / rows;
+            if Main.tiles.length == 0: Welcome { }
+            for job[i] in Main.tiles: Tile {
+                job: job;
+                index: i;
+                x: 10px + Math.mod(i, Main.tile-columns) * (grid.w + 10px);
+                y: 10px + floor(i / Main.tile-columns) * (grid.h + 10px);
+                width: max(1px, grid.w);
+                height: max(1px, grid.h);
+            }
+        }
+        VerticalLayout {
+            padding-top: 10px;
+            padding-right: 10px;
+            padding-bottom: 10px;
+            horizontal-stretch: 0;
+            Failed { vertical-stretch: 1; }
+        }
+    }
+}

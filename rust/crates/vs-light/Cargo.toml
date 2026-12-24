@@ -1,0 +1,21 @@
+[package]
+name = "vs-light"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The light, the barcode scanner and the Windows Firewall rule"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serialport = { version = "4", default-features = false }
+vs-cv = { path = "../vs-cv" }
+vs-os = { path = "../vs-os" }
+vs-core = { path = "../vs-core" }
+vs-engine = { path = "../vs-engine" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
+
+[dev-dependencies]
+serialport = { version = "4", default-features = false }

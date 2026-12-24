@@ -1,0 +1,271 @@
+// Buttons. All of them: text, icon, enabled, tip, clicked().
+import { Theme } from "theme.slint";
+import { Icon, Glyph, GlyphKind } from "icons.slint";
+import { Press } from "press.slint";
+import { MenuRow, MenuPopup } from "menus.slint";
+
+export enum ButtonKind { secondary, primary, flat, danger }
+
+// The push button of dialogs and pages (QPushButton).
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <ButtonKind> kind;
+    in property <bool> primary;              // short for kind: ButtonKind.primary
+    in property <bool> enabled: true;
+    in property <string> tip;
+    in property <bool> checked;              // a button that stays down
+    in property <bool> has-menu;             // a small arrow at the end
+    in property <length> font-size: Theme.t-body;
+    out property <bool> has-focus: press.has-focus;
+    callback clicked();
+    public function focus-it() { press.focus(); }
+
+    property <bool> solid: (primary || kind == ButtonKind.primary) && enabled;
+    property <color> ink: !enabled ? Theme.text-disabled : solid ? Theme.on-accent
+        : checked ? Theme.accent-text : kind == ButtonKind.danger ? Theme.critical-text : Theme.text;
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    min-width: text == "" ? 30px : row.min-width;
+    height: Theme.control-h;
+    border-radius: Theme.r-control;
+    border-width: 1px;
+    background: !enabled ? (kind == ButtonKind.flat ? transparent : Theme.control-disabled)
+        : solid ? (press.pressed ? Theme.accent-pressed : press.hovered ? Theme.accent-hover : Theme.accent)
+        : checked ? Theme.accent-subtle
+        : kind == ButtonKind.flat ? (press.pressed ? Theme.subtle-pressed : press.hovered ? Theme.subtle-hover : transparent)
+        : kind == ButtonKind.danger ? (press.pressed || press.hovered ? Theme.fail.with-alpha(0.26) : Theme.critical-bg)
+        : press.pressed ? Theme.control-pressed : press.hovered ? Theme.control-hover : Theme.control;
+    border-color: press.has-focus || (checked && enabled) || (solid && press.pressed) ? (solid && press.pressed ? Theme.accent-hover : Theme.accent)
+        : solid ? self.background : Theme.glass && kind != ButtonKind.flat ? Theme.stroke : transparent;
+    accessible-role: button;
+    accessible-label: text != "" ? text : tip;
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    row := HorizontalLayout {
+        padding-left: root.text == "" ? 0px : 17px;
+        padding-right: root.text == "" ? 0px : root.has-menu ? 9px : root.icon == "" ? 17px : 18px;
+        spacing: root.has-menu && root.icon == "" ? 6px : 2px;
+        alignment: center;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon { name: root.icon; colour: root.ink; plain: root.solid || root.kind == ButtonKind.danger; enabled: root.enabled; }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.ink;
+            font-size: root.font-size;
+            font-weight: root.solid ? 600 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.has-menu: VerticalLayout {
+            alignment: center;
+            Glyph { kind: root.solid ? GlyphKind.down-on : GlyphKind.down; size: 12px; }
+        }
+    }
+    press := Press { enabled: root.enabled; tip: root.tip; clicked => { root.clicked(); } }
+}
+
+// Words that act: underlined under the pointer.
+export component LinkButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked();
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding: 2px;
+        padding-left: 4px;
+        padding-right: 4px;
+        t := Text {
+            text: root.text;
+            color: root.enabled ? Theme.accent-text : Theme.text-disabled;
+            font-weight: 500;
+            overflow: elide;
+        }
+    }
+    if press.hovered || press.has-focus: Rectangle {
+        x: 4px;
+        y: parent.height - 3px;
+        width: parent.width - 8px;
+        height: 1px;
+        background: Theme.accent-text;
+    }
+    press := Press { enabled: root.enabled; tip: root.tip; cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// A large choice on a page: a card with a title, a line under it, an icon.
+export component BigChoice inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> icon;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked();
+    min-height: 70px;
+    vertical-stretch: 0;
+    border-radius: Theme.r-card;
+    border-width: press.has-focus ? 2px : 1px;
+    border-color: (press.hovered || press.has-focus) ? Theme.accent : Theme.stroke;
+    background: Theme.layer;
+    accessible-role: button;
+    accessible-label: title;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 19px;
+        padding-right: 18px;
+        spacing: 4px;
+        if root.icon != "": VerticalLayout { alignment: center; Icon { name: root.icon; enabled: root.enabled; } }
+        // both are the button's text in Python: one look
+        VerticalLayout {
+            alignment: center;
+            Text { text: root.title; color: root.enabled ? Theme.text : Theme.text-disabled; font-weight: 500; overflow: elide; }
+            if root.detail != "": Text { text: root.detail; color: root.enabled ? Theme.text : Theme.text-disabled; font-weight: 500; wrap: word-wrap; }
+        }
+    }
+    press := Press { enabled: root.enabled; tip: root.tip; clicked => { root.clicked(); } }
+}
+
+// The button of toolbars and bars over the picture (QToolButton): an icon, a
+// text or both, see-through until the pointer is on it.
+export component ToolButton inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <length> icon-size: 18px;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    in property <bool> checked;
+    in property <bool> tile;                 // on a small card of its own (toolbar icons)
+    in property <bool> solid-check;          // the chosen tool over the picture: solid accent
+    in property <color> check-ink: #ffffff;  //   and its icon, white in both looks as in Python
+    in property <bool> has-menu;
+    in property <bool> bar;                  // in a FloatBar: smaller
+    in property <length> pad: tile ? 6px : bar ? 5px : 8px;
+    in property <length> text-size: Theme.t-body;
+    out property <bool> hovered: press.hovered;
+    callback clicked();
+    callback menu-asked(x: length, y: length);
+    property <color> ink: !enabled ? Theme.text-disabled : checked && solid-check ? Theme.on-accent : Theme.text;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    // Qt adds the border and 3 px, and room for two spaces after a text
+    min-height: max(icon == "" ? 16px : icon-size, 16px) + 2 * (tile || bar ? pad : 4px) + 5px;
+    min-width: text == "" ? icon-size + 2 * pad + 5px + (has-menu ? 14px : 0px) : 0px;
+    preferred-height: self.min-height;
+    border-radius: tile ? Theme.r-card : Theme.r-control;
+    border-width: 1px;
+    border-color: press.has-focus ? Theme.accent : tile && Theme.glass ? Theme.stroke : transparent;
+    background: checked && enabled ? (solid-check ? Theme.accent : Theme.selected)
+        : tile ? (press.hovered || press.pressed ? Theme.layer-alt : Theme.layer)
+        : press.pressed ? Theme.subtle-pressed : press.hovered ? Theme.subtle-hover : transparent;
+    accessible-role: button;
+    accessible-label: text != "" ? text : tip;
+    accessible-enabled: enabled;
+    accessible-checkable: checked;
+    accessible-checked: checked;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: root.text == "" ? 0px : root.pad + (root.icon == "" ? 7px : 3px);
+        padding-right: root.text == "" ? 0px : root.has-menu ? 5px : root.pad + (root.icon == "" ? 6px : 11px);
+        spacing: 2px;
+        alignment: center;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon { name: root.icon; size: root.icon-size; enabled: root.enabled; colour: root.checked && root.solid-check ? root.check-ink : Theme.ink; plain: root.checked && root.solid-check; }
+        }
+        if root.text != "": Text { text: root.text; color: root.ink; font-size: root.text-size; vertical-alignment: center; }
+        if root.has-menu: VerticalLayout { alignment: center; Glyph { kind: GlyphKind.down; size: 12px; } }
+    }
+    press := Press {
+        enabled: root.enabled;
+        tip: root.tip;
+        focus-on-click: false;
+        clicked => { root.clicked(); }
+        menu-asked(x, y) => { root.menu-asked(x, y); }
+    }
+}
+
+// The one main action, Run: solid accent, with a menu at its end when `menu`
+// has rows. `running` turns it into the red Stop look of runningButton.
+export component RunButton inherits Rectangle {
+    in property <string> text: "Run";
+    in property <string> icon: "run";
+    in property <bool> enabled: true;
+    in property <bool> running;
+    in property <string> tip;
+    in property <[MenuRow]> menu;
+    in property <length> text-size: Theme.t-body;
+    in property <length> icon-size: 18px;
+    callback clicked();
+    callback chosen(id: string);
+    property <color> ink: !enabled ? Theme.text-disabled : running ? Theme.critical-text : Theme.on-accent;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 35px;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    clip: true;
+    border-color: !enabled ? Theme.stroke : running ? transparent : press.has-focus || press.pressed ? Theme.accent : self.background;
+    background: !enabled ? Theme.control-disabled : running ? Theme.critical-bg
+        : press.pressed ? Theme.accent-pressed : press.hovered ? Theme.accent-hover : Theme.accent;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    HorizontalLayout {
+        HorizontalLayout {
+            padding-left: root.running ? 17px : 23px;
+            padding-right: root.menu.length > 0 ? 14px : root.running ? 25px : 30px;
+            spacing: 2px;
+            alignment: center;
+            if root.icon != "": VerticalLayout { alignment: center; Icon { name: root.icon; size: root.icon-size; colour: root.ink; plain: !root.running; enabled: root.enabled; } }
+            Text { text: root.text; color: root.ink; font-size: root.text-size; font-weight: 600; vertical-alignment: center; }
+        }
+        if root.menu.length > 0: Rectangle { width: 26px; }
+    }
+    press := Press { enabled: root.enabled; tip: root.tip; clicked => { root.clicked(); } }
+    if root.menu.length > 0: Rectangle {
+        x: root.width - 26px;
+        width: 26px;
+        background: arrow.hovered ? #ffffff24 : transparent;
+        Rectangle { x: 0; width: 1px; background: root.enabled && !root.running ? #ffffff59 : Theme.divider; }
+        Glyph { kind: root.running || !root.enabled ? GlyphKind.down : GlyphKind.down-on; size: 12px; }
+        arrow := Press { enabled: root.enabled; focus-on-click: false; clicked => { popup.open(-root.width + 26px, root.height + 4px); } }
+        popup := MenuPopup { entries: root.menu; chosen(id) => { root.chosen(id); } }
+    }
+}
+
+// Any button that opens a menu.
+export component MenuButton inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> primary;
+    in property <bool> flat;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    in property <[MenuRow]> menu;
+    callback chosen(id: string);
+    callback about-to-open();
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        Button {
+            text: root.text;
+            icon: root.icon;
+            kind: root.primary ? ButtonKind.primary : root.flat ? ButtonKind.flat : ButtonKind.secondary;
+            enabled: root.enabled;
+            tip: root.tip;
+            has-menu: root.text != "";
+            clicked => { root.about-to-open(); popup.open(0px, root.height + 4px); }
+        }
+    }
+    popup := MenuPopup { entries: root.menu; chosen(id) => { root.chosen(id); } }
+}

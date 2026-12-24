@@ -1,0 +1,102 @@
+// Small charts for the history page.
+import { Theme } from "theme.slint";
+import { TipBox } from "press.slint";
+
+export struct ChartBar { label: string, value: float, failed: float, note: string, tone: string }
+
+// One bar per row, longest first as given: what rejects the most.
+export component BarList inherits Rectangle {
+    in property <[ChartBar]> bars;
+    in property <float> most: 1;             // the value that fills the width
+    in property <length> label-width: 130px;
+    callback clicked(index: int);
+    vertical-stretch: 0;
+    VerticalLayout {
+        spacing: 4px;
+        for b[i] in root.bars: HorizontalLayout {
+            height: 24px;
+            spacing: 8px;
+            Text { width: root.label-width; text: b.label; color: Theme.text; vertical-alignment: center; overflow: elide; }
+            Rectangle {
+                horizontal-stretch: 1;
+                Rectangle { height: 10px; border-radius: 3px; background: Theme.segment-bg; }
+                Rectangle {
+                    x: 0px;
+                    width: parent.width * (b.value / max(0.000001, root.most)).clamp(0, 1);
+                    height: 10px;
+                    border-radius: 3px;
+                    background: b.tone == "" ? Theme.accent : Theme.tone-mark(b.tone);
+                }
+                TouchArea { clicked => { root.clicked(i); } }
+            }
+            Text { min-width: 44px; text: b.note != "" ? b.note : b.value; color: Theme.text2; horizontal-alignment: right; vertical-alignment: center; }
+        }
+    }
+}
+
+// Upright bars over time: `value` parts of which `failed` were rejected.
+export component BarChart inherits Rectangle {
+    in property <[ChartBar]> bars;
+    in property <float> most: 1;
+    in property <int> label-every: 1;
+    min-height: 80px;
+    min-width: 120px;
+    property <length> part: root.width / max(1, bars.length);
+    property <length> tall: root.height - 20px;
+    for k in [0.0, 0.5, 1.0]: Rectangle { y: root.tall * k; height: 1px; background: Theme.divider; }
+    Text { x: 0px; y: 1px; text: root.most; color: Theme.text3; font-size: Theme.t-caption; }
+    for b[i] in root.bars: Rectangle {
+        x: i * root.part;
+        width: root.part;
+        property <length> full: root.tall * (b.value / max(0.000001, root.most)).clamp(0, 1);
+        property <length> bad: root.tall * (b.failed / max(0.000001, root.most)).clamp(0, 1);
+        property <length> gap: min(6px, root.part * 0.2);
+        Rectangle { x: gap; width: parent.width - 2 * gap; y: root.tall - full; height: full - bad; background: b.failed > 0 || b.tone == "pass" ? Theme.pass : b.tone == "" ? Theme.accent : Theme.tone-mark(b.tone); }
+        Rectangle { x: gap; width: parent.width - 2 * gap; y: root.tall - bad; height: bad; background: Theme.fail; }
+        if Math.mod(i, root.label-every) == 0: Text {
+            x: 0px;
+            y: root.tall + 4px;
+            width: parent.width * root.label-every;
+            text: b.label;
+            color: Theme.text3;
+            font-size: Theme.t-caption;
+            horizontal-alignment: root.label-every == 1 ? center : left;
+        }
+        TouchArea { }
+        if b.note != "": Rectangle { Tooltip { TipBox { text: b.note; } } }
+    }
+}
+
+// Lines on a 1000 x 1000 field, made by vs_ui::chart::line.
+export struct ChartLine { path: string, tone: string, label: string }
+export component LineChart inherits Rectangle {
+    in property <[ChartLine]> lines;
+    in property <string> top;                // the words at the scale's ends
+    in property <string> bottom;
+    in property <string> left;
+    in property <string> right;
+    in property <float> limit: -1;           // a dashed limit, 0 (bottom) .. 1 (top)
+    min-height: 80px;
+    min-width: 120px;
+    property <length> tall: root.height - 20px;
+    for k in [0.0, 0.5, 1.0]: Rectangle { y: root.tall * k; height: 1px; background: Theme.divider; }
+    if root.limit >= 0: Rectangle { y: root.tall * (1 - root.limit); height: 1px; background: Theme.warn; }
+    for l in root.lines: Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.tall;
+        viewbox-width: 1000;
+        viewbox-height: 1000;
+        fit: fill;
+        commands: l.path;
+        fill: transparent;
+        stroke: l.tone == "" ? Theme.accent : Theme.tone-mark(l.tone);
+        stroke-width: 1.6px;
+        stroke-line-join: round;
+    }
+    Text { x: 0px; y: 1px; text: root.top; color: Theme.text3; font-size: Theme.t-caption; }
+    Text { x: 0px; y: root.tall - 14px; text: root.bottom; color: Theme.text3; font-size: Theme.t-caption; }
+    Text { x: 0px; y: root.tall + 4px; text: root.left; color: Theme.text3; font-size: Theme.t-caption; }
+    Text { x: parent.width - self.width; y: root.tall + 4px; text: root.right; color: Theme.text3; font-size: Theme.t-caption; }
+}

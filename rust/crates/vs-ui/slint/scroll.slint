@@ -1,0 +1,127 @@
+// Scrolling with the thin overlay bars of design.py. `ListView` makes only the
+// rows in sight, for lists of any length.
+import { Theme } from "theme.slint";
+
+component Bar inherits Rectangle {
+    in property <bool> horizontal;
+    in property <length> page;
+    in property <length> content;
+    in-out property <length> value;          // 0 and below
+    property <length> long: horizontal ? root.width : root.height;
+    property <length> most: max(0px, content - page);
+    property <length> grip: max(32px, long * (page / max(1px, content)));
+    property <length> at: most <= 0px ? 0px : (long - grip) * (-value / most).clamp(0, 1);
+    visible: most > 0.5px;
+    Rectangle {
+        x: root.horizontal ? root.at : 2px;
+        y: root.horizontal ? 2px : root.at;
+        width: root.horizontal ? root.grip : 6px;
+        height: root.horizontal ? 6px : root.grip;
+        border-radius: 3px;
+        background: area.has-hover || area.pressed ? Theme.scroll-hover : Theme.scroll;
+    }
+    area := TouchArea {
+        property <length> from;
+        property <length> start;
+        property <length> here: root.horizontal ? self.mouse-x : self.mouse-y;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                if here < root.at || here > root.at + root.grip {      // beside the grip: a page that way
+                    root.value = (root.value + (here < root.at ? root.page : -root.page)).clamp(-root.most, 0px);
+                }
+                self.start = root.value;
+                self.from = here;
+            }
+        }
+        moved => { root.value = (self.start - (here - self.from) * (root.most / max(1px, root.long - root.grip))).clamp(-root.most, 0px); }
+    }
+}
+
+export component ScrollView inherits Rectangle {
+    out property <length> visible-width <=> flick.width;
+    out property <length> visible-height <=> flick.height;
+    in-out property <length> content-width <=> flick.content-width;
+    in-out property <length> content-height <=> flick.content-height;
+    in-out property <length> content-x <=> flick.content-x;
+    in-out property <length> content-y <=> flick.content-y;
+    in property <bool> bars: true;
+    callback scrolled <=> flick.flicked;
+    min-height: 40px;
+    min-width: 40px;
+    preferred-width: 100%;
+    preferred-height: 100%;
+    flick := Flickable {
+        mouse-drag-pan-enabled: false;
+        @children
+    }
+    if root.bars: Bar {
+        x: parent.width - 11px;
+        y: 2px;
+        width: 10px;
+        height: parent.height - 4px;
+        page: flick.height;
+        content: flick.content-height;
+        value <=> flick.content-y;
+    }
+    if root.bars: Bar {
+        horizontal: true;
+        x: 2px;
+        y: parent.height - 11px;
+        width: parent.width - 14px;
+        height: 10px;
+        page: flick.width;
+        content: flick.content-width;
+        value <=> flick.content-x;
+    }
+}
+
+// Must be called ListView: Slint then makes only the rows in sight. Its one
+// child is a `for` with rows of a fixed height.
+export component ListView inherits Rectangle {
+    out property <length> visible-width <=> flick.width;
+    out property <length> visible-height <=> flick.height;
+    in-out property <length> content-width <=> flick.content-width;
+    in-out property <length> content-height <=> flick.content-height;
+    in-out property <length> content-x <=> flick.content-x;
+    in-out property <length> content-y <=> flick.content-y;
+    callback scrolled <=> flick.flicked;
+    min-height: 40px;
+    min-width: 40px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    preferred-width: 100%;
+    preferred-height: 100%;
+    // scrolls until the row from `top` to `top + tall` is in sight
+    public function reveal(top: length, tall: length) {
+        if top < -flick.content-y { flick.content-y = -top; }
+        else if top + tall > flick.height - flick.content-y { flick.content-y = flick.height - top - tall; }
+    }
+    flick := Flickable {
+        mouse-drag-pan-enabled: false;
+        @children
+    }
+    Bar {
+        x: parent.width - 11px;
+        y: 2px;
+        width: 10px;
+        height: parent.height - 4px;
+        page: flick.height;
+        content: flick.content-height;
+        value <=> flick.content-y;
+    }
+}
+
+// A page of settings that scrolls when it is taller than its place.
+export component ScrollPage inherits ScrollView {
+    in property <length> pad: 0px;
+    in property <length> spacing: 8px;
+    content-width: self.width;
+    content-height: max(self.height, col.preferred-height);
+    col := VerticalLayout {
+        width: root.width;
+        padding: root.pad;
+        spacing: root.spacing;
+        alignment: start;
+        @children
+    }
+}

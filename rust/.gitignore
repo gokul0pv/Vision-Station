@@ -1,0 +1,28 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+*.vsp
+.DS_Store
+third_party/opencv/
+third_party/build/
+
+# downloaded networks and the model runtime (tools/get_models.py)
+/models/
+/runtime/
+
+# recordings of the Python app and the Python that makes them (tools/check.sh)
+/.check/
+/crates/vs-engine/tests/model_cases/
+
+# more build folders
+/.targets
+
+# what packaging/ makes
+/dist/
+/build/
+/third_party/source/
+
+# a crate's own code, not what a build makes (the repository above ignores build/ and gallery/)
+!/crates/vs-ui/build/
+!/crates/vs-ui/examples/gallery/

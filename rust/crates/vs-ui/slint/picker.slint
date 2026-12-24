@@ -1,0 +1,138 @@
+// Colours as Windows Settings lays them out: recent ones, the 48 Windows
+// colours, a custom one. The rules (recent list, a colour the other picker
+// has) are in vs_ui::picker.
+import { Theme } from "theme.slint";
+import { Press, Tip } from "press.slint";
+import { Button } from "buttons.slint";
+import { Small } from "cards.slint";
+import { TextField, NumberField } from "fields.slint";
+import { Slider } from "choices.slint";
+
+export struct Swatch { colour: color, hex: string, blocked-by: string, ink: color }
+
+component SwatchBox inherits Rectangle {
+    in property <Swatch> swatch;
+    in property <bool> chosen;
+    callback clicked();
+    width: 30px;
+    height: 30px;
+    accessible-role: button;
+    accessible-label: swatch.hex;
+    accessible-checked: chosen;
+    accessible-action-default => { root.clicked(); }
+    property <bool> free: swatch.blocked-by == "";
+    Rectangle {
+        width: root.chosen ? 22px : 28px;
+        height: self.width;
+        border-radius: 4px;
+        background: root.free ? swatch.colour : swatch.colour.with-alpha(0.235);
+    }
+    if root.chosen: Rectangle { width: 28px; height: 28px; border-radius: 5px; border-width: 2px; border-color: Theme.text; }
+    if root.chosen: Path { x: -1px; y: -1px; width: 32px; height: 32px; viewbox-width: 30; viewbox-height: 30; commands: "M10 15L13.5 18.5L20 11.5"; stroke: swatch.ink; stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round; }
+    if !root.free: Path { x: -0.75px; y: -0.75px; width: 31.5px; height: 31.5px; viewbox-width: 30; viewbox-height: 30; commands: "M6 24L24 6"; stroke: Theme.text.with-alpha(0.55); stroke-width: 1.5px; }
+    if root.free && !root.chosen && (press.hovered || press.has-focus): Rectangle { width: 28px; height: 28px; border-radius: 4px; border-width: 1.5px; border-color: Theme.text; }
+    press := Press {
+        enabled: root.free;
+        cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Tip { text: swatch.hex + (root.free ? "" : "  -  used for " + swatch.blocked-by); }
+}
+
+export component ColourPicker inherits VerticalLayout {
+    in property <string> name;               // "OK" / "NG"
+    in property <color> colour;
+    in property <string> hex;
+    in property <color> ink: white;
+    in property <[Swatch]> recent;
+    in property <[Swatch]> swatches;
+    callback picked(hex: string);
+    callback custom();                       // open vs_ui::dialogs::colour
+    spacing: 6px;
+    alignment: start;
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Rectangle { width: 54px; height: 22px; border-radius: 4px; background: root.colour; Text { text: root.name; color: root.ink; font-weight: 600; } }
+        Text { text: root.hex; color: Theme.text; vertical-alignment: center; }
+    }
+    Small { text: "Recent colours"; }
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for s in root.recent: SwatchBox { swatch: s; chosen: s.hex == root.hex; clicked => { root.picked(s.hex); } }
+    }
+    Small { text: "Windows colours"; }
+    Rectangle {
+        width: 8 * 34px - 4px;
+        height: Math.ceil(root.swatches.length / 8) * 34px - 4px;
+        for s[i] in root.swatches: SwatchBox {
+            x: Math.mod(i, 8) * 34px;
+            y: Math.floor(i / 8) * 34px;
+            swatch: s;
+            chosen: s.hex == root.hex;
+            clicked => { root.picked(s.hex); }
+        }
+    }
+    HorizontalLayout {
+        Text { text: "Custom colour"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+        Button { text: "View colours"; clicked => { root.custom(); } }
+    }
+}
+
+// Any solid colour: field, hue strip, red green blue, #RRGGBB.
+export component ColourMixer inherits HorizontalLayout {
+    in-out property <float> hue;             // 0..360
+    in-out property <float> saturation;      // 0..1
+    in-out property <float> brightness: 1;
+    out property <color> colour: hsv(hue, saturation, brightness);
+    callback edited();
+    callback typed(hex: string);
+    in property <string> hex;
+    spacing: 14px;
+    Rectangle {
+        width: 220px;
+        height: 180px;
+        border-radius: 4px;
+        clip: true;
+        background: @linear-gradient(90deg, white 0%, hsv(root.hue, 1, 1) 100%);
+        Rectangle { background: @linear-gradient(180deg, #00000000 0%, black 100%); }
+        Rectangle {
+            x: root.saturation * parent.width - 7px;
+            y: (1 - root.brightness) * parent.height - 7px;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            border-width: 2px;
+            border-color: root.brightness > 0.6 && root.saturation < 0.5 ? black : white;
+        }
+        t := TouchArea {
+            function at() {
+                root.saturation = (self.mouse-x / self.width).clamp(0, 1);
+                root.brightness = 1 - (self.mouse-y / self.height).clamp(0, 1);
+                root.edited();
+            }
+            pointer-event(e) => { if e.kind == PointerEventKind.down { self.at(); } }
+            moved => { self.at(); }
+        }
+    }
+    Rectangle {
+        width: 22px;
+        height: 180px;
+        border-radius: 4px;
+        background: @linear-gradient(180deg, #f00 0%, #ff0 16.67%, #0f0 33.33%, #0ff 50%, #00f 66.67%, #f0f 83.33%, #f00 100%);
+        Rectangle { x: -2px; y: root.hue / 360 * parent.height - 3px; width: parent.width + 4px; height: 6px; border-radius: 3px; border-width: 2px; border-color: Theme.text; background: hsv(root.hue, 1, 1); }
+        TouchArea {
+            function at() { root.hue = (self.mouse-y / self.height).clamp(0, 0.999) * 360; root.edited(); }
+            pointer-event(e) => { if e.kind == PointerEventKind.down { self.at(); } }
+            moved => { self.at(); }
+        }
+    }
+    VerticalLayout {
+        alignment: start;
+        spacing: 8px;
+        width: 110px;
+        Rectangle { height: 44px; border-radius: 4px; border-width: 1px; border-color: Theme.stroke; background: root.colour; }
+        TextField { min-width: 100px; text: root.hex; label: "Hex colour"; accepted(t) => { root.typed(t); } finished(t) => { root.typed(t); } }
+    }
+}

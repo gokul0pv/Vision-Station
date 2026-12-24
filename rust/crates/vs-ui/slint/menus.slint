@@ -1,0 +1,308 @@
+// Menus: a flat list of rows, a row's `parent` naming the row it opens under
+// ("" = the top). Three levels deep.
+import { Theme } from "theme.slint";
+import { Icon, Glyph, GlyphKind } from "icons.slint";
+import { ScrollView } from "scroll.slint";
+import { TipBox } from "press.slint";
+
+export struct MenuRow {
+    id: string,             // given back by chosen()
+    text: string,
+    icon: string,
+    keys: string,           // shown on the right, "Ctrl+S" (KeyBindings do the work)
+    parent: string,
+    tip: string,
+    separator: bool,
+    submenu: bool,          // rows with parent == id open beside it
+    disabled: bool,
+    checked: bool,
+}
+
+component MenuLine inherits Rectangle {
+    in property <MenuRow> entry;
+    in property <bool> current;
+    in property <bool> icons;
+    callback entered();
+    callback clicked();
+    property <color> ink: entry.disabled ? Theme.text-disabled : current ? Theme.accent-text : Theme.text;
+    height: entry.separator ? 13px : 30px;
+    if entry.separator: Rectangle { x: 12px; width: parent.width - 24px; height: 1px; background: Theme.divider; }
+    if !entry.separator: Rectangle {
+        border-radius: Theme.r-control;
+        background: root.current && !root.entry.disabled ? Theme.accent-subtle : transparent;
+        accessible-role: list-item;
+        accessible-label: root.entry.text;
+        accessible-action-default => { root.clicked(); }
+        HorizontalLayout {
+            padding-left: root.icons ? 5px : 12px;
+            padding-right: root.entry.submenu ? 8px : root.entry.keys == "" ? 35px : 30px;
+            if root.icons: VerticalLayout {
+                alignment: center;
+                width: 16px;
+                if root.entry.icon != "" && !root.entry.checked: Icon { name: root.entry.icon; enabled: !root.entry.disabled; }
+                if root.entry.checked: Glyph { kind: GlyphKind.check-ink; }
+            }
+            if root.icons: Rectangle { width: 12px; }
+            Text { text: root.entry.text; color: root.ink; vertical-alignment: center; horizontal-stretch: 1; }
+            if root.entry.keys != "": Rectangle { width: 24px; }
+            if root.entry.submenu: Rectangle { width: 15px; }
+            if root.entry.keys != "": Text { text: root.entry.keys; color: root.entry.disabled ? Theme.text-disabled : Theme.text3; vertical-alignment: center; }
+            if root.entry.submenu: VerticalLayout { alignment: center; Glyph { kind: GlyphKind.right; size: 12px; } }
+        }
+        TouchArea {
+            enabled: !root.entry.disabled;
+            changed has-hover => { if self.has-hover { root.entered(); } }
+            clicked => { root.clicked(); }
+        }
+        if root.entry.tip != "": Rectangle { Tooltip { TipBox { text: root.entry.tip; } } }
+    }
+}
+
+component MenuFrame inherits Rectangle {
+    background: Theme.page;
+    border-radius: Theme.r-card;
+    Rectangle {
+        border-radius: Theme.r-card;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.flyout;
+        @children
+    }
+}
+
+// The rows under `parent`; `sub-chosen` opens the next level.
+component MenuBox inherits MenuFrame {
+    in property <[MenuRow]> entries;
+    in property <string> under;
+    in property <length> max-h: 640px;
+    in-out property <int> current: -1;
+    in property <bool> has-icons;
+    callback chosen(id: string);
+    callback open-sub(id: string, y: length);
+    callback close-sub();
+    min-width: 120px;
+    height: min(max-h, col.preferred-height + 2px);
+    ScrollView {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        content-height: col.preferred-height;
+        content-width: self.width;
+        col := VerticalLayout {
+            width: root.width - 2px;
+            padding: 6px;
+            for row[i] in root.entries: VerticalLayout {
+                if row.parent == root.under: line := MenuLine {
+                    entry: row;
+                    icons: root.has-icons;
+                    current: root.current == i;
+                    entered => {
+                        root.current = i;
+                        if row.submenu { root.open-sub(row.id, self.absolute-position.y - root.absolute-position.y - 6px); } else { root.close-sub(); }
+                    }
+                    clicked => {
+                        if row.submenu { root.open-sub(row.id, self.absolute-position.y - root.absolute-position.y - 6px); }
+                        else if !row.disabled { root.chosen(row.id); }
+                    }
+                }
+            }
+        }
+    }
+    // wide enough for its rows
+    HorizontalLayout {
+        visible: false;
+        VerticalLayout {
+            height: 0px;
+            for row in root.entries: HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                if row.parent == root.under && !row.separator: MenuLine { entry: row; icons: root.has-icons; }
+            }
+        }
+    }
+}
+
+// The rows of a menu standing in a page, always open.
+export component MenuList inherits HorizontalLayout {
+    in property <[MenuRow]> entries;
+    in property <bool> icons: true;
+    callback chosen(id: string);
+    MenuBox { entries: root.entries; has-icons: root.icons; chosen(id) => { root.chosen(id); } }
+}
+
+// menu := MenuPopup { entries: [...]; chosen(id) => {...} }   menu.open(x, y)
+export component MenuPopup inherits Rectangle {
+    in property <[MenuRow]> entries;
+    in property <string> top;                // shows the rows under this one
+    in property <bool> icons: true;
+    out property <bool> is-open: popup.is-open;
+    callback chosen(id: string);
+    property <length> at-x;
+    property <length> at-y;
+    public function open(x: length, y: length) {
+        at-x = x;
+        at-y = y;
+        popup.show();
+    }
+    public function close() { popup.close(); }
+    x: 0px;
+    y: 0px;
+    width: 0px;
+    height: 0px;
+    popup := PopupWindow {
+        x: root.at-x;
+        y: root.at-y;
+        close-policy: close-on-click-outside;
+        width: box.preferred-width;
+        height: box.height;
+        keys := FocusScope {
+            init => { self.focus(); }
+            property <string> sub1: "";
+            property <length> y1;
+            property <string> sub2: "";
+            property <length> y2;
+            // the menus beside it close with it; closed first, they could not call this any more
+            function pick(id: string) { popup.close(); root.chosen(id); }
+            // the next row that can be chosen; a function may not call itself, so a
+            // timer looks for it. Keys that come meanwhile are done after it.
+            property <int> by: 1;
+            property <int> left;
+            property <int> more;
+            property <bool> enter;
+            function step(d: int) {
+                if enter { return; }
+                if seek.running { more += d; return; }
+                by = d;
+                left = root.entries.length;
+                seek.running = true;
+            }
+            function press() {
+                if box.current >= 0 && stop(root.entries[box.current]) && !root.entries[box.current].submenu { self.pick(root.entries[box.current].id); }
+            }
+            pure function stop(e: MenuRow) -> bool { e.parent == root.top && !e.separator && !e.disabled }
+            seek := Timer {
+                interval: 1ms;
+                running: false;
+                triggered => {
+                    box.current = Math.mod((box.current < 0 && keys.by < 0 ? 0 : box.current) + keys.by + root.entries.length, root.entries.length);
+                    keys.left -= 1;
+                    if keys.left <= 0 || keys.stop(root.entries[box.current]) {
+                        if keys.more != 0 {
+                            keys.by = keys.more > 0 ? 1 : -1;
+                            keys.more -= keys.by;
+                            keys.left = root.entries.length;
+                        } else {
+                            self.running = false;
+                            if keys.enter { keys.enter = false; keys.press(); }
+                        }
+                    }
+                }
+            }
+            key-pressed(e) => {
+                if e.text == Key.Escape { popup.close(); return accept; }
+                if e.text == Key.DownArrow { self.step(1); return accept; }
+                if e.text == Key.UpArrow { self.step(-1); return accept; }
+                if e.text == Key.Return {
+                    if seek.running { enter = true; } else { self.press(); }
+                    return accept;
+                }
+                reject
+            }
+            box := MenuBox {
+                entries: root.entries;
+                under: root.top;
+                has-icons: root.icons;
+                chosen(id) => { keys.pick(id); }
+                open-sub(id, y) => { keys.sub1 = id; keys.y1 = y; keys.sub2 = ""; popup1.show(); }
+                close-sub => { keys.sub1 = ""; popup1.close(); }
+            }
+            popup1 := PopupWindow {
+                x: box.width - 4px;
+                y: keys.y1;
+                close-policy: no-auto-close;
+                width: box1.preferred-width;
+                height: box1.height;
+                box1 := MenuBox {
+                    entries: root.entries;
+                    under: keys.sub1;
+                    has-icons: root.icons;
+                    chosen(id) => { keys.pick(id); }
+                    open-sub(id, y) => { keys.sub2 = id; keys.y2 = y; popup2.show(); }
+                    close-sub => { popup2.close(); }
+                }
+                popup2 := PopupWindow {
+                    x: box1.width - 4px;
+                    y: keys.y2;
+                    close-policy: no-auto-close;
+                    width: box2.preferred-width;
+                    height: box2.height;
+                    box2 := MenuBox {
+                        entries: root.entries;
+                        under: keys.sub2;
+                        has-icons: root.icons;
+                        chosen(id) => { keys.pick(id); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Right-click menu over its children: ContextMenu { entries: ...; chosen(id) => {} Rectangle {...} }
+export component ContextMenu inherits Rectangle {
+    in property <[MenuRow]> entries;
+    in property <bool> icons: true;
+    callback about-to-open(x: length, y: length);   // set `entries` here if they depend on the place
+    callback chosen(id: string);
+    TouchArea {
+        pointer-event(e) => {
+            if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                root.about-to-open(self.mouse-x, self.mouse-y);
+                popup.open(self.mouse-x, self.mouse-y);
+            }
+        }
+    }
+    @children
+    popup := MenuPopup { entries: root.entries; icons: root.icons; chosen(id) => { root.chosen(id); } }
+}
+
+// The menu bar: the rows without a parent are its titles.
+export component AppMenuBar inherits Rectangle {
+    in property <[MenuRow]> entries;
+    callback chosen(id: string);
+    callback about-to-open(id: string);
+    in-out property <string> opened;
+    height: 31px;
+    vertical-stretch: 0;
+    background: Theme.bg;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.divider; }
+    HorizontalLayout {
+        padding: 2px;
+        padding-left: 12px;
+        padding-right: 6px;
+        padding-bottom: 4px;
+        alignment: start;
+        // the rows under a title are here too, empty: no spacing for them
+        for m in root.entries: HorizontalLayout {
+            padding-right: m.parent == "" ? 6px : 0px;
+            if m.parent == "": title := Rectangle {
+                border-radius: Theme.r-control;
+                background: popup.is-open ? Theme.selected : area.has-hover ? Theme.subtle-hover : transparent;
+                accessible-role: button;
+                accessible-label: m.text;
+                accessible-action-default => { area.clicked(); }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text { text: m.text; color: m.disabled ? Theme.text-disabled : Theme.text; vertical-alignment: center; }
+                }
+                area := TouchArea {
+                    enabled: !m.disabled;
+                    clicked => { root.about-to-open(m.id); root.opened = m.id; popup.open(0px, title.height + 3px); }
+                }
+                popup := MenuPopup { entries: root.entries; top: m.id; chosen(id) => { root.chosen(id); } }
+            }
+        }
+    }
+}

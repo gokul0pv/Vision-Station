@@ -1,0 +1,99 @@
+// Icon { name: "save"; }: every action and tool icon of ui/icons.py. Names are
+// Python's; a tool type's icon is "tool:find_circle". The colour follows the
+// theme; run, stop and the tools keep their own.
+import { Theme, IconArt } from "theme.slint";
+
+// Slint fits a path and its line into the box: that much larger, the picture has its size.
+component Layer inherits Path {
+    in property <length> size;
+    in property <length> line: 0px;
+    x: -line / 2;
+    y: -line / 2;
+    width: size + line;
+    height: size + line;
+    stroke-width: line;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fit: fill;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+}
+
+export component Icon inherits Rectangle {
+    in property <string> name;
+    in property <length> size: 16px;
+    in property <color> colour: Theme.ink;
+    in property <color> accent: Theme.dark ? Theme.accent-text : Theme.accent;
+    in property <bool> enabled: true;
+    // one colour for all of it: on a solid button
+    in property <bool> plain;
+    property <IconArt> art: Theme.icon-art(name);
+    property <color> ink: enabled ? colour : Theme.icon-disabled;
+    property <color> line-ink: enabled ? colour : Theme.icon-disabled-ink;
+    property <color> second: !enabled || plain ? ink : accent;
+
+    width: size;
+    height: size;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    accessible-role: none;
+    if art.fill != "": Layer { size: root.size; commands: art.fill; fill: !enabled || plain ? ink : art.own-colour ? art.colour : ink; }
+    if art.ink-stroke != "" && !art.ink-on-top: Layer { size: root.size; commands: art.ink-stroke; stroke: line-ink; line: root.size * art.line / 24; }
+    if art.accent-stroke != "": Layer { size: root.size; commands: art.accent-stroke; stroke: !root.enabled ? Theme.icon-disabled-accent : art.own-colour && !root.plain ? art.colour : second; line: root.size * art.line / 24; }
+    if art.ink-stroke != "" && art.ink-on-top: Layer { size: root.size; commands: art.ink-stroke; stroke: line-ink; line: root.size * art.line / 24; }
+    if art.accent-fill != "": Layer { size: root.size; commands: art.accent-fill; fill: second; }
+}
+
+// The small marks inside controls, on a 16 x 16 grid (design.py _glyphs).
+export enum GlyphKind { check, check-ink, dash, down, down-on, up, updown, right, left, close, float }
+export component Glyph inherits Rectangle {
+    in property <GlyphKind> kind;
+    in property <length> size: 16px;
+    in property <color> colour: kind == GlyphKind.check || kind == GlyphKind.dash || kind == GlyphKind.down-on ? Theme.on-accent
+        : kind == GlyphKind.check-ink ? Theme.text
+        : kind == GlyphKind.right || kind == GlyphKind.left ? Theme.text3 : Theme.text2;
+    width: size;
+    height: size;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    accessible-role: none;
+    line := Path {
+        x: -self.stroke-width / 2;
+        y: -self.stroke-width / 2;
+        width: root.size + self.stroke-width;
+        height: root.size + self.stroke-width;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fit: fill;
+        fill: transparent;
+        stroke: root.colour;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        stroke-width: root.size / 16 * (kind == GlyphKind.check || kind == GlyphKind.dash ? 1.9 : kind == GlyphKind.down-on ? 1.8
+            : kind == GlyphKind.check-ink ? 1.6 : kind == GlyphKind.updown ? 1.4 : kind == GlyphKind.close ? 1.3 : kind == GlyphKind.float ? 1.1 : 1.5);
+        commands: kind == GlyphKind.check ? "M4 8.3l2.6 2.6 5.4-5.8" : kind == GlyphKind.check-ink ? "M3.5 8.5l3 3 6-7"
+            : kind == GlyphKind.dash ? "M4.5 8h7" : kind == GlyphKind.up ? "M4.5 9.8l3.5-3.6 3.5 3.6"
+            : kind == GlyphKind.updown ? "M5 6.3l3-3 3 3M5 9.7l3 3 3-3" : kind == GlyphKind.right ? "M6.2 4.5l3.6 3.5-3.6 3.5"
+            : kind == GlyphKind.left ? "M9.8 4.5L6.2 8l3.6 3.5" : kind == GlyphKind.close ? "M5 5l6 6M11 5l-6 6"
+            : kind == GlyphKind.float ? "M5.5 3.5h5a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z"
+            : "M4.5 6.2l3.5 3.6 3.5-3.6";
+    }
+}
+
+// A result as a dot: tone "pass" | "fail" | "warn" | "idle"
+export component Dot inherits Rectangle {
+    in property <string> tone: "idle";
+    in property <length> size: 9px;
+    in property <color> colour: Theme.tone-mark(tone);
+    width: size;
+    height: size;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    Rectangle {
+        width: root.size;
+        height: root.size;
+        border-radius: root.size / 2;
+        background: root.colour;
+    }
+}

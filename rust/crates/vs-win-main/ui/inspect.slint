@@ -1,0 +1,562 @@
+// The operator's Inspect view: the board's sides, every side's picture with
+// what failed on it, the verdict with the one next step, and the shift.
+import { Theme, Icon, ScrollView } from "@vs/all.slint";
+import { Main, Board, T, SideRow, FaultRow, Mark, Zoom, Track } from "state.slint";
+import { Middle } from "parts.slint";
+
+component KeyCap inherits Rectangle {
+    in property <string> text;
+    in property <color> ink;
+    height: 20px;
+    border-radius: 5px;
+    HorizontalLayout { padding-left: 7px; padding-right: 7px; Text { text: root.text; color: root.ink; font-size: 12px; font-weight: 600; vertical-alignment: center; } }
+}
+
+// ------------------------------------------------------------ the sides
+component Spin inherits Rectangle {
+    property <angle> at: Theme.motion ? mod(animation-tick() / 1.1s, 1) * 360deg : 0deg;
+    Path {
+        viewbox-width: 100;
+        viewbox-height: 100;
+        fit: fill;
+        stroke: T.accentInk;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        MoveTo { x: 50 + 40 * sin(root.at); y: 50 - 40 * cos(root.at); }
+        ArcTo { x: 50 + 40 * sin(root.at + 270deg); y: 50 - 40 * cos(root.at + 270deg); radius-x: 40; radius-y: 40; sweep: true; large-arc: true; }
+    }
+}
+// A bar that fills in the time the last inspection took, never quite.
+component Slide inherits Rectangle {
+    in property <color> colour;
+    property <bool> on;
+    clip: true;
+    border-radius: self.height / 2;
+    init => { on = true; }
+    Rectangle {
+        width: parent.width;
+        x: root.on ? -self.width * 0.05 : -self.width;
+        border-radius: self.height / 2;
+        background: root.colour;
+        animate x { duration: max(600ms, Board.expected); easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+    }
+}
+
+component Side inherits Rectangle {
+    in property <SideRow> side;
+    in property <int> number;
+    in property <bool> small;
+    property <string> st: side.state;
+    property <color> mark: st == "pass" ? T.pass : st == "fail" ? T.fail : st == "now" ? T.accent : T.warn;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    clip: true;
+    background: st == "fail" ? T.failSoft : st == "now" ? T.nowSoft : st == "turn" ? T.turnSoft : T.s2;
+    border-color: st == "fail" ? T.failEdge : st == "now" ? T.accent : st == "turn" ? T.warn : T.line;
+    accessible-role: groupbox;
+    accessible-label: number + ". " + side.name + ": " + side.sub;
+    if root.st != "wait": Rectangle { x: 1px; y: Theme.r-card; width: Theme.strip; height: parent.height - 2 * Theme.r-card; border-radius: Theme.strip / 2; background: root.mark; }
+    HorizontalLayout {
+        padding-left: root.small ? 9px : 14px;
+        padding-right: root.small ? 8px : 14px;
+        spacing: 10px;
+        Middle {
+            Rectangle {
+                width: 26px;
+                height: 26px;
+                border-radius: 13px;
+                background: root.st == "wait" ? T.s3 : root.mark;
+                Text { text: root.number; font-size: 13px; font-weight: 700; color: root.st == "turn" ? T.onWarn : root.st == "now" ? T.onAccent : root.st == "wait" ? T.text2 : T.onState; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 1px;
+            Text { text: root.side.name; color: T.text; font-size: 14px; font-weight: 600; overflow: elide; min-width: 0px; }
+            if !root.small: Text { text: root.side.sub; color: T.muted; font-size: 12px; overflow: elide; min-width: 0px; }
+        }
+        if root.st != "wait": Middle {
+            Rectangle {
+                width: 19px;
+                height: 19px;
+                if root.st == "now": Spin { }
+                if root.st != "now": Icon { size: 19px; plain: true; name: root.st == "pass" ? "check_circle_fill" : root.st == "fail" ? "x_circle_fill" : "arrows_clockwise"; colour: root.st == "pass" ? T.passInk : root.st == "fail" ? T.failInk : T.warnInk; }
+            }
+        }
+    }
+    if root.st == "now": Rectangle { y: parent.height - 3px; height: 3px; Slide { colour: T.accent; } }
+}
+component Sides inherits Rectangle {
+    in property <bool> small;
+    background: T.s1;
+    code := Rectangle {
+        x: 0px;
+        width: root.small ? 190px : 250px;
+        VerticalLayout {
+            padding-left: root.small ? 14px : 20px;
+            padding-right: 10px;
+            alignment: center;
+            spacing: 2px;
+            Text { text: Board.code != "" ? "Board" : Board.scanning ? "No board yet" : "Boards are not scanned"; color: T.muted; font-size: 12px; }
+            if Board.code != "": Text { text: Board.code; color: T.text; font-size: root.small ? 15px : 17px; font-weight: 600; overflow: elide; }
+        }
+        Rectangle { x: parent.width - 1px; width: 1px; background: T.line; }
+    }
+    row := Rectangle {
+        property <Track> track: Board.track(Board.sides.length, self.width / 1px, Board.active, scrolled / 1px);
+        property <length> scrolled;
+        property <length> most: max(0px, Board.sides.length * (track.one + 8px) - 8px - self.width);
+        changed track => { self.scrolled = self.track.shift; }
+        x: code.width + 12px;
+        y: root.small ? 8px : 10px;
+        width: root.width - code.width - 24px;
+        height: root.height - 2 * self.y;
+        clip: true;
+        for s[i] in Board.sides: Side {
+            x: i * (row.track.one + 8px) - row.scrolled;
+            width: row.track.one;
+            side: s;
+            number: i + 1;
+            small: root.small || row.track.one < 150px;
+        }
+        if Board.sides.length > 12: TouchArea { scroll-event(e) => { row.scrolled = (row.scrolled - e.delta-x - e.delta-y).clamp(0px, row.most); accept } }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: T.line; }
+}
+
+// ------------------------------------------------------------ a side's picture
+component Fault inherits Rectangle {
+    in property <Mark> mark;
+    in property <bool> focused;
+    border-radius: 3px;
+    border-width: 2px;
+    border-color: Board.ng-colour;
+    Rectangle { x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px; border-radius: 5px; border-width: 3px; border-color: Board.ng-colour.with-alpha(0.28); }
+    // never wider than its box, or the tags of boxes side by side cover each
+    // other; too narrow for words: none, until it is jumped to
+    if root.focused || root.width + 4px >= 66px: Rectangle {
+        property <length> full: name.preferred-width + (root.mark.value != "" ? value.preferred-width + 6px : 0px) + 14px;
+        x: -2px;
+        y: root.y >= 24px ? -24px : 2px;
+        width: root.focused ? full : min(full, root.width + 4px);
+        height: 22px;
+        border-radius: 4px;
+        background: Board.ng-colour;
+        clip: true;
+        name := Text { x: 7px; width: min(self.preferred-width, parent.width - 14px); text: root.mark.name; color: T.onState; font-size: 12px; font-weight: 600; overflow: elide; }
+        value := Text { x: name.x + name.width + 6px; width: max(0px, min(self.preferred-width, parent.width - 20px - name.width)); visible: root.mark.value != "" && self.width > 24px; text: root.mark.value; color: T.onStateSoft; font-size: 12px; overflow: elide; }
+    }
+}
+component Good inherits Rectangle {
+    in property <Mark> mark;
+    in property <int> place;
+    out property <length> tag-width: max(ok.preferred-width + 12px, min(ok.preferred-width + name.preferred-width + 20px, root.width + 4px));
+    border-radius: 3px;
+    border-width: 2px;
+    border-color: Board.ok-colour;
+    Rectangle {
+        x: -2px;
+        y: root.place == 1 ? 2px : -22px;
+        visible: root.place != 2;
+        width: root.tag-width;
+        height: 20px;
+        border-radius: 4px;
+        background: Board.ok-colour;
+        clip: true;
+        ok := Text { x: 6px; text: "OK"; color: T.onState; font-size: 11px; font-weight: 700; }
+        name := Text { x: ok.x + ok.width + 6px; width: max(0px, min(self.preferred-width, parent.width - ok.width - 18px)); visible: self.width > 20px; text: root.mark.name; color: T.onStateSoft; font-size: 11px; overflow: elide; }
+    }
+}
+
+component Dashes inherits Rectangle {
+    property <length> step: 18px;
+    for i in floor(root.width / step): Rectangle { x: i * root.step; y: 0px; width: 10px; height: 2px; background: T.warnInk; }
+    for i in floor(root.width / step): Rectangle { x: i * root.step; y: root.height - 2px; width: 10px; height: 2px; background: T.warnInk; }
+    for i in floor(root.height / step): Rectangle { x: 0px; y: i * root.step; width: 2px; height: 10px; background: T.warnInk; }
+    for i in floor(root.height / step): Rectangle { x: root.width - 2px; y: i * root.step; width: 2px; height: 10px; background: T.warnInk; }
+}
+component Stage inherits Rectangle {
+    in property <SideRow> side;
+    in property <int> index;
+    property <bool> active: index == Board.active;
+    property <bool> judged: side.state == "pass" || side.state == "fail";
+    property <bool> has-picture: side.pic-w > 0;
+    property <Zoom> zoom: Board.zoom(index, Board.focus, view.width / 1px, view.height / 1px);
+    background: T.stage;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: (index + 1) + ". " + side.name + ": " + state.text;
+    view := Rectangle {
+        y: head.height;
+        height: parent.height - head.height;
+        clip: true;
+        // the whole picture in the middle of the view, then the zoom on a fault
+        property <float> fit: root.has-picture ? min(self.width / 1px / root.side.pic-w, self.height / 1px / root.side.pic-h) : 0;
+        property <float> s: root.zoom.s;
+        property <length> zx: root.zoom.x * 1px;
+        property <length> zy: root.zoom.y * 1px;
+        property <float> k: fit * s;
+        property <length> at-x: (self.width - root.side.pic-w * fit * 1px) / 2 * s + zx;
+        property <length> at-y: (self.height - root.side.pic-h * fit * 1px) / 2 * s + zy;
+        animate s, zx, zy { duration: Theme.motion ? 250ms : 0ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+        if root.has-picture: Image {
+            x: view.at-x;
+            y: view.at-y;
+            width: root.side.pic-w * view.k * 1px;
+            height: root.side.pic-h * view.k * 1px;
+            source: Board.picture(root.index, root.side.change, view.width / 1phx, view.height / 1phx, root.zoom.s);
+            image-fit: fill;
+            opacity: root.side.reference ? 0.72 : 1;
+        }
+        // the outline to line the board up with
+        if root.active && root.side.reference && root.has-picture: Dashes {
+            x: view.at-x + root.side.pic-w * view.k * 0.04px;
+            y: view.at-y + root.side.pic-h * view.k * 0.04px;
+            width: root.side.pic-w * view.k * 0.92px;
+            height: root.side.pic-h * view.k * 0.92px;
+        }
+        for g[i] in root.judged && !root.side.reference ? root.side.goods : []: good := Good {
+            x: view.at-x + g.x * view.k * 1px;
+            y: view.at-y + g.y * view.k * 1px;
+            width: max(10px, g.w * view.k * 1px);
+            height: max(10px, g.h * view.k * 1px);
+            mark: g;
+            place: root.side.places[i];
+            property <length> moved: self.x + self.y * 3 + self.tag-width * 7 + self.width * 11;
+            function tell() { Board.tag(root.index, i, self.x, self.y, self.tag-width, 20px); }
+            changed moved => { self.tell(); }
+            init => { self.tell(); }
+        }
+        for f in root.side.state == "fail" && !root.side.reference ? root.side.faults : []: Fault {
+            x: view.at-x + f.x * view.k * 1px;
+            y: view.at-y + f.y * view.k * 1px;
+            width: max(10px, f.w * view.k * 1px);
+            height: max(10px, f.h * view.k * 1px);
+            mark: f;
+            focused: Board.focus == f.index;
+        }
+        // light passing over it while it is inspected
+        if root.active && Board.state == "inspecting" && Theme.motion: Rectangle {
+            x: mod(animation-tick() / 1.4s, 1) * (view.width + 180px) - 180px;
+            width: 180px;
+            background: @linear-gradient(90deg, T.sweep0 0%, T.sweep1 85%, T.sweep2 100%);
+        }
+        if root.active && Board.state == "turn" && view.width >= 260px && view.height >= 130px: Rectangle {
+            y: parent.height - self.height - 22px;
+            width: hint.preferred-width;
+            height: 44px;
+            border-radius: Theme.r-card;
+            border-width: 1px;
+            border-color: T.line2;
+            background: T.veil;
+            hint := HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 10px;
+                Middle { Icon { name: "arrows_clockwise"; size: 20px; colour: T.warnInk; plain: true; } }
+                Text { text: "Line up with the outline."; color: T.text; font-size: 14px; vertical-alignment: center; }
+            }
+        }
+        if Board.state == "reject" && root.side.state == "fail" && root.side.faults.length > 0 && view.width > 165px: jump := Rectangle {
+            property <bool> on: root.zoom.s != 1;
+            x: parent.width - self.width - 14px;
+            y: parent.height - self.height - 14px;
+            width: jump-row.preferred-width;
+            height: 30px;
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: T.line2;
+            background: T.veilSoft;
+            accessible-role: button;
+            accessible-label: jump-text.text;
+            accessible-action-default => { jump-area.clicked(); }
+            jump-row := HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 9px;
+                spacing: 6px;
+                Middle { Icon { name: "crosshair"; size: 15px; colour: T.text2; plain: true; } }
+                jump-text := Text { text: jump.on ? "Whole picture" : "Jump to fault"; color: T.text2; font-size: 13px; vertical-alignment: center; }
+            }
+            jump-area := TouchArea { mouse-cursor: pointer; clicked => { Board.jump(jump.on ? -1 : root.side.faults[0].index); } }
+        }
+    }
+    head := Rectangle {
+        y: 0px;
+        height: Board.head(root.width / 1px, root.height / 1px) * 1px;
+        background: root.active ? T.busyBg : T.s1;
+        clip: true;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 6px;
+            Text { text: (root.index + 1) + ". " + root.side.name; color: T.text; font-size: 14px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+            state := Text {
+                text: root.side.state == "pass" ? "PASS" : root.side.state == "fail" ? "FAIL" : root.side.state == "now" ? "Inspecting" : !root.has-picture ? "No picture" : root.side.state == "turn" ? "Place board" : "Reference";
+                color: root.side.state == "pass" ? T.passInk : root.side.state == "fail" ? T.failInk : root.side.state == "turn" ? T.warnInk : T.text2;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle { y: parent.height - 1px; height: 1px; background: T.line; }
+    }
+    if root.judged && !root.side.reference: Rectangle { border-width: 3px; border-color: root.side.state == "pass" ? Board.ok-colour : Board.ng-colour; }
+}
+// ------------------------------------------------------------ the verdict and the next step
+component NextButton inherits Rectangle {
+    in property <bool> small;
+    in property <string> icon;
+    property <color> ink: Board.can-press ? T.onAccent : T.muted;
+    height: small ? 50px : 58px;
+    vertical-stretch: 0;
+    border-radius: Theme.r-control;
+    background: !Board.can-press ? T.s3 : area.pressed ? T.accent.darker(15%) : area.has-hover ? T.accent.brighter(8%) : T.accent;
+    accessible-role: button;
+    accessible-label: Board.button;
+    accessible-enabled: Board.can-press;
+    accessible-action-default => { if Board.can-press { Main.act("next"); } }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 10px;
+        Middle { Icon { name: root.icon; size: root.small ? 19px : 22px; colour: root.ink; plain: true; } }
+        Text { text: Board.button; color: root.ink; font-size: root.small ? 16px : 18px; font-weight: 700; vertical-alignment: center; }
+        if Board.key != "" && Board.can-press: Middle { KeyCap { text: Board.key; ink: T.onAccent; background: T.keyBg; } }
+    }
+    area := TouchArea { enabled: Board.can-press; mouse-cursor: pointer; clicked => { Main.act("next"); } }
+}
+component SecondButton inherits Rectangle {
+    in property <string> text;
+    in property <string> key;
+    in property <string> icon;
+    callback clicked();
+    height: 40px;
+    border-radius: Theme.r-control;
+    border-width: 1px;
+    border-color: T.line2;
+    background: area.pressed ? T.s3 : area.has-hover ? T.s2 : transparent;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        Middle { Icon { name: root.icon; colour: T.text2; plain: true; } }
+        Text { text: root.text; color: T.text2; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+        Middle { KeyCap { text: root.key; ink: T.muted; background: T.s3; } }
+    }
+    area := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+component Failure inherits Rectangle {
+    in property <FaultRow> fault;
+    in property <int> index;
+    in property <bool> small;
+    height: max((small ? 66px : 88px) + 20px, info.preferred-height + 24px);
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: T.line;
+    background: area.has-hover ? T.s3 : T.s2;
+    accessible-role: button;
+    accessible-label: fault.name + ", " + fault.side + ": " + fault.value + " " + fault.limit;
+    accessible-action-default => { Board.jump(root.index); }
+    frame := Rectangle {
+        x: 10px;
+        width: root.small ? 96px : 132px;
+        height: root.small ? 66px : 88px;
+        border-radius: 6px;
+        border-width: 2px;
+        border-color: Board.ng-colour;
+        background: T.stage;
+        Image { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; image-fit: cover; source: Board.crop(root.index, root.fault.change, self.width / 1phx, self.height / 1phx); }
+    }
+    info := VerticalLayout {
+        x: frame.x + frame.width + 14px;
+        y: (parent.height - self.preferred-height) / 2;
+        width: root.width - self.x - 14px;
+        height: self.preferred-height;
+        spacing: 3px;
+        Text { text: root.fault.name; color: T.text; font-size: 15px; font-weight: 600; overflow: elide; }
+        Text { text: root.fault.side; color: T.muted; font-size: 13px; overflow: elide; }
+        Rectangle { height: 1px; }
+        Rectangle {
+            height: min(value.preferred-height, 40px);
+            value := Text { width: parent.width; height: parent.height; text: root.fault.value; color: T.failInk; font-size: 16px; font-weight: 700; wrap: word-wrap; overflow: elide; }
+        }
+        if root.fault.limit != "": Text { text: root.fault.limit; color: T.muted; font-size: 13px; overflow: elide; }
+        if root.fault.limit != "": Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: T.s3;
+            Rectangle { x: 0px; width: parent.width * max(0.02, root.fault.margin); border-radius: 2px; background: T.fail; }
+        }
+    }
+    area := TouchArea { mouse-cursor: pointer; clicked => { Board.jump(root.index); } }
+}
+
+component Decision inherits Rectangle {
+    in property <bool> small;
+    property <string> st: Board.state;
+    property <bool> solid: st == "accept" || st == "reject";
+    property <bool> turn: st == "turn" || st == "error";
+    property <length> pad: small ? 20px : 26px;
+    background: T.s1;
+    VerticalLayout {
+        padding-left: 1px;
+        verdict := Rectangle {
+            vertical-stretch: 0;
+            background: st == "accept" ? T.passBg : st == "reject" ? T.failBg : st == "inspecting" ? T.busyBg : turn ? T.turnBg : T.s2;
+            VerticalLayout {
+                padding-left: root.pad;
+                padding-right: root.pad;
+                padding-top: root.small ? 16px : 22px;
+                padding-bottom: root.small ? 16px : 20px;
+                spacing: 8px;
+                if !root.solid && root.st != "ready": Text {
+                    text: root.st == "inspecting" ? "Inspecting side " + (Board.active + 1) + " of " + Board.sides.length : root.st == "error" ? "Not inspected" : "Side " + (Board.active + 1) + " of " + Board.sides.length;
+                    color: root.st == "inspecting" ? T.busyInk : T.turnInk;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    space := Rectangle {
+                        property <length> size: root.solid ? (root.small ? 48px : 68px) : root.small ? 40px : 52px;
+                        horizontal-stretch: 1;
+                        height: size * 1.21;
+                        // never cut off: a long one shrinks to the column
+                        probe := Text { visible: false; text: Board.title; font-weight: 700; font-size: space.size; }
+                        Text {
+                            x: 0px;
+                            text: Board.title;
+                            font-size: max(root.small ? 24px : 30px, space.size * min(1, space.width / max(1px, probe.preferred-width)));
+                            font-weight: 700;
+                            letter-spacing: root.solid ? 1px : 0px;
+                            color: st == "accept" ? T.passInk : st == "reject" ? T.failInk : st == "inspecting" ? T.busyText : turn ? T.warnInk : T.text;
+                            accessible-label: Board.title;
+                        }
+                    }
+                    if root.solid && Board.meta != "": Text { text: Board.meta; color: T.text2; font-size: 13px; horizontal-alignment: right; vertical-alignment: top; horizontal-stretch: 0; }
+                }
+                Text { text: Board.subtitle; wrap: word-wrap; font-size: 15px; color: st == "inspecting" ? T.busyText : turn ? T.turnText : T.text2; }
+                if root.st == "inspecting": Rectangle { height: 6px; border-radius: 3px; background: T.track; Slide { colour: T.accentInk; } }
+            }
+            if root.st != "ready": Rectangle { x: 0px; width: Theme.strip; background: st == "accept" ? T.pass : st == "reject" ? T.fail : st == "inspecting" ? T.accent : T.warn; }
+            if !root.solid: Rectangle { y: parent.height - 1px; height: 1px; background: root.st == "inspecting" ? T.busyLine : root.turn ? T.turnLine : T.line; }
+        }
+        VerticalLayout {
+            vertical-stretch: 0;
+            padding: root.pad;
+            padding-top: root.small ? 14px : 18px;
+            padding-bottom: root.small ? 14px : 18px;
+            spacing: 10px;
+            if Board.next != "": Text { text: Board.next; color: T.text; font-size: 15px; wrap: word-wrap; }
+            NextButton { small: root.small; icon: root.st == "inspecting" ? "hourglass_medium" : Board.key == "F6" ? "barcode" : root.turn ? "camera" : "play"; }
+            if Board.can-undo || Board.can-cancel: HorizontalLayout {
+                spacing: 8px;
+                property <length> one: Board.can-undo && Board.can-cancel ? (root.width - 2 * root.pad - 9px) / 2 : root.width - 2 * root.pad - 1px;
+                if Board.can-undo: SecondButton { width: parent.one; icon: "arrow_counter_clockwise"; text: "Undo"; key: "Ctrl+Z"; clicked => { Main.act("undo-board"); } }
+                if Board.can-cancel: SecondButton { width: parent.one; icon: "close"; text: "Cancel board"; key: "Esc"; clicked => { Main.act("cancel-board"); } }
+            }
+        }
+        Rectangle { height: 1px; vertical-stretch: 0; background: T.line; }
+        found := Rectangle {
+            vertical-stretch: 1;
+            min-height: 0px;
+            clip: true;
+            if root.st == "reject": VerticalLayout {
+                padding-left: root.pad;
+                padding-right: root.pad - 8px;
+                padding-top: 14px;
+                spacing: 10px;
+                HorizontalLayout {
+                    padding-right: 8px;
+                    Text { text: "Failed checks"; color: T.text2; font-size: 14px; font-weight: 600; horizontal-stretch: 1; }
+                    Text { text: "Worst first"; color: T.muted; font-size: 13px; }
+                }
+                list := ScrollView {
+                    vertical-stretch: 1;
+                    content-height: rows.preferred-height;
+                    content-width: self.width;
+                    rows := VerticalLayout {
+                        x: 0px;
+                        y: 0px;                                  // one card stands at the top too
+                        width: list.width - 8px;
+                        height: self.preferred-height;
+                        spacing: 10px;
+                        padding-bottom: 10px;
+                        for f[i] in Board.faults: Failure { fault: f; index: i; small: root.small; }
+                    }
+                }
+            }
+        }
+    }
+    Rectangle { x: 0px; width: 1px; background: T.line; }
+}
+
+// ------------------------------------------------------------ the shift
+component Figure inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> value;
+    in property <color> ink: T.text;
+    spacing: 6px;
+    Text { text: root.name; color: T.text2; font-size: 13px; vertical-alignment: center; }
+    Text { text: root.value; color: root.ink; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+}
+component Shift inherits Rectangle {
+    in property <bool> names;
+    background: T.dark ? T.bg : T.s1;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 22px;
+        Figure { name: "OK"; value: Board.ok; }
+        Figure { name: "NG"; value: Board.ng; ink: Board.ng != "0" ? T.failInk : T.text; }
+        Figure { name: "Yield"; value: Board.yield; }
+        Figure { name: "Avg cycle"; value: Board.average; }
+        if Board.last.length > 0: HorizontalLayout {
+            spacing: 8px;
+            Text { text: "Last " + Board.last.length; color: T.text2; font-size: 13px; vertical-alignment: center; }
+            Middle { HorizontalLayout { spacing: 2px; for good in Board.last: Rectangle { width: 5px; height: 16px; border-radius: 1.5px; background: good ? T.pass : T.fail; } } }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        HorizontalLayout {
+            spacing: root.names ? 14px : 8px;
+            for d in Main.devices: HorizontalLayout {
+                spacing: 6px;
+                Middle { Rectangle { width: root.names ? 7px : 8px; height: self.width; border-radius: self.width / 2; background: d.dot == "pass" ? T.pass : d.dot == "fail" ? T.fail : T.muted; } }
+                if root.names: Text { text: d.label; color: T.text2; font-size: 13px; vertical-alignment: center; }
+            }
+        }
+    }
+    Rectangle { y: 0px; height: 1px; background: T.line; }
+}
+
+export component InspectPage inherits Rectangle {
+    property <bool> small: root.width < 1600px;
+    background: T.bg;
+    min-width: 640px;
+    min-height: 240px;
+    clip: true;
+    top := Sides { y: 0px; height: root.small ? 58px : 68px; small: root.small; }
+    grid := Rectangle {
+        property <int> n: Board.sides.length;
+        property <int> columns: Board.columns(n, self.width / 1px, self.height / 1px);
+        property <int> rows: max(1, ceil(n / columns));
+        property <length> w: (self.width + 3px) / columns - 3px;
+        property <length> h: (self.height + 3px) / rows - 3px;
+        x: 0px;
+        y: top.height;
+        width: root.width - column.width;
+        height: root.height - top.height - shift.height;
+        for s[i] in Board.sides: Stage {
+            side: s;
+            index: i;
+            x: mod(i, grid.columns) * (grid.w + 3px);
+            y: floor(i / grid.columns) * (grid.h + 3px);
+            width: max(1px, grid.w);
+            height: max(1px, grid.h);
+        }
+    }
+    column := Decision { x: root.width - self.width; y: top.height; width: root.small ? 380px : 500px; height: grid.height; small: root.small; }
+    shift := Shift { y: root.height - self.height; height: root.small ? 34px : 40px; names: root.width >= 1500px; }
+}

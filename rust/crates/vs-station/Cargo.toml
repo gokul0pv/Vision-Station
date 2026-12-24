@@ -1,0 +1,25 @@
+[package]
+name = "vs-station"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The running application without windows: jobs, picture sources, runs, boards, settings"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+getrandom = "0.3"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+regex = "1"
+sha2 = "0.10"
+vs-cv = { path = "../vs-cv" }
+vs-core = { path = "../vs-core" }
+vs-store = { path = "../vs-store" }
+vs-engine = { path = "../vs-engine" }
+vs-os = { path = "../vs-os" }
+vs-line = { path = "../vs-line" }
+vs-camera = { path = "../vs-camera" }
+vs-light = { path = "../vs-light" }
+vs-package = { path = "../vs-package" }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

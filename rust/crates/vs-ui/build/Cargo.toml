@@ -1,0 +1,12 @@
+[package]
+name = "vs-ui-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compiles a window crate's Slint files with the shared look (@vs)"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+slint-build = "=1.19.1"

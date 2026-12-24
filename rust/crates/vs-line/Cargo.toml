@@ -1,0 +1,11 @@
+[package]
+name = "vs-line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vision Station's connection to a PLC or robot controller: text lines over TCP"
+
+[dependencies]
+vs-core = { path = "../vs-core" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+socket2 = { version = "0.6", features = ["all"] }

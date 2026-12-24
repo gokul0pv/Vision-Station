@@ -1,0 +1,34 @@
+// Icon, version and manifest of the programs; compiled by build.bat, which
+// writes version.h. Paths are from the project folder.
+#include <winver.h>
+#include "version.h"
+
+1 ICON "crates\\vs-ui\\assets\\icon\\vision_station.ico"
+1 24 "packaging\\VisionStation.manifest"
+
+1 VERSIONINFO
+FILEVERSION VER_NUMBERS
+PRODUCTVERSION VER_NUMBERS
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Gokul PV"
+      VALUE "FileDescription", "Vision Station - machine-vision inspection"
+      VALUE "FileVersion", VER_TEXT
+      VALUE "LegalCopyright", "(c) 2026 Gokul PV - MIT licence"
+      VALUE "ProductName", "Vision Station"
+      VALUE "ProductVersion", VER_TEXT
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

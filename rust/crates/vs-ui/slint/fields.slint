@@ -1,0 +1,518 @@
+// Text, password, search, number fields, several lines, the drop-down list.
+import { Theme } from "theme.slint";
+import { Icon, Glyph, GlyphKind } from "icons.slint";
+import { Press, Tip } from "press.slint";
+import { ListView, ScrollView as ScrollArea } from "scroll.slint";
+
+// The filled box every field sits in.
+component FieldBox inherits Rectangle {
+    in property <bool> focused;
+    in property <bool> hovered;
+    in property <bool> enabled: true;
+    in property <bool> invalid;
+    in property <bool> bare;                 // on a floating bar: no fill at rest
+    border-radius: Theme.r-control;
+    border-width: 1px;
+    border-color: invalid ? Theme.critical-text : focused ? Theme.accent : !enabled ? Theme.stroke
+        : Theme.glass ? Theme.stroke : transparent;
+    background: !enabled ? Theme.control-disabled : focused ? Theme.layer : hovered ? Theme.control-hover : bare ? transparent : Theme.control;
+}
+
+// edited(text) on every key, accepted(text) on Enter, finished(text) on Enter
+// or when the field is left (Qt's editingFinished).
+export component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <string> icon;               // at the left: search_box
+    in property <string> suffix;
+    in property <bool> password;
+    in property <bool> mono;
+    in property <bool> read-only;
+    in property <bool> enabled: true;
+    in property <bool> invalid;
+    in property <bool> clearable;            // a small x once there is text
+    in property <string> tip;
+    in property <string> label;              // for screen readers and tests
+    in property <TextHorizontalAlignment> align: left;
+    in property <length> font-size: Theme.t-body;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(text: string);
+    callback accepted(text: string);
+    callback finished(text: string);
+    callback key-pressed(e: KeyEvent) -> EventResult;
+    public function focus-it() { input.focus(); }
+    public function select-all() { input.select-all(); }
+    property <bool> shown;
+    property <string> before;
+    min-width: 60px;
+    preferred-width: 160px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    height: max(Theme.control-h, font-size * 1.21 + 14px);
+    forward-focus: input;
+    FieldBox { focused: input.has-focus; hovered: area.has-hover; enabled: root.enabled; invalid: root.invalid; }
+    // around the input, which would keep the pointer to itself beside it
+    area := TouchArea { mouse-cursor: root.enabled ? MouseCursor.text : MouseCursor.default; clicked => { if root.enabled { input.focus(); } } HorizontalLayout {
+        padding-left: 13px;
+        padding-right: root.password || root.clearable ? 4px : 10px;
+        spacing: 6px;
+        if root.icon != "": VerticalLayout { alignment: center; Icon { name: root.icon; enabled: root.enabled; } }
+        Rectangle {
+            clip: true;
+            horizontal-stretch: 1;
+            if root.text == "" && root.placeholder != "": Text {
+                x: 2px;
+                width: parent.width - 2px;
+                height: parent.height;
+                text: root.placeholder;
+                color: root.enabled ? Theme.text3 : Theme.text-disabled;
+                font-size: root.font-size;
+                vertical-alignment: center;
+                horizontal-alignment: root.align;
+                overflow: elide;
+            }
+            input := TextInput {
+                x: 1px + min(0px, max(parent.width - 3px - max(self.preferred-width, parent.width - 3px), parent.width - 6px - self.cursor));
+                property <length> cursor;
+                width: max(self.preferred-width, parent.width - 3px);
+                height: parent.height;
+                text <=> root.text;
+                single-line: true;
+                vertical-alignment: center;
+                horizontal-alignment: root.align;
+                input-type: root.password && !root.shown ? InputType.password : InputType.text;
+                read-only: root.read-only;
+                enabled: root.enabled;
+                font-size: root.font-size;
+                font-family: root.mono ? Theme.mono : Theme.font;
+                color: root.enabled ? Theme.text : Theme.text-disabled;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                accessible-label: root.label != "" ? root.label : root.placeholder;
+                accessible-placeholder-text: root.placeholder;
+                cursor-position-changed(p) => { self.cursor = p.x; }
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); root.before = self.text; root.finished(self.text); }
+                key-pressed(e) => { root.key-pressed(e) }
+                changed has-focus => {
+                    if self.has-focus { root.before = self.text; }
+                    else if root.before != self.text { root.before = self.text; root.finished(self.text); }
+                }
+            }
+        }
+        if root.suffix != "": Text { text: root.suffix; color: root.enabled ? Theme.text2 : Theme.text-disabled; vertical-alignment: center; }
+        if root.clearable && root.text != "" && root.enabled: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: x.hovered ? Theme.subtle-hover : transparent;
+                Glyph { kind: GlyphKind.close; size: 12px; }
+                x := Press { focus-on-click: false; focus-on-tab-navigation: false; clicked => { root.text = ""; root.edited(""); input.focus(); } }
+            }
+        }
+        if root.password: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: show.min-width + 12px;
+                height: 22px;
+                border-radius: Theme.r-control;
+                background: eye.hovered ? Theme.subtle-hover : transparent;
+                show := Text { text: root.shown ? "Hide" : "Show"; color: Theme.accent-text; font-size: Theme.t-small; }
+                eye := Press { focus-on-click: false; focus-on-tab-navigation: false; enabled: root.enabled; clicked => { root.shown = !root.shown; } }
+            }
+        }
+    } }
+    if root.tip != "": Tip { text: root.tip; }
+}
+
+export component PasswordField inherits TextField { password: true; }
+export component SearchField inherits TextField { icon: "find_picture"; clearable: true; placeholder: "Search"; }
+
+// A text of several lines.
+export component TextArea inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> mono;
+    in property <bool> read-only;
+    in property <bool> enabled: true;
+    in property <bool> wraps: true;
+    in property <string> tip;
+    in property <string> label;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(text: string);
+    callback finished(text: string);
+    public function focus-it() { input.focus(); }
+    public function to-end() { flick.content-y = min(0px, flick.height - flick.content-height); }
+    property <string> before;
+    min-width: 100px;
+    min-height: 60px;
+    preferred-width: 240px;
+    preferred-height: 90px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    forward-focus: input;
+    FieldBox { focused: input.has-focus; hovered: false; enabled: root.enabled; }
+    if root.text == "" && root.placeholder != "": Text {
+        x: 9px;
+        y: 7px;
+        width: parent.width - 18px;
+        text: root.placeholder;
+        color: Theme.text3;
+        wrap: word-wrap;
+    }
+    flick := ScrollArea {
+        x: 7px;
+        y: 7px;
+        width: parent.width - 10px;
+        height: parent.height - 14px;
+        content-width: root.wraps ? self.width - 8px : max(self.width - 8px, input.preferred-width);
+        content-height: max(self.height, input.preferred-height);
+        input := TextInput {
+            width: parent.content-width;
+            height: parent.content-height;
+            text <=> root.text;
+            single-line: false;
+            wrap: root.wraps ? word-wrap : no-wrap;
+            read-only: root.read-only;
+            enabled: root.enabled;
+            font-size: Theme.t-body;
+            font-family: root.mono ? Theme.mono : Theme.font;
+            color: root.enabled ? Theme.text : Theme.text-disabled;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.on-accent;
+            accessible-label: root.label;
+            cursor-position-changed(p) => {
+                if p.y + flick.content-y < 0px { flick.content-y = -p.y; }
+                else if p.y + 18px + flick.content-y > flick.height { flick.content-y = flick.height - p.y - 18px; }
+            }
+            edited => { root.edited(self.text); }
+            changed has-focus => {
+                if self.has-focus { root.before = self.text; }
+                else if root.before != self.text { root.before = self.text; root.finished(self.text); }
+            }
+        }
+    }
+    if root.tip != "": Tip { text: root.tip; }
+}
+
+// Whole numbers (decimals: 0) and decimal ones. Up and down keys, the two
+// arrows and typing change it; the wheel only once it has been clicked into.
+// edited(value) as soon as the typed text is a number in range or on a step,
+// finished(value) on Enter or when it is left.
+export component NumberField inherits Rectangle {
+    in-out property <float> value;
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in property <int> decimals: 0;
+    in property <string> unit;               // " ms", with its space as in Python's setSuffix
+    in property <string> prefix;
+    in property <string> special;            // shown instead of the minimum: "off", "auto"
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    in property <bool> arrows: true;
+    in property <bool> bare;                 // on a bar over the picture
+    in property <string> tip;
+    in property <string> label;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(value: float);
+    callback finished(value: float);
+    callback accepted();                     // Enter, after finished: a dialog's own button
+    public function focus-it() { input.focus(); }
+
+    property <float> before;
+    property <float> wanted;
+    // the special word stands alone, as in Qt
+    property <bool> is-special: special != "" && value <= minimum;
+    property <string> unit-now: is-special ? "" : unit;
+    property <string> prefix-now: is-special ? "" : prefix;
+    property <string> as-text: special != "" && value <= minimum ? special : value.to-fixed(decimals);
+    pure function round(v: float) -> float { v.to-fixed(decimals).to-float() }
+    function put(v: float) {
+        wanted = round(v.clamp(minimum, maximum));
+        if wanted != value { value = wanted; edited(value); }
+    }
+    // a step from a number that is none yet (empty, still too small) only brings the old one back
+    pure function stands(t: string) -> bool { t == as-text || (t.is-float() && t.to-float() >= minimum && t.to-float() <= maximum) }
+    function by(d: float) {
+        if (d > 0 && value >= maximum) || (d < 0 && value <= minimum) { return; }
+        if stands(input.text) { put(value + d * step); }
+        show();
+        input.select-all();
+    }
+    function show() { input.text = as-text; good = as-text; }
+    function done() {
+        show();
+        if before != value { before = value; finished(value); }
+    }
+    changed as-text => { if !input.has-focus { show(); } }
+    init => { show(); before = value; }
+
+    min-width: 62px;
+    preferred-width: 110px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: bare ? 26px : 33px;              // 3 more than a text field, as Qt has it
+    forward-focus: input;
+    FieldBox { focused: input.has-focus; hovered: area.has-hover; enabled: root.enabled; bare: root.bare; }
+    area := TouchArea {
+        mouse-cursor: root.enabled ? MouseCursor.text : MouseCursor.default;
+        clicked => { if root.enabled { input.focus(); } }
+        scroll-event(e) => {
+            if !input.has-focus || root.read-only || e.delta-y == 0 { return reject; }
+            root.by(e.delta-y > 0 ? 1 : -1);
+            accept
+        }
+    HorizontalLayout {
+        x: 0px;
+        width: root.width;
+        height: root.height;
+        padding-left: root.bare ? 5px : 20px;
+        padding-right: root.arrows ? 2px : 6px;
+        spacing: 0px;
+        if root.prefix-now != "": Text { text: root.prefix-now; color: root.enabled ? Theme.text : Theme.text-disabled; vertical-alignment: center; }
+        Rectangle {
+            clip: true;
+            horizontal-stretch: root.unit-now == "" ? 1 : 0;
+            min-width: root.unit-now == "" ? 20px : self.max-width;
+            max-width: root.unit-now == "" ? 10000px : min(input.preferred-width + 1px, root.width - 40px);
+            input := TextInput {
+                x: 1px;
+                width: parent.width - 1px;
+                height: parent.height;
+                single-line: true;
+                vertical-alignment: center;
+                read-only: root.read-only;
+                enabled: root.enabled;
+                font-size: Theme.t-body;
+                font-family: Theme.font;
+                color: root.enabled ? Theme.text : Theme.text-disabled;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                accessible-role: spinbox;
+                accessible-label: root.label;
+                accessible-value: root.as-text;
+                accessible-action-set-value(v) => { if v.is-float() { root.put(v.to-float()); root.done(); } }
+                accessible-action-increment => { root.by(1); root.done(); }
+                accessible-action-decrement => { root.by(-1); root.done(); }
+                input-type: decimal;
+                edited => { root.typed(self.text); }
+                accepted => { root.leave-text(); self.select-all(); root.accepted(); }
+                key-pressed(e) => {
+                    root.from = self.anchor-position-byte-offset;
+                    root.till = self.cursor-position-byte-offset;
+                    if root.read-only { return reject; }
+                    if (e.text == "." && root.decimals == 0) || (e.text == "-" && (root.decimals == 0 ? root.minimum >= 0 : root.minimum > 0)) { return accept; }
+                    if e.text == Key.UpArrow { root.by(1); return accept; }
+                    if e.text == Key.DownArrow { root.by(-1); return accept; }
+                    if e.text == Key.PageUp { root.by(10); return accept; }
+                    if e.text == Key.PageDown { root.by(-10); return accept; }
+                    if e.text == Key.Escape { root.show(); self.select-all(); return reject; }
+                    reject
+                }
+                changed has-focus => {
+                    if self.has-focus { root.before = root.value; self.select-all(); } else { root.leave-text(); }
+                }
+            }
+        }
+        if root.unit-now != "": Text { text: root.unit-now; color: root.enabled ? Theme.text : Theme.text-disabled; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        if root.arrows && !root.read-only: VerticalLayout {
+            width: 18px;
+            for up in [true, false]: Rectangle {
+                border-radius: 4px;
+                background: arrow.hovered ? Theme.subtle-hover : transparent;
+                Glyph { kind: up ? GlyphKind.up : GlyphKind.down; size: 9px; colour: root.enabled ? Theme.text2 : Theme.text-disabled; }
+                arrow := Press {
+                    enabled: root.enabled;
+                    repeats: true;
+                    focus-on-click: false;
+                    focus-on-tab-navigation: false;
+                    clicked => { if !input.has-focus { input.focus(); } root.by(up ? 1 : -1); }
+                }
+            }
+        }
+    }
+    }
+    // As Qt's: a key that would lead past the range (or to more decimals) does
+    // nothing; a number still short of it waits, and is forgotten on leaving.
+    property <string> good;
+    property <int> from;      // the selection before the key
+    property <int> till;
+    function typed(t: string) {
+        if t.is-float() && ((t.to-float() >= 0 && t.to-float() > maximum) || (t.to-float() < 0 && t.to-float() < minimum) || abs(round(t.to-float()) - t.to-float()) > 0.0000001 * max(1, abs(t.to-float()))) {
+            input.text = good;
+            input.set-selection-offsets(from, till);
+        } else {
+            good = t;
+            if t.is-float() && t.to-float() >= minimum && t.to-float() <= maximum { put(t.to-float()); }
+        }
+    }
+    function leave-text() { done(); }
+    if root.tip != "": Tip { text: root.tip; }
+}
+
+// A drop-down list. `index` -1 shows the placeholder. The wheel changes it only
+// once it has been clicked into. `editable`: other words can be typed too; the
+// field's are `text` then, and `edited` tells each key.
+export component ComboBox inherits Rectangle {
+    in property <[string]> choices;
+    in property <[string]> icons;
+    in-out property <int> index: 0;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in property <bool> bare;                 // on a bar over the picture
+    in property <string> tip;
+    in property <string> label;
+    in property <length> popup-width: 0px;   // wider than the field
+    in property <bool> editable;
+    in-out property <string> text;
+    callback edited(text: string);
+    out property <string> value: editable ? text : index >= 0 && index < choices.length ? choices[index] : "";
+    out property <bool> is-open: popup.is-open;
+    callback chosen(index: int, text: string);
+    function pick(i: int) {
+        if i >= 0 && i < choices.length && (i != index || (editable && text != choices[i])) { index = i; text = choices[i]; chosen(i, choices[i]); }
+    }
+    // from the open list. Not in the row itself: it is gone once the popup is closed
+    function take(i: int) { popup.close(); pick(i); }
+    min-width: 70px;
+    preferred-width: 160px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: bare ? 26px : Theme.control-h;
+    accessible-role: combobox;
+    accessible-label: label;
+    accessible-value: value;
+    accessible-enabled: enabled;
+    accessible-expandable: true;
+    accessible-expanded: popup.is-open;
+    accessible-action-expand => { popup.show(); }
+    property <bool> typing;
+    FieldBox { focused: (focus.has-focus && !root.bare) || root.typing || popup.is-open; hovered: area.has-hover; enabled: root.enabled; bare: root.bare; }
+    HorizontalLayout {
+        padding-left: root.bare ? 8px : 12px;
+        padding-right: 7px;
+        spacing: 6px;
+        if root.index >= 0 && root.index < root.icons.length && root.icons[root.index] != "": VerticalLayout {
+            alignment: center;
+            Icon { name: root.icons[root.index]; enabled: root.enabled; }
+        }
+        if root.editable: Rectangle {
+            clip: true;
+            horizontal-stretch: 1;
+            // over the area below, which opens the list
+            input := TextInput {
+                width: max(self.preferred-width, parent.width);
+                height: parent.height;
+                text <=> root.text;
+                single-line: true;
+                vertical-alignment: center;
+                enabled: root.enabled;
+                font-size: Theme.t-body;
+                font-family: Theme.font;
+                color: root.enabled ? Theme.text : Theme.text-disabled;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                accessible-label: root.label;
+                edited => { root.edited(self.text); }
+                changed has-focus => { root.typing = self.has-focus; }
+                key-pressed(e) => {
+                    if e.text == Key.DownArrow { root.pick(root.index + 1); return accept; }
+                    if e.text == Key.UpArrow { root.pick(root.index - 1); return accept; }
+                    if e.text == Key.F4 { popup.show(); return accept; }
+                    reject
+                }
+            }
+        }
+        if !root.editable: Text {
+            text: root.value == "" ? root.placeholder : root.value;
+            color: !root.enabled ? Theme.text-disabled : root.value == "" ? Theme.text3 : Theme.text;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        VerticalLayout { alignment: center; Glyph { kind: GlyphKind.updown; size: 12px; colour: root.enabled ? Theme.text2 : Theme.text-disabled; } }
+    }
+    focus := FocusScope {
+        enabled: root.enabled && !root.editable;
+        key-pressed(e) => {
+            if e.text == Key.DownArrow { root.pick(root.index + 1); return accept; }
+            if e.text == Key.UpArrow { root.pick(root.index - 1); return accept; }
+            if e.text == Key.Home { root.pick(0); return accept; }
+            if e.text == Key.End { root.pick(root.choices.length - 1); return accept; }
+            if e.text == Key.PageDown { root.pick(root.index + 1); return accept; }      // one, as Qt's
+            if e.text == Key.PageUp { root.pick(root.index - 1); return accept; }
+            if e.text == " " || e.text == Key.F4 { popup.show(); return accept; }
+            reject
+        }
+        area := TouchArea {
+            x: root.editable ? parent.width - self.width : 0px;
+            width: root.editable ? 28px : parent.width;
+            enabled: root.enabled;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { if !root.editable { focus.focus(); } popup.show(); }
+            }
+            scroll-event(e) => {
+                if !focus.has-focus || e.delta-y == 0 { return reject; }
+                root.pick(root.index + (e.delta-y > 0 ? -1 : 1));
+                accept
+            }
+        }
+    }
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 3px;
+        close-policy: close-on-click-outside;
+        width: max(root.width, root.popup-width);
+        height: min(10, max(1, root.choices.length)) * 28px + 10px;
+        scope := FocusScope {
+            property <int> current: root.index;
+            init => { self.focus(); list.reveal(max(0, self.current) * 28px, 28px); }
+            key-pressed(e) => {
+                if e.text == Key.Escape { popup.close(); return accept; }
+                if e.text == Key.Return || e.text == " " { root.take(self.current); return accept; }
+                if e.text == Key.DownArrow { self.current = min(self.current + 1, root.choices.length - 1); list.reveal(self.current * 28px, 28px); return accept; }
+                if e.text == Key.UpArrow { self.current = max(self.current - 1, 0); list.reveal(self.current * 28px, 28px); return accept; }
+                reject
+            }
+            Rectangle {
+                background: Theme.page;
+                border-radius: Theme.r-card;
+                Rectangle {
+                    background: Theme.flyout;
+                    border-radius: Theme.r-card;
+                    border-width: 1px;
+                    border-color: Theme.stroke-strong;
+                    list := ListView {
+                        x: 5px;
+                        y: 5px;
+                        width: parent.width - 10px;
+                        height: parent.height - 10px;
+                        for c[i] in root.choices: Rectangle {
+                            height: 28px;
+                            border-radius: Theme.r-control;
+                            background: scope.current == i ? Theme.accent-subtle : transparent;
+                            accessible-role: list-item;
+                            accessible-label: c;
+                            accessible-action-default => { root.take(i); }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 6px;
+                                if i < root.icons.length && root.icons[i] != "": VerticalLayout { alignment: center; Icon { name: root.icons[i]; } }
+                                Text { text: c; color: scope.current == i ? Theme.accent-text : Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                            }
+                            TouchArea {
+                                changed has-hover => { if self.has-hover { scope.current = i; } }
+                                clicked => { root.take(i); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.tip != "": Tip { text: root.tip; }
+}

@@ -1,0 +1,64 @@
+// Shown at once, while the jobs are opened and the networks made ready.
+// Always dark, in main_window.py's own colours (show_splash), not the theme's.
+import { Theme } from "@vs/all.slint";
+export { Theme }
+
+component Step inherits Rectangle {
+    in property <string> text;
+    in property <int> state;      // -1 done, 0 now, 1 to come
+    height: 22px;
+    Rectangle {
+        x: root.state < 0 ? 0px : 1px;
+        y: root.state < 0 ? 4px : 5px;
+        width: root.state < 0 ? 14px : 12px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.state < 0 ? #1FA35B : transparent;
+        border-width: root.state < 0 ? 0px : root.state == 0 ? 2px : 1.5px;
+        border-color: root.state == 0 ? #3D8BFD : #3A4048;
+        if root.state == 0: Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: #3D8BFD; }
+        if root.state < 0: Path {
+            width: 14px; height: 14px;
+            viewbox-width: 14; viewbox-height: 14;
+            stroke: #15181C; stroke-width: 1.8px;
+            commands: "M 3.8 7.2 L 6.2 9.6 L 10.4 4.6";
+        }
+    }
+    Text {
+        x: 22px;
+        height: 100%;
+        text: root.text;
+        vertical-alignment: center;
+        font-size: 14px;
+        font-weight: root.state == 0 ? 600 : 400;
+        color: root.state <= 0 ? #ECEFF3 : #8A93A0;
+    }
+}
+
+export component Splash inherits Window {
+    in property <int> current;
+    in property <float> done;
+    in property <string> note;
+    private property <[string]> steps: ["Open the jobs", "Get the networks ready", "Open the window"];
+    title: "Vision Station";
+    icon: @image-url("../../vs-ui/assets/icon/vision_station_256.png");
+    no-frame: true;
+    width: 652px;
+    height: 210px;
+    background: #15181C;
+    default-font-family: Theme.font;
+    Rectangle { border-width: 1px; border-color: #2B3037; }
+    Image { x: 32px; y: 34px; width: 52px; height: 52px; source: root.icon; image-rendering: smooth; }
+    Text { x: 100px; y: 32px; height: 32px; text: root.title; vertical-alignment: center; font-size: 26px; font-weight: 600; color: #ECEFF3; }
+    Text { x: 100px; y: 64px; height: 22px; text: "Printed circuit board inspection"; vertical-alignment: center; font-size: 14px; color: #8A93A0; }
+    for s[i] in root.steps: Step {
+        x: 32px + i * (self.width + 0px);
+        y: 124px;
+        width: (root.width - 64px + 26px) / 3;
+        text: s;
+        state: i < root.current ? -1 : i == root.current ? 0 : 1;
+    }
+    Text { x: 32px; y: 156px; width: root.width - 64px; height: 20px; text: root.note; overflow: elide; vertical-alignment: center; font-size: 13px; color: #8A93A0; }
+    Rectangle { x: 0px; y: root.height - 4px; width: 100%; height: 4px; background: #2B3037; }
+    Rectangle { x: 0px; y: root.height - 4px; width: root.width * clamp(root.done, 0, 1); height: 4px; background: #3D8BFD; }
+}

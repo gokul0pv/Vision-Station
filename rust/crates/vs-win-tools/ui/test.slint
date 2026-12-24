@@ -1,0 +1,18 @@
+// main.slint, and a stand-in for the job editor with a panel in its column.
+import { Theme, AppWindow } from "@vs/all.slint";
+import { VisionDisplay } from "@canvas/display.slint";
+import { FindPartsPanel, FindPartsData, FindPartsRow, PictureSettingsPanel, PictureData } from "@tools/panels.slint";
+export * from "main.slint";
+export { FindPartsData, FindPartsRow, PictureData }
+export component PanelsWindow inherits AppWindow {
+    title: "Job editor";
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    in property <int> side;
+    in property <length> side-width: 460px;
+    HorizontalLayout {
+        VisionDisplay { canvas-id: 0; horizontal-stretch: 1; }
+        if root.side == 1: FindPartsPanel { width: root.side-width; }
+        if root.side == 2: PictureSettingsPanel { width: root.side-width; }
+    }
+}

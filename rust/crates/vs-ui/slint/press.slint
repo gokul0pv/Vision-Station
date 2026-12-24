@@ -1,0 +1,82 @@
+// What every clickable control is made of: hover, press, keyboard, focus and
+// the hint. Place it over the drawn control.
+import { Theme } from "theme.slint";
+
+// The look of a hint: put `Tooltip { TipBox { text: "..."; } }` on anything.
+export component TipBox inherits Rectangle {
+    in property <string> text;
+    background: Theme.page;
+    border-radius: Theme.r-control;
+    Rectangle {
+        border-radius: Theme.r-control;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.tooltip;
+        HorizontalLayout {
+            padding: 6px;
+            padding-left: 10px;
+            padding-right: 10px;
+            Text {
+                text: root.text;
+                color: Theme.text;
+                font-family: Theme.font;
+                font-size: Theme.t-body;
+                wrap: word-wrap;
+                width: min(360px, self.preferred-width);
+            }
+        }
+    }
+}
+
+// Shows `text` when the pointer rests on the element it lies in. An empty
+// text shows nothing. Keys in it, "(F5)", are left out unless wanted.
+export component Tip inherits Rectangle {
+    in property <string> text;
+    if Theme.hint(root.text) != "": Rectangle {
+        Tooltip { TipBox { text: Theme.hint(root.text); } }
+    }
+}
+
+export component Press inherits FocusScope {
+    in property <string> tip;
+    in property <MouseCursor> cursor: MouseCursor.default;
+    // keeps on clicking while held down
+    in property <bool> repeats;
+    // false: only the space bar clicks, Enter goes on to the dialog's button
+    in property <bool> enter: true;
+    out property <bool> hovered: area.has-hover && root.enabled;
+    out property <bool> pressed: (area.pressed || key-down) && root.enabled;
+    private property <bool> key-down;
+    callback clicked();
+    callback menu-asked(x: length, y: length);   // right button
+
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? root.cursor : MouseCursor.default;
+        clicked => { if !root.repeats { root.clicked(); } }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                if root.focus-on-click { root.focus(); }
+                if root.repeats { root.clicked(); first.running = true; }
+            }
+            if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { first.running = false; again.running = false; }
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right { root.menu-asked(self.mouse-x, self.mouse-y); }
+        }
+    }
+    first := Timer {
+        interval: 300ms;
+        running: false;
+        triggered => { self.running = false; again.running = true; }
+    }
+    again := Timer {
+        interval: 60ms;
+        running: false;
+        triggered => { root.clicked(); }
+    }
+    key-pressed(e) => {
+        if e.text == " " || (e.text == Key.Return && root.enter) { root.key-down = true; root.clicked(); return accept; }
+        reject
+    }
+    key-released(e) => { root.key-down = false; reject }
+    Tip { text: root.tip; }
+}

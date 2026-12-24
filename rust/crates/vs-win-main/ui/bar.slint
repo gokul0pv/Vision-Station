@@ -1,0 +1,159 @@
+// The command bar: the program and project, Run | Build | History, Run, the
+// tools, the devices, Settings and More. Narrow windows leave words out.
+import { Theme, ToolButton, RunButton, Segmented, ToolbarSeparator, MenuPopup, Icon, Dot, Tip } from "@vs/all.slint";
+import { Main, BarTool } from "state.slint";
+import { Middle } from "parts.slint";
+
+component Line inherits Rectangle {
+    width: 15px;
+    Rectangle { width: 1px; height: 30px; background: Theme.divider; }
+}
+
+// Whether it is switched on does not show, as in Python: its style sheet
+// gives these buttons one background.
+component Tile inherits Middle {
+    in property <BarTool> tool;
+    in property <string> icon;
+    ToolButton { tile: true; icon: root.icon; icon-size: Main.advanced ? 18px : 20px; tip: tool.tip; enabled: tool.enabled; clicked => { Main.act(tool.id); } }
+}
+
+// An icon with its words, which a narrow bar leaves out. A ToolButton may
+// shrink below its words, this one not.
+component Words inherits Middle {
+    in property <BarTool> tool;
+    in property <string> icon;
+    in property <string> text;
+    in property <length> text-size: Theme.t-body;
+    in property <length> before;
+    min-width: before + max(b.min-width, b.preferred-width);
+    b := ToolButton { icon: root.icon; icon-size: Main.advanced ? 18px : 20px; text-size: root.text-size; text: root.text; tip: tool.tip; enabled: tool.enabled; clicked => { Main.act(tool.id); } }
+}
+
+export component CommandBar inherits Rectangle {
+    // The width with every word in it, worked out from the parts and not from
+    // the row: the row changes with the level, and the level would follow it
+    // to and fro.
+    property <length> icon: Main.advanced ? 18px : 20px;
+    property <length> project: Main.project != "" ? t-project.preferred-width + 18px : 0px;
+    property <length> name: t-name.preferred-width + 13px;
+    property <length> views: t-run.preferred-width + t-build.preferred-width + t-history.preferred-width + 219px;
+    property <length> cont: t-cont.preferred-width + icon + (Main.continuous ? 49px : 37px);
+    property <length> add: t-add.preferred-width + icon + 32px;
+    property <length> whole: 33px + 22px + name + project + 3px + views + 3 * 15px + run.min-width + cont + add
+        + (Main.advanced ? 6 : 4) * (icon + 17px) + right.min-width + (Main.advanced ? 16 : 14) * 9px;
+    // and without the words of Continuous and Add job, of the views, the project, the program's name
+    property <length> whole1: whole - t-cont.preferred-width - 11px - t-add.preferred-width - 11px;
+    property <length> whole3: whole1 - views + 192px;
+    property <length> whole4: whole3 - project;
+    property <length> whole5: whole4 - name;
+    // 0 everything, 1 Continuous and Add job as icons, 3 the views too, 4 no project, 5 no program name (Python's steps);
+    // 6 the views closer together, in Advanced mode no Open, Save and Reset (the menus have them): Python cuts the bar off there
+    property <int> level: whole <= self.width ? 0 : whole1 <= self.width ? 1 : whole3 <= self.width ? 3 : whole4 <= self.width ? 4 : whole5 <= self.width ? 5 : 6;
+    // told to the tests
+    property <length> says: level == 0 ? whole : level == 1 ? whole1 : level == 3 ? whole3 : level == 4 ? whole4 : level == 5 ? whole5 : whole5 - 66px - (Main.advanced ? 3 * (icon + 26px) : 0px);
+    property <length> takes: row.min-width;
+    changed level => { Main.bar-level = self.level; }
+    changed says => { Main.bar-says = self.says; }
+    changed takes => { Main.bar-takes = self.takes; }
+    init => { Main.bar-level = self.level; Main.bar-says = self.says; Main.bar-takes = self.takes; }
+    height: 70px;
+    vertical-stretch: 0;
+    background: Theme.bg;
+
+    t-cont := Text { visible: false; text: Main.bar[1].text; font-weight: Main.continuous ? 600 : 400; font-size: Main.advanced ? Theme.t-body : Theme.t-callout; }
+    t-add := Text { visible: false; text: "Add job"; }
+    t-run := Text { visible: false; text: "Run"; font-weight: 600; }
+    t-build := Text { visible: false; text: "Build"; font-weight: 500; }
+    t-history := Text { visible: false; text: "History"; font-weight: 500; }
+    t-project := Text { visible: false; text: Main.project; }
+    t-name := Text { visible: false; text: "Vision Station"; font-size: Theme.t-callout; font-weight: 700; }
+
+    row := HorizontalLayout {
+        x: 0px;
+        width: root.width;
+        padding-left: 20px;
+        padding-right: 13px;
+        spacing: 9px;
+        Middle { Image { source: @image-url("brand.png"); width: 22px; height: 22px; accessible-label: "Vision Station"; } }
+        if root.level < 5: Middle { padding-left: 4px; Text { text: "Vision Station"; color: Theme.text; font-size: Theme.t-callout; font-weight: 700; } }
+        if root.level < 4 && Main.project != "": Middle { padding-left: 9px; Text { text: Main.project; color: Theme.text2; } }
+        Rectangle { width: 3px; }
+        Middle {
+            Segmented {
+                height: 42px;
+                bare: root.level >= 3;
+                bare-pad: root.level >= 6 ? 10px : 21px;
+                choices: ["Run", "Build", "History"];
+                icons: ["job", "build", "history"];
+                icon-size: 20px;
+                tips: Main.mode-tips;
+                locked: [false, Main.operator, false];
+                chosen(i) => { self.index = 0; Main.mode(i); }
+            }
+        }
+        Line { }
+        Middle {
+            run := RunButton {
+                height: Main.advanced ? 35px : 37px;
+                text: Main.bar[0].text;
+                tip: Main.bar[0].tip;
+                menu: Main.run-menu;
+                text-size: Main.advanced ? Theme.t-body : Theme.t-callout;
+                icon-size: Main.advanced ? 18px : 20px;
+                clicked => { Main.act("run"); }
+                chosen(id) => { Main.act(id); }
+            }
+        }
+        if Main.continuous: Middle {
+            padding-left: 5px;
+            RunButton { width: root.level >= 1 ? root.icon + 33px : self.preferred-width; running: true; icon: "run_continuous"; icon-size: Main.advanced ? 18px : 20px; text-size: Main.advanced ? Theme.t-body : Theme.t-callout; text: root.level >= 1 ? "" : Main.bar[1].text; tip: Main.bar[1].tip; clicked => { Main.act("continuous"); } }
+        }
+        if !Main.continuous: Words {
+            padding-left: 5px;
+            before: 5px;
+            icon: "run_continuous";
+            text: root.level >= 1 ? "" : Main.bar[1].text;
+            text-size: Main.advanced ? Theme.t-body : Theme.t-callout;
+            tool: Main.bar[1];
+        }
+        Line { }
+        if Main.advanced && root.level < 6: Tile { tool: Main.bar[2]; icon: "open"; }
+        if Main.advanced && root.level < 6: Tile { tool: Main.bar[3]; icon: "save"; }
+        if Main.advanced && root.level < 6: Tile { tool: Main.bar[4]; icon: "counts"; }
+        Words { icon: "add"; text: root.level >= 1 ? "" : "Add job"; tool: Main.bar[Main.advanced ? 5 : 2]; }
+        Tile { tool: Main.bar[Main.advanced ? 6 : 3]; icon: "image_source"; }
+        Tile { tool: Main.bar[Main.advanced ? 7 : 4]; icon: "barcode"; }
+        Tile { tool: Main.bar[Main.advanced ? 8 : 5]; icon: "find_picture"; }
+        Rectangle { horizontal-stretch: 1; }
+        Line { }
+        right := HorizontalLayout {
+            spacing: 9px;
+            for d in Main.devices: Middle {
+                chip := Rectangle {
+                    height: 42px;
+                    border-radius: Theme.r-control;
+                    border-width: 1px;
+                    border-color: Theme.stroke;
+                    background: Theme.layer-alt;
+                    accessible-role: text;
+                    accessible-label: d.label;
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 11px;
+                        spacing: 7px;
+                        Middle { Dot { tone: d.dot; size: 7px; } }
+                        Middle { Icon { name: d.icon; size: 14px; } }
+                        Text { text: d.label; color: Theme.text2; font-size: Theme.t-small; vertical-alignment: center; }
+                    }
+                    Tip { text: d.tip; }
+                }
+            }
+            Tile { tool: Main.bar[Main.advanced ? 9 : 6]; icon: "gear"; }
+        }
+        if !Main.advanced: Middle {
+            more := ToolButton { tile: true; icon: "more"; icon-size: 20px; tip: "Projects, packages, the line connection, Operator Mode, theme and help"; clicked => { menu.open(self.width - 290px, self.height + 4px); }
+                menu := MenuPopup { entries: Main.more; chosen(id) => { Main.act(id); } }
+            }
+        }
+    }
+}

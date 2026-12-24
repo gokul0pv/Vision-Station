@@ -15,6 +15,8 @@
 
 ---
 
+> **In Rust:** [`rust/`](rust) holds the same application written again in Rust, without Python inside. It gives the same answers in the recorded comparisons ([how it was compared](rust/PORT.md)), but it has not run on a line yet; use this Python version there until it has.
+
 ## What it does
 
 Vision Station is modelled on industrial tools such as Cognex VisionPro. An engineer teaches an inspection once, from a picture of a good part, and the line then runs it on every part:

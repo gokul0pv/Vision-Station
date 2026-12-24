@@ -1,0 +1,42 @@
+[package]
+name = "vs-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The program: its options, its start and its end, all windows joined"
+
+[[bin]]
+name = "vision-station"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "software-renderer-systemfonts", "unstable-winit-030"] }
+vs-camera = { path = "../vs-camera" }
+vs-cv = { path = "../vs-cv" }
+vs-engine = { path = "../vs-engine" }
+vs-light = { path = "../vs-light" }
+vs-os = { path = "../vs-os" }
+vs-package = { path = "../vs-package" }
+vs-shell = { path = "../vs-shell" }
+vs-station = { path = "../vs-station" }
+vs-ui = { path = "../vs-ui" }
+vs-win-editor = { path = "../vs-win-editor" }
+vs-win-main = { path = "../vs-win-main" }
+vs-win-settings = { path = "../vs-win-settings" }
+vs-win-tools = { path = "../vs-win-tools" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+vs-ui-build = { path = "../vs-ui/build" }
+
+[dev-dependencies]
+rusqlite = "0.37"
+serde_json = "1"
+vs-ui = { path = "../vs-ui", features = ["testing"] }
+vs-win-tools = { path = "../vs-win-tools", features = ["testing"] }

@@ -1,0 +1,171 @@
+// What the main window shows: filled from Rust, read by every part of it.
+import { MenuRow, ListRow, TableRow, Column, TabItem } from "@vs/all.slint";
+
+// a button of the command bar
+export struct BarTool { id: string, text: string, tip: string, enabled: bool, checked: bool }
+export struct Device { icon: string, label: string, dot: string, tip: string }
+export struct ChipRow { text: string, tone: string, tip: string }
+export struct FailedRow { check: string, value: string, limit: string, tip: string }
+export struct TileRow { pid: string, name: string, tone: string, badge: string, status: string }
+
+// The Inspect view: a check on a side's picture, in picture pixels
+export struct Mark { index: int, name: string, value: string, x: float, y: float, w: float, h: float }
+export struct SideRow {
+    pid: string, name: string, state: string, sub: string,     // wait | turn | now | pass | fail
+    pic-w: float, pic-h: float, reference: bool, change: int,  // change: goes up with every new picture
+    faults: [Mark], goods: [Mark], places: [int],              // where each good check's tag goes: 0 above, 1 inside, 2 none
+}
+export struct FaultRow { name: string, side: string, value: string, limit: string, margin: float, change: int }
+export struct Zoom { s: float, x: float, y: float }
+export struct Track { one: length, shift: length }
+
+export global Main {
+    in property <bool> advanced;
+    in property <bool> operator;
+    in property <string> project;
+    in property <bool> has-jobs;
+    in property <bool> inspect;              // the Inspect view in front, else the tiles
+    in property <bool> continuous;
+    in property <[MenuRow]> menu-bar;
+    in property <[MenuRow]> more;
+    in property <[MenuRow]> run-menu;
+    in property <[MenuRow]> job-menu;
+    in property <[BarTool]> bar;             // Run, Continuous, [Open, Save, Reset], Add job, Live, Barcode, Find, Settings
+    in-out property <int> bar-level;         // 0 every word ... 5 none (CommandBar)
+    in-out property <length> bar-says;       //   the width it reckons with, and the one it takes
+    in-out property <length> bar-takes;
+    in property <[string]> mode-tips;
+    in property <[Device]> devices;
+    callback act(id: string);
+    callback mode(index: int);
+    callback job-menu-asked(index: int);
+    callback key(text: string, ctrl: bool, shift: bool, alt: bool) -> bool;
+
+    // sidebar
+    in-out property <bool> sidebar;
+    in-out property <length> sidebar-size: 250px;
+    in property <[ListRow]> jobs;
+    in-out property <int> job: -1;
+    callback job-opened(index: int);
+
+    // verdict, counts
+    in property <string> tone;
+    in property <string> word;
+    in property <string> sub;
+    in property <string> reason;
+    in property <string> cycle: "-";
+    in property <string> clock;
+    in property <string> accepted;
+    in property <string> accepted-tone;
+    in property <string> rejected;
+    in property <string> rejected-tone;
+    in property <string> yield;
+    in property <string> yield-tone;
+    in property <[FailedRow]> failed;
+    in property <string> failed-title;
+    in property <string> failed-more;
+    in property <[TileRow]> tiles;
+    in property <int> tile-columns: 1;
+    in property <bool> demo;
+
+    // barcode bar
+    in property <bool> code-shown;
+    in property <bool> code-camera;
+    in property <string> code;
+    in property <string> code-state;
+    in property <string> code-tone;
+    in property <string> code-rule;
+    in property <string> code-folder;        // "Pictures: ..."
+    in property <string> code-folder-tip;
+    in property <int> code-step: -1;
+    in property <string> code-step-tip;
+    in property <bool> scan-shown;
+    in property <bool> scan-enabled;
+    in property <string> scan-text;
+    in property <bool> again-shown;
+
+    // board panel
+    in property <bool> board-shown;
+    in property <string> board-title;
+    in property <string> board-count;
+    in property <string> board-next;
+    in property <string> board-tone;
+    in property <float> board-done;
+    in property <bool> board-spin;
+    in property <[ChipRow]> board-chips;
+    in property <bool> board-open;
+    in property <string> capture;
+    in property <bool> can-capture;
+    in property <string> undo;
+    in property <bool> can-undo;
+    in property <bool> can-cancel;
+
+    // results queue
+    in-out property <bool> queue: true;
+    in-out property <length> queue-size: 158px;
+    in-out property <length> queue-split: 510px;
+    in-out property <length> queue-split-at: 1390px;   // the width it was set at
+    in-out property <length> queue-shown;              // told to the tests
+    in property <string> queue-title: "Results queue";
+    in property <[Column]> queue-heads;
+    in property <[TableRow]> queue-rows;
+    in-out property <int> queue-row: -1;
+    callback queue-chosen(index: int);
+
+    in property <string> status;
+    in property <string> line;
+    in property <string> line-tone;
+    in property <string> engine;
+}
+
+export global Board {
+    in property <string> state: "ready";
+    in property <string> code;
+    in property <bool> scanning;
+    in property <int> active;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> next;
+    in property <string> button;
+    in property <string> key;
+    in property <bool> can-press;
+    in property <duration> expected: 2500ms;
+    in property <bool> can-undo;
+    in property <bool> can-cancel;
+    in property <string> meta;
+    in property <[SideRow]> sides;
+    in property <[FaultRow]> faults;
+    in-out property <int> focus: -1;         // the fault jumped to
+    in property <string> ok;
+    in property <string> ng;
+    in property <string> yield;
+    in property <string> average;
+    in property <[bool]> last;
+    in property <color> ok-colour;
+    in property <color> ng-colour;
+    pure callback columns(n: int, w: float, h: float) -> int;
+    pure callback track(n: int, w: float, active: int, shift: float) -> Track;
+    pure callback head(w: float, h: float) -> float;
+    // width and height in screen pixels; change only so that it is asked again
+    pure callback picture(side: int, change: int, w: float, h: float, zoom: float) -> image;
+    pure callback crop(fault: int, change: int, w: float, h: float) -> image;
+    pure callback zoom(side: int, focus: int, w: float, h: float) -> Zoom;
+    callback tag(side: int, i: int, x: length, y: length, w: length, h: length);
+    callback jump(fault: int);
+}
+
+// Colours of the Inspect view (tokens.rs)
+export global T {
+    in property <color> bg; in property <color> s1; in property <color> s2; in property <color> s3;
+    in property <color> line; in property <color> line2; in property <color> text; in property <color> text2;
+    in property <color> muted; in property <color> passInk; in property <color> failInk; in property <color> warnInk;
+    in property <color> accentInk; in property <color> stage; in property <color> pass; in property <color> fail;
+    in property <color> warn; in property <color> accent; in property <color> onAccent; in property <color> onState;
+    in property <color> onWarn; in property <color> busyBg; in property <color> busyLine; in property <color> busyText;
+    in property <color> busyInk; in property <color> turnBg; in property <color> turnLine; in property <color> turnInk;
+    in property <color> turnText; in property <color> passBg; in property <color> failBg; in property <color> failSoft;
+    in property <color> failEdge; in property <color> failEdgeSoft; in property <color> nowSoft; in property <color> turnSoft;
+    in property <color> onStateSoft; in property <color> track; in property <color> keyBg; in property <color> veil;
+    in property <color> veilSoft; in property <color> sweep0; in property <color> sweep1; in property <color> sweep2;
+    in property <bool> dark;
+}

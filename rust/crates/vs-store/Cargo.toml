@@ -1,0 +1,17 @@
+[package]
+name = "vs-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vision Station's files: results database, result pictures, picture search, recipes on disk"
+
+[dependencies]
+vs-core = { path = "../vs-core" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
+unicode-properties = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

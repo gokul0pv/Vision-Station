@@ -1,0 +1,293 @@
+// The job editor: the picture with every check's area takes the window, one
+// column at the right holds the checks above the settings of the chosen one.
+import { Theme, AppWindow, Toolbar, ToolbarSeparator, Button, ToolButton, MenuPopup, MenuRow, LinkButton, SectionTitle, SearchField, SplitHandle, StatusBar, StatusText, SheetHeader, Glyph, GlyphKind, Press, Icon } from "@vs/all.slint";
+import { VisionDisplay } from "@canvas/display.slint";
+import { FindPartsPanel, FindPartsData, PictureSettingsPanel } from "@tools/panels.slint";
+import { CheckTree, CheckRow } from "tree.slint";
+import { SheetPages, GroupBar, SheetView, GroupView } from "sheet.slint";
+export { CheckRow }
+
+export struct GuideStep { text: string, state: string }
+
+component GuideBox inherits Rectangle {
+    in property <string> title;
+    in property <[GuideStep]> steps;
+    in property <string> hint;
+    in property <string> action;
+    callback act();
+    callback hide();
+    vertical-stretch: 0;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: Theme.stroke;
+    background: Theme.layer;
+    VerticalLayout {
+        padding: 10px;
+        padding-left: 14px;
+        padding-bottom: 12px;
+        spacing: 4px;
+        HorizontalLayout {
+            Text { text: root.title; color: Theme.text; font-size: Theme.t-callout; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: Theme.r-control;
+                background: x.hovered ? Theme.subtle-hover : transparent;
+                Glyph { kind: GlyphKind.close; size: 14px; }
+                x := Press {
+                    focus-on-click: false;
+                    tip: "Hide the guide";
+                    accessible-role: button;
+                    accessible-label: "Hide the guide";
+                    clicked => { root.hide(); }
+                }
+            }
+        }
+        for s in root.steps: Text {
+            text: s.text;
+            color: s.state == "now" ? Theme.text : s.state == "done" ? Theme.success-text : Theme.text2;
+            font-weight: s.state == "now" ? 600 : 400;
+            overflow: elide;
+        }
+        Text { text: root.hint; color: Theme.text; wrap: word-wrap; }
+        if root.action != "": HorizontalLayout {
+            padding-top: 4px;
+            alignment: start;
+            Button { primary: true; text: root.action; clicked => { root.act(); } }
+        }
+    }
+}
+
+export component JobWindow inherits AppWindow {
+    in property <string> job;                // " *" when unsaved
+    in property <bool> simple;
+    in property <bool> locked;               // operator mode: nothing is edited
+    in property <[MenuRow]> tools;           // Add Tool
+    in property <[MenuRow]> drawn;           // the check for an area just drawn
+    in property <[MenuRow]> tree-menu;
+    in property <[CheckRow]> checks;
+    in property <length> checks-height;
+    in-out property <int> current;
+    in property <bool> can-filter;
+    in-out property <string> filter;
+    in property <bool> has-tool;
+    in-out property <bool> guide;
+    in property <string> guide-title;
+    in property <[GuideStep]> guide-steps;
+    in property <string> guide-hint;
+    in property <string> guide-action;
+    in property <string> dot: "idle";
+    in property <string> status;
+    in property <string> status-tip;
+    in property <string> message;
+    in property <bool> continuous;
+    in property <bool> running;
+    in property <string> undo;               // what it would do; "" nothing
+    in property <string> redo;
+    // 0 checks and settings, 1 Find parts, 2 Picture settings
+    in property <int> side;
+    in-out property <length> side-width: 340px;
+    in-out property <length> list-height: 260px;
+
+    // the toolbar without its words
+    // (followed, not bound: the window's width comes from the toolbar's too)
+    property <bool> narrow;
+    init => { narrow = root.width < 1200px; }
+    changed width => { narrow = root.width < 1200px; }
+
+    // where the parts are, for tests
+    out property <length> list-x: list.absolute-position.x;
+    out property <length> list-y: list.rows-y;
+    out property <length> sheet-x: pages.absolute-position.x;
+    out property <length> sheet-y: pages.absolute-position.y;
+    out property <length> picture-x: display.absolute-position.x;
+    out property <length> picture-y: display.absolute-position.y;
+
+    callback jobs-asked(x: length, y: length);
+    callback command(what: string);
+    callback add(ty: string);
+    callback drawn-chosen(what: string);
+    callback tree-chosen(what: string);
+    callback tree-menu-asked(index: int);
+    callback picked(index: int);
+    callback opened(index: int);
+    callback toggled(index: int);
+    callback tree-key(text: string) -> bool;
+    callback linked(from: int, to: int);
+    pure callback target(from: int, y: length) -> int;
+    callback filtered(text: string);
+    callback sized();
+    // x, y: on the picture's place
+    public function show-drawn(x: length, y: length) { drawn-menu.open(display.absolute-position.x + x, display.absolute-position.y + y); }
+    public function reveal(i: int) { list.reveal(i); }
+    public function focus-picture() { display.focus(); }
+    public function focus-list() { list.focus-it(); }
+
+    title: "Job: " + job;
+    preferred-width: 1250px;
+    preferred-height: 780px;
+    min-width: 860px;
+    min-height: 520px;
+    forward-focus: keys;
+
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.F5 { root.command("run"); return accept; }
+            if e.text == Key.F6 { root.command("continuous"); return accept; }
+            if e.modifiers.control && !e.modifiers.alt && (e.text == "s" || e.text == "S") { root.command("save"); return accept; }
+            reject
+        }
+        key-pressed(e) => {
+            if e.modifiers.control && !e.modifiers.alt {
+                if e.text == "z" && !e.modifiers.shift { root.command("undo"); return accept; }
+                if e.text == "y" || e.text == "Z" || (e.text == "z" && e.modifiers.shift) { root.command("redo"); return accept; }
+            }
+            reject
+        }
+        VerticalLayout {
+            Toolbar {
+                spacing: 3px;
+                Text { text: "Job"; color: Theme.text2; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: root.job;
+                        has-menu: true;
+                        min-width: max(130px, min(self.preferred-width, 220px));
+                        tip: "The job being edited - click for every job of this project: open, rename, delete or add one";
+                        clicked => { root.jobs-asked(self.absolute-position.x, self.absolute-position.y + self.height + 4px); }
+                    }
+                }
+                ToolbarSeparator { }
+                ToolButton { icon: "image_source"; text: root.narrow ? "" : "Image Source"; enabled: !root.locked; tip: "Where this job's images come from - reference, files, a folder or a camera"; clicked => { root.command("source"); } }
+                ToolButton { icon: "photo"; text: root.narrow ? "" : "Good reference"; enabled: !root.locked; tip: "The picture of a GOOD part that every check compares with"; clicked => { ref-menu.open(self.absolute-position.x, self.absolute-position.y + self.height + 4px); } }
+                ToolButton { icon: "exposure"; text: root.narrow ? "" : "Picture settings"; enabled: !root.locked; tip: "Light level, camera exposure and gain, and the picture's levels and colour for this job - with the camera's live picture"; clicked => { root.command("picture"); } }
+                if root.simple: ToolButton { icon: "add"; text: "Add a check"; enabled: !root.locked; tip: "Pick what you want to check; its box appears on the picture, ready to drag over the feature"; clicked => { root.command("add"); } }
+                if !root.simple: ToolButton { icon: "add"; text: "Add Tool"; enabled: !root.locked; tip: "Add a tool to this job - it is selected, with its region in the middle of the image, ready to place"; clicked => { tool-menu.open(self.absolute-position.x, self.absolute-position.y + self.height + 4px); } }
+                ToolButton { icon: "sparkle"; text: root.narrow ? "" : "Find parts (AI)"; enabled: !root.locked; tip: "Find every component in an area and read the text on it, adjust the boxes, and add a Part present, Verify text and damage check for each part you keep"; clicked => { root.command("find-parts"); } }
+                ToolButton { icon: "sparkle"; text: root.narrow ? "" : "Find text (AI)"; enabled: !root.locked; tip: "Read every line of text in an area, adjust the boxes, and add a Verify text or Read text check for each one you keep"; clicked => { root.command("find-text"); } }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton { icon: "arrow_counter_clockwise"; tip: root.undo == "" ? "Undo   (Ctrl+Z)" : "Undo " + root.undo + "   (Ctrl+Z)"; enabled: root.undo != "" && !root.locked; clicked => { root.command("undo"); } }
+                ToolButton { icon: "rotate_cw"; tip: root.redo == "" ? "Redo   (Ctrl+Y)" : "Redo " + root.redo + "   (Ctrl+Y)"; enabled: root.redo != "" && !root.locked; clicked => { root.command("redo"); } }
+                ToolButton { icon: "save"; tip: "Save   (Ctrl+S)"; enabled: !root.locked; clicked => { root.command("save"); } }
+                ToolbarSeparator { }
+                ToolButton { icon: "run"; tip: "Run this job once   (F5)"; clicked => { root.command("run"); } }
+                ToolButton { icon: "run_continuous"; tip: "Run Job Continuously   (F6)"; checked: root.continuous; clicked => { root.command("continuous"); } }
+                ToolButton { icon: "reset"; tip: "Clear this job's last results from the editor"; clicked => { root.command("reset"); } }
+            }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                padding-left: 8px;
+                padding-right: 8px;
+                display := VisionDisplay { canvas-id: 0; horizontal-stretch: 1; vertical-stretch: 1; }
+                SplitHandle {
+                    width: 8px;
+                    after: true;
+                    line: false;
+                    size <=> root.side-width;
+                    minimum: 280px;
+                    maximum: max(280px, root.width - 480px);
+                    released => { root.sized(); }
+                }
+                column := Rectangle {
+                    width: root.side == 0 ? root.side-width : max(root.side-width, root.side == 1 ? FindPartsData.least : 360px);
+                    clip: true;
+                    if root.side == 1: FindPartsPanel { width: 100%; height: 100%; }
+                    if root.side == 2: PictureSettingsPanel { width: 100%; height: 100%; }
+                    VerticalLayout {
+                        // x and y: the column's size does not come from its parts
+                        x: 0px;
+                        y: 0px;
+                        width: column.width;
+                        height: column.height;
+                        visible: root.side == 0;
+                        Rectangle {
+                            // room for the settings, and for the group's bar over them
+                            height: clamp(root.list-height, 150px, max(150px, column.height - (GroupView.shown ? 380px : 220px)));
+                            VerticalLayout {
+                                padding-top: 8px;
+                                spacing: 4px;
+                                if root.simple && root.guide: GuideBox {
+                                    title: root.guide-title;
+                                    steps: root.guide-steps;
+                                    hint: root.guide-hint;
+                                    action: root.guide-action;
+                                    act => { root.command("guide"); }
+                                    hide => { root.guide = false; }
+                                }
+                                SectionTitle { text: root.simple ? "Checks" : "Layers"; vertical-stretch: 0; }
+                                if root.can-filter: SearchField {
+                                    placeholder: "Filter checks - name or kind";
+                                    text <=> root.filter;
+                                    edited(t) => { root.filtered(t); }
+                                }
+                                list := CheckTree {
+                                    vertical-stretch: 1;
+                                    simple: root.simple;
+                                    rows: root.checks;
+                                    content: root.checks-height;
+                                    current <=> root.current;
+                                    chosen(i) => { root.picked(i); }
+                                    opened(i) => { root.opened(i); }
+                                    toggled(i) => { root.toggled(i); }
+                                    menu-asked(i, x, y) => {
+                                        root.tree-menu-asked(i);
+                                        tree-popup.open(self.absolute-position.x + x, self.absolute-position.y + y);
+                                    }
+                                    key(t) => { root.tree-key(t) }
+                                    linked(a, b) => { root.linked(a, b); }
+                                    target(a, y) => { root.target(a, y) }
+                                }
+                            }
+                        }
+                        SplitHandle {
+                            height: 8px;
+                            down: true;
+                            line: false;
+                            size <=> root.list-height;
+                            minimum: 150px;
+                            maximum: max(150px, root.height - 330px);
+                            released => { root.sized(); }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                SheetHeader { title: SheetView.title; text: SheetView.about; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    padding-left: 10px;
+                                    LinkButton {
+                                        text: root.simple ? "All settings, training and graphics  ›" : "Open in Tool Editor  ›";
+                                        tip: "Training images, graphics and the results grid, in the tool's own tab";
+                                        enabled: root.has-tool;
+                                        clicked => { root.command("open-tool"); }
+                                    }
+                                }
+                                if GroupView.shown: HorizontalLayout { padding: 6px; GroupBar { horizontal-stretch: 1; } }
+                                pages := SheetPages {
+                                    vertical-stretch: 1;
+                                    tabs: [{ text: "Settings" }, { text: "Region" }, { text: "Last result" }];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            StatusBar {
+                StatusText { text: root.status; dot: root.dot; tip: root.status-tip; }
+                Rectangle { horizontal-stretch: 1; }
+                StatusText { text: root.message; }
+            }
+        }
+    }
+    ref-menu := MenuPopup {
+        entries: [
+            { id: "reference-shown", text: "Use the picture on screen as the good reference" },
+            { id: "reference-file", text: "Choose a picture of a good part..." },
+        ];
+        chosen(id) => { root.command(id); }
+    }
+    tool-menu := MenuPopup { entries: root.tools; chosen(ty) => { root.add(ty); } }
+    drawn-menu := MenuPopup { entries: root.drawn; chosen(id) => { root.drawn-chosen(id); } }
+    tree-popup := MenuPopup { entries: root.tree-menu; chosen(id) => { root.tree-chosen(id); } }
+}

@@ -1,0 +1,17 @@
+// Two displays in one window: one with every bar, one plain.
+import { AppWindow, Theme } from "@vs/all.slint";
+import { VisionDisplay, Displays } from "@canvas/display.slint";
+export { Theme, Displays }
+export component Example inherits AppWindow {
+    title: "Vision display";
+    preferred-width: 1100px;
+    preferred-height: 640px;
+    in property <bool> second: true;
+    public function focus-first() { first.focus(); }
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+        first := VisionDisplay { canvas-id: 0; horizontal-stretch: 3; }
+        if root.second: VisionDisplay { canvas-id: 1; horizontal-stretch: 1; }
+    }
+}

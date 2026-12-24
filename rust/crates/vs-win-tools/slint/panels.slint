@@ -1,0 +1,511 @@
+// The side panels of the job editor: Find parts / Find text and Picture
+// settings. The editor imports them ("@tools/panels.slint") and exports the
+// globals and `FindPartsRow`; vs_win_tools::find_parts! and picture_settings!
+// fill them. How: crates/vs-win-tools/src/panel.rs.
+import { Theme, Button, CheckBox, Slider, NumberField, ComboBox, TextField, ProgressBar, SectionTitle, Hint, Body, ScrollView, Icon, Tip, Separator } from "@vs/all.slint";
+
+export struct FindPartsRow {
+    label: string,
+    own-colour: bool,       // `colour`, else the theme's text
+    colour: color,
+    found: string,
+    name: string,
+    least: float,
+    kept: bool,
+    found-tip: string,
+    name-tip: string,
+    least-tip: string,
+}
+export global FindPartsData {
+    in-out property <length> least: 470px;       // what the panel needs so that no button is cut: the column it stands in gives it (Qt's splitter does)
+    in property <string> title;
+    in property <[string]> modes;
+    in-out property <int> mode;
+    in property <bool> of-text;
+    in property <string> area;
+    in-out property <float> angle;
+    in property <bool> can-turn;
+    in property <string> find-text;
+    in property <bool> can-find;
+    in property <bool> can-like;
+    in property <bool> searching;
+    in property <float> progress;            // below 0: busy
+    in property <string> status;
+    in-out property <float> sensitivity;
+    in-out property <bool> any-angle;
+    in-out property <float> alike;
+    in-out property <bool> seated;
+    in property <bool> reads;
+    in-out property <float> confidence;
+    in property <[string]> columns;
+    in property <[FindPartsRow]> rows;
+    in property <int> selected: -1;
+    in property <string> add-text;
+    in property <bool> can-add;
+    callback mode-chosen(int);
+    callback draw-area();
+    callback whole-picture();
+    callback angle-edited(float);
+    callback find();
+    callback sensitivity-edited(float);
+    callback any-angle-toggled(bool);
+    callback draw-like();
+    callback alike-edited(float);
+    callback seated-toggled(bool);
+    callback confidence-edited(float);
+    callback keep-all(bool);
+    callback add();
+    callback close();
+    callback row-selected(int);
+    callback row-clicked(int);
+    callback row-double-clicked(int, int) -> bool;
+    callback may-edit(int) -> bool;
+    callback cell-edited(int, int, string);
+    callback threshold-edited(int, float);
+    // the cell being typed into
+    in-out property <int> edit-row: -1;
+    in-out property <int> edit-column: -1;
+}
+
+component PartCell inherits Rectangle {
+    in property <string> text;
+    in property <bool> struck;
+    in property <color> ink: Theme.text;
+    in property <bool> bold;
+    in property <bool> editing;
+    in property <string> tip;
+    in property <string> label;
+    in property <bool> centred;
+    callback clicked();
+    callback double-clicked();
+    callback done(string);
+    callback given-up();
+    clip: true;
+    area := TouchArea {
+        clicked => { root.clicked(); }
+        double-clicked => { root.double-clicked(); }
+    }
+    if !root.editing: words := Text {
+        x: 8px;
+        width: root.width - 12px;
+        height: 100%;
+        text: root.text;
+        color: root.ink;
+        font-weight: root.bold ? 700 : 400;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-alignment: root.centred ? TextHorizontalAlignment.center : TextHorizontalAlignment.left;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.text;
+        if root.struck && root.text != "": Rectangle {
+            x: root.centred ? (parent.width - self.width) / 2 : 0px;
+            y: parent.height / 2 + 1px;
+            width: min(parent.preferred-width, parent.width);
+            height: 1px;
+            background: root.ink;
+        }
+    }
+    if root.editing: field := TextField {
+        x: 2px;
+        y: (root.height - self.height) / 2;
+        width: root.width - 4px;
+        text: root.text;
+        label: root.label;
+        init => { self.focus(); }
+        finished(t) => { root.done(t); }
+        key-pressed(e) => {
+            if e.text == Key.Escape { self.text = root.text; root.given-up(); return accept; }
+            reject
+        }
+    }
+    if root.tip != "" && !root.editing: Tip { text: root.tip; }
+}
+
+component PartsTable inherits Rectangle {
+    property <length> first: FindPartsData.of-text ? 62px : 66px;
+    property <length> second: FindPartsData.of-text ? (self.width - first - 2px) / 2 : 56px;
+    property <length> last: FindPartsData.of-text ? 0px : 92px;
+    property <length> third: self.width - 2px - first - second - last;
+    function column(i: int) -> length { i == 0 ? first : i == 1 ? second : i == 2 ? third : last }
+    function edit(row: int, column: int) {
+        if row >= 0 && FindPartsData.may-edit(column) { FindPartsData.edit-row = row; FindPartsData.edit-column = column; }
+    }
+    min-height: 120px;
+    vertical-stretch: 1;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: keys.has-focus ? Theme.stroke-strong : Theme.stroke;
+    background: Theme.layer;
+    clip: true;
+    keys := FocusScope {
+        focus-on-click: false;
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        key-pressed(e) => {
+            if e.text == Key.DownArrow && FindPartsData.selected + 1 < FindPartsData.rows.length { FindPartsData.row-selected(FindPartsData.selected + 1); return accept; }
+            if e.text == Key.UpArrow && FindPartsData.selected > 0 { FindPartsData.row-selected(FindPartsData.selected - 1); return accept; }
+            if e.text == Key.F2 { root.edit(FindPartsData.selected, FindPartsData.of-text ? 1 : 2); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 1px;
+            Rectangle {
+                height: 31px;
+                HorizontalLayout {
+                    for title[i] in FindPartsData.columns: Rectangle {
+                        width: i == 0 ? root.first : i == 1 ? root.second : i == 2 ? root.third : root.last;
+                        clip: true;
+                        Text { x: 8px; width: parent.width - 10px; height: 100%; text: title; color: Theme.text3; font-weight: 500; font-size: Theme.t-small; vertical-alignment: center; overflow: elide; }
+                        if i < FindPartsData.columns.length - 1: Rectangle { x: parent.width - 1px; width: 1px; background: Theme.divider; }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.divider; }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    for row[i] in FindPartsData.rows: Rectangle {
+                        height: 34px;
+                        background: i == FindPartsData.selected ? Theme.selected : transparent;
+                        property <color> ink: row.kept ? Theme.text : Theme.text3;
+                        function click() { keys.focus(); FindPartsData.edit-row = -1; FindPartsData.row-clicked(i); }
+                        function twice(c: int) {
+                            if FindPartsData.row-double-clicked(i, c) { FindPartsData.edit-row = i; FindPartsData.edit-column = c; }
+                        }
+                        function typed(c: int, t: string) {
+                            if FindPartsData.edit-row == i && FindPartsData.edit-column == c { FindPartsData.edit-row = -1; }
+                            FindPartsData.cell-edited(i, c, t);
+                            keys.focus();
+                        }
+                        HorizontalLayout {
+                            Rectangle {
+                                width: root.first;
+                                TouchArea { clicked => { click(); } double-clicked => { twice(0); } }
+                                HorizontalLayout {
+                                    padding-left: 7px;
+                                    spacing: 2px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            border-radius: 9px;
+                                            border-width: row.kept ? 0px : 1.5px;
+                                            border-color: #9AA0A6;
+                                            background: row.kept ? #1F6FFF : transparent;
+                                            accessible-role: checkbox;
+                                            accessible-checkable: true;
+                                            accessible-checked: row.kept;
+                                            accessible-label: "Keep" + row.label;
+                                            accessible-action-default => { FindPartsData.row-clicked(i); }
+                                            if row.kept: Path {
+                                                width: 18px;
+                                                height: 18px;
+                                                viewbox-width: 18;
+                                                viewbox-height: 18;
+                                                commands: "M5 9.3 L8 12.2 L13.2 6.4";
+                                                stroke: white;
+                                                stroke-width: 1.8px;
+                                            }
+                                        }
+                                    }
+                                    Text { text: row.label; color: row.own-colour ? row.colour : Theme.text; font-weight: row.own-colour ? 700 : 400; vertical-alignment: center; }
+                                }
+                            }
+                            PartCell {
+                                width: root.second;
+                                text: row.found; ink: ink; struck: !row.kept; tip: row.found-tip; label: "Text";
+                                editing: FindPartsData.edit-row == i && FindPartsData.edit-column == 1;
+                                clicked => { click(); }
+                                double-clicked => { twice(1); }
+                                done(t) => { typed(1, t); }
+                                given-up => { FindPartsData.edit-row = -1; keys.focus(); }
+                            }
+                            PartCell {
+                                width: root.third;
+                                text: row.name; ink: ink; struck: !row.kept; tip: row.name-tip; label: "Name";
+                                editing: FindPartsData.edit-row == i && FindPartsData.edit-column == 2;
+                                clicked => { click(); }
+                                double-clicked => { twice(2); }
+                                done(t) => { typed(2, t); }
+                                given-up => { FindPartsData.edit-row = -1; keys.focus(); }
+                            }
+                            if !FindPartsData.of-text: Rectangle {
+                                width: root.last;
+                                NumberField {
+                                    x: 2px;
+                                    width: parent.width - 6px;
+                                    minimum: 0.05;
+                                    maximum: 0.99;
+                                    step: 0.05;
+                                    decimals: 2;
+                                    value: row.least;
+                                    tip: row.least-tip;
+                                    label: "Threshold" + row.label;
+                                    edited(v) => { FindPartsData.threshold-edited(i, v); }
+                                }
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.divider; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component FindPartsPanel inherits Rectangle {
+    min-width: 360px;
+    min-height: 420px;
+    background: Theme.bg;
+    accessible-role: groupbox;
+    accessible-label: FindPartsData.title;
+    property <length> need: ceil(max(area-row.preferred-width, buttons.preferred-width) / 1px) * 1px + 28px;
+    changed need => { FindPartsData.least = need; }
+    init => { FindPartsData.least = need; }
+    FocusScope {
+        key-pressed(e) => { if e.text == Key.Escape { FindPartsData.close(); return accept; } reject }
+        VerticalLayout {
+            padding: 14px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 8px;
+            Hint { text: "Find what is in an area of the picture, adjust the boxes, and add a separate check for each one you keep."; }
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Find"; color: Theme.text; vertical-alignment: center; }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    choices: FindPartsData.modes;
+                    index <=> FindPartsData.mode;
+                    label: "Find";
+                    tip: "What to find in the area, and which check each kept box becomes";
+                    chosen(i, _) => { FindPartsData.mode-chosen(i); }
+                }
+            }
+            area-row := HorizontalLayout {
+                spacing: 6px;
+                Text { text: FindPartsData.area; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Button { text: "Draw area..."; tip: "Drag a box round the part of the picture to search - it can then be moved and resized on the picture"; clicked => { FindPartsData.draw-area(); } }
+                Button { text: "Whole picture"; clicked => { FindPartsData.whole-picture(); } }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Area angle"; color: Theme.text; vertical-alignment: center; }
+                NumberField {
+                    width: 120px;
+                    minimum: -180;
+                    maximum: 180;
+                    decimals: 1;
+                    step: 0.1;
+                    unit: " deg";
+                    label: "Area angle";
+                    value <=> FindPartsData.angle;
+                    enabled: FindPartsData.can-turn;
+                    edited(v) => { FindPartsData.angle-edited(v); }
+                }
+            }
+            Button { text: FindPartsData.find-text; primary: true; enabled: FindPartsData.can-find; clicked => { FindPartsData.find(); } }
+            if FindPartsData.searching: ProgressBar { value: FindPartsData.progress; }
+            Body { text: FindPartsData.status; }
+            if !FindPartsData.of-text: HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Sensitivity"; color: Theme.text; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Slider {
+                        horizontal-stretch: 1;
+                        value <=> FindPartsData.sensitivity;
+                        label: "Sensitivity";
+                        tip: "Higher finds fainter parts - and more things that are not parts";
+                        edited(v) => { FindPartsData.sensitivity-edited(v); }
+                    }
+                }
+                Text { width: 24px; text: Math.round(FindPartsData.sensitivity); color: Theme.text; vertical-alignment: center; }
+                CheckBox {
+                    text: "Parts at any angle";
+                    checked <=> FindPartsData.any-angle;
+                    tip: "Also look for parts turned on the board (or a board placed at an angle): the picture is searched turned every 22.5 degrees as well. About 2-3 times slower. Turning the area to match the parts always works, ticked or not.";
+                    toggled(on) => { FindPartsData.any-angle-toggled(on); }
+                }
+            }
+            PartsTable { }
+            if FindPartsData.reads: HorizontalLayout {
+                Text { text: "Reading confidence for these checks"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                NumberField {
+                    width: 92px;
+                    minimum: 0.05;
+                    maximum: 0.99;
+                    step: 0.05;
+                    decimals: 2;
+                    value <=> FindPartsData.confidence;
+                    label: "Reading confidence";
+                    tip: "Lines read with less confidence than this are not trusted - for every text check added";
+                    edited(v) => { FindPartsData.confidence-edited(v); }
+                }
+            }
+            if !FindPartsData.of-text: HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: "Find all like this...";
+                    enabled: FindPartsData.can-like;
+                    tip: "Drag a box round one part: every copy of it in the area is found, turned or not - for rows of identical parts";
+                    clicked => { FindPartsData.draw-like(); }
+                }
+                Text { text: "alike"; color: Theme.text; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Slider {
+                        horizontal-stretch: 1;
+                        minimum: 40;
+                        maximum: 95;
+                        value <=> FindPartsData.alike;
+                        label: "alike";
+                        tip: "How alike a copy must be (correlation)";
+                        edited(v) => { FindPartsData.alike-edited(v); }
+                    }
+                }
+                Text { width: 30px; text: (FindPartsData.alike / 100).to-fixed(2); color: Theme.text; vertical-alignment: center; }
+            }
+            if !FindPartsData.of-text: CheckBox {
+                text: "Also check each part sits right (lifted, tilted parts fail)";
+                checked <=> FindPartsData.seated;
+                wraps: true;
+                tip: "Part present alone only asks whether a part is there - a lifted or tilted part is. Ticked, each check also fails a part found away from its place or looking different from the reference part in a patch (raised end, missing solder).";
+                toggled(on) => { FindPartsData.seated-toggled(on); }
+            }
+            buttons := HorizontalLayout {
+                spacing: 4px;
+                Button { text: "Keep all"; min-width: self.preferred-width; clicked => { FindPartsData.keep-all(true); } }
+                Button { text: "Drop all"; min-width: self.preferred-width; clicked => { FindPartsData.keep-all(false); } }
+                Button { text: "Close"; min-width: self.preferred-width; clicked => { FindPartsData.close(); } }
+                Button { text: FindPartsData.add-text; tip: FindPartsData.add-text; primary: true; horizontal-stretch: 1; enabled: FindPartsData.can-add; clicked => { FindPartsData.add(); } }
+            }
+        }
+    }
+}
+
+export global PictureData {
+    in property <string> stats;
+    in-out property <float> level;
+    in property <bool> lit;
+    in-out property <float> ms;
+    in-out property <float> ms-slider;
+    in-out property <float> gain;
+    in property <float> gain-min;
+    in property <float> gain-max: 48;
+    in property <int> gain-decimals: 1;
+    in property <string> gain-unit;
+    in-out property <bool> gain-own;
+    in-out property <bool> clear;
+    in-out property <float> black;
+    in-out property <float> white;
+    in-out property <float> colour;
+    in property <bool> busy;
+    callback level-edited(float);
+    callback ms-edited(float);
+    callback ms-slid(float);
+    callback gain-edited(float);
+    callback gain-own-toggled(bool);
+    callback clear-toggled(bool);
+    callback black-edited(float);
+    callback white-edited(float);
+    callback colour-edited(float);
+    callback auto-levels();
+    callback ai();
+    callback use-as-reference();
+    callback save();
+    callback close();
+}
+
+component Line inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 6px;
+    Text { width: 66px; text: root.text; color: Theme.text; vertical-alignment: center; }
+    @children
+}
+component Level inherits Line {
+    in-out property <float> value;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <string> words;
+    in property <bool> enabled;
+    callback edited(float);
+    VerticalLayout { alignment: center; horizontal-stretch: 1; Slider { horizontal-stretch: 1; min-width: 110px; value <=> root.value; minimum: root.minimum; maximum: root.maximum; enabled: root.enabled; label: root.text; edited(v) => { root.edited(v); } } }
+    Text { width: 44px; text: root.words; color: Theme.text; vertical-alignment: center; }
+}
+
+export component PictureSettingsPanel inherits Rectangle {
+    min-width: 300px;
+    min-height: 260px;
+    background: Theme.bg;
+    accessible-role: groupbox;
+    accessible-label: "Picture settings";
+    property <bool> on: !PictureData.busy;
+    ScrollView {
+        VerticalLayout {
+            padding: 12px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 8px;
+            SectionTitle { text: "Picture settings"; }
+            Hint { text: "Live camera picture on the left - zoom and drag it as any picture. These settings are this job's own."; }
+            light := Line {
+                text: "Light";
+                property <string> why: PictureData.lit ? "" : "The light is not controlled by Vision Station (Settings > Light)";
+                VerticalLayout { alignment: center; horizontal-stretch: 1; Slider { horizontal-stretch: 1; min-width: 110px; maximum: 255; value <=> PictureData.level; enabled: root.on && PictureData.lit; label: "Light"; tip: light.why; edited(v) => { PictureData.level-edited(v); } } }
+                NumberField { width: 92px; maximum: 255; value <=> PictureData.level; enabled: root.on && PictureData.lit; label: "Light level"; tip: light.why; edited(v) => { PictureData.level-edited(v); } }
+            }
+            Line {
+                text: "Exposure";
+                VerticalLayout { alignment: center; horizontal-stretch: 1; Slider { horizontal-stretch: 1; min-width: 110px; minimum: 1; maximum: 2000; value <=> PictureData.ms-slider; enabled: root.on; label: "Exposure"; edited(v) => { PictureData.ms-slid(v); } } }
+                NumberField { width: 110px; minimum: 0.1; maximum: 200; decimals: 2; step: 0.5; unit: " ms"; value <=> PictureData.ms; enabled: root.on; label: "Exposure time"; edited(v) => { PictureData.ms-edited(v); } }
+            }
+            Line {
+                text: "Gain";
+                NumberField {
+                    width: 110px;
+                    minimum: PictureData.gain-min;
+                    maximum: PictureData.gain-max;
+                    decimals: PictureData.gain-decimals;
+                    unit: PictureData.gain-unit;
+                    value <=> PictureData.gain;
+                    enabled: root.on && !PictureData.gain-own;
+                    label: "Gain";
+                    edited(v) => { PictureData.gain-edited(v); }
+                }
+                CheckBox {
+                    text: "Camera's own";
+                    checked <=> PictureData.gain-own;
+                    enabled: root.on;
+                    tip: "Use the gain set in Settings > Camera for this job. More gain brightens a dark picture but adds noise - prefer light or exposure.";
+                    toggled(v) => { PictureData.gain-own-toggled(v); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            CheckBox { text: "Clearer picture (levels and colour)"; checked <=> PictureData.clear; enabled: root.on; toggled(v) => { PictureData.clear-toggled(v); } }
+            Level { text: "Black"; maximum: 80; value <=> PictureData.black; words: Math.round(PictureData.black); enabled: root.on && PictureData.clear; edited(v) => { PictureData.black-edited(v); } }
+            Level { text: "White"; minimum: 120; maximum: 255; value <=> PictureData.white; words: Math.round(PictureData.white); enabled: root.on && PictureData.clear; edited(v) => { PictureData.white-edited(v); } }
+            Level { text: "Colour"; minimum: 50; maximum: 200; value <=> PictureData.colour; words: Math.round(PictureData.colour) + " %"; enabled: root.on && PictureData.clear; edited(v) => { PictureData.colour-edited(v); } }
+            Line {
+                Button { text: "Auto levels"; horizontal-stretch: 1; enabled: root.on && PictureData.clear; tip: "Black and white points from the live picture"; clicked => { PictureData.auto-levels(); } }
+            }
+            Button { text: "Let the AI choose..."; enabled: root.on; tip: "Try light levels and exposures, judge each picture with the AI, and take a new good reference at the best"; clicked => { PictureData.ai(); } }
+            Hint { text: PictureData.stats; }
+            Rectangle { vertical-stretch: 1; }
+            Hint { text: "Checks compare with the good reference: after a change, take it again."; }
+            Button { text: "Use as good reference"; enabled: root.on; tip: "Save these settings and make the live picture this job's good reference - a GOOD part must be under the camera"; clicked => { PictureData.use-as-reference(); } }
+            HorizontalLayout {
+                Button { text: "Close"; enabled: root.on; tip: "Close without saving"; clicked => { PictureData.close(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Save"; primary: true; enabled: root.on; clicked => { PictureData.save(); } }
+            }
+        }
+    }
+}

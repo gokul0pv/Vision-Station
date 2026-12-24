@@ -1,0 +1,250 @@
+// Live Camera: one slim header, the picture, and a side panel in sections.
+import { Theme, AppWindow, Slider, NumberField, ComboBox, Switch, Icon, ToolButton, ScrollView, Tip } from "@vs/all.slint";
+import { VisionDisplay } from "@canvas/display.slint";
+
+component Caps inherits Text {
+    color: Theme.text-disabled;
+    font-size: 8pt;
+    font-weight: 700;
+    letter-spacing: 1.4px;
+    vertical-alignment: center;
+}
+component Dim inherits Text { color: Theme.text-disabled; vertical-alignment: center; }
+component Rule inherits VerticalLayout {
+    padding-top: 14px;
+    padding-bottom: 14px;
+    Rectangle { height: 1px; background: Theme.divider; }
+}
+component HeadButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> tip;
+    in property <bool> primary;
+    in property <bool> checked;
+    callback clicked();
+    width: 38px;
+    height: 38px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: primary || checked ? Theme.accent : Theme.stroke;
+    background: primary ? (area.has-hover ? Theme.accent-hover : Theme.accent) : checked ? Theme.accent : area.has-hover ? Theme.control-hover : Theme.control;
+    accessible-role: button;
+    accessible-label: root.icon;
+    accessible-checkable: root.icon == "pause";
+    accessible-checked: root.checked;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => { if e.text == " " || e.text == "\n" { root.clicked(); return accept; } reject }
+        area := TouchArea { clicked => { root.clicked(); } }
+    }
+    if keys.has-focus: Rectangle { x: -2px; y: -2px; width: 42px; height: 42px; border-radius: 11px; border-width: 1px; border-color: Theme.accent; }
+    Icon { name: root.icon; size: 20px; colour: root.primary ? white : root.checked ? Theme.on-accent : Theme.text; }
+    Tip { text: root.tip; }
+}
+
+export component LiveWindow inherits AppWindow {
+    title: "Live Camera";
+    preferred-width: 1100px;
+    preferred-height: 760px;
+    min-width: 760px;
+    min-height: 480px;
+    in-out property <float> camera;
+    in property <string> name;
+    in property <string> rate;
+    in property <string> status;
+    in-out property <float> exposure;
+    in property <float> exposure-min: 0.05;
+    in property <float> exposure-max: 5000;
+    in-out property <float> exposure-slider;
+    in property <string> exposure-tip;
+    in property <bool> can-expose;
+    in-out property <float> gain;
+    in property <float> gain-min;
+    in property <float> gain-max: 5000;
+    in property <int> gain-decimals: 1;
+    in-out property <float> gain-slider;
+    in property <string> gain-label;
+    in property <bool> can-set;
+    in-out property <bool> auto;
+    in-out property <int> overlay;
+    in property <[string]> overlays;
+    in property <bool> paused;
+    in property <bool> light;
+    in-out property <bool> lit;
+    in property <string> light-state;
+    in property <string> light-note;
+    in-out property <float> level;
+    callback camera-chosen(float);
+    callback exposure-typed(float);
+    callback exposure-slid(float);
+    callback gain-typed(float);
+    callback gain-slid(float);
+    callback typed();
+    callback auto-toggled(bool);
+    callback overlay-chosen(int);
+    callback level-edited(float);
+    callback light-toggled(bool);
+    callback fit();
+    callback pause();
+    callback save();
+    callback settings();
+    property <string> gain-tip: "Electronic brightening: adds noise. Prefer exposure or light.";
+    property <string> level-tip: "The light's brightness (0-255), changed as you move it and kept as the brightness in Settings > Light. A job taught from a camera picture uses that picture's level when it runs.";
+
+    VerticalLayout {
+        Rectangle {
+            vertical-stretch: 0;
+            background: Theme.layer;
+            HorizontalLayout {
+                padding: 10px;
+                padding-left: 16px;
+                padding-right: 14px;
+                spacing: 10px;
+                VerticalLayout { alignment: center; Icon { name: "image_source"; size: 22px; } }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Caps { text: "LIVE CAMERA"; }
+                    Text { text: root.name; color: Theme.text; font-size: 11pt; font-weight: 600; overflow: elide; }
+                }
+                Rectangle {
+                    width: max(96px, rate.preferred-width + 22px);
+                    height: 38px;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.stroke;
+                    background: Theme.control;
+                    rate := Text { text: root.rate; color: Theme.text; }
+                }
+                HeadButton { icon: "fit"; tip: "Fit the picture to the window"; clicked => { root.fit(); } }
+                HeadButton { icon: "pause"; tip: "Pause / resume the picture"; checked: root.paused; clicked => { root.pause(); } }
+                HeadButton { icon: "save"; primary: true; tip: "Save the frame at full resolution (with its light level) -- for example as a job's reference image"; clicked => { root.save(); } }
+                HeadButton { icon: "gear"; tip: "Camera settings: the IP address and every setting -- white balance, trigger, sensor region, network"; clicked => { root.settings(); } }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.divider; }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            VisionDisplay { canvas-id: 0; horizontal-stretch: 1; }
+            Rectangle {
+                width: 330px;
+                background: Theme.layer;
+                Rectangle { x: 0px; width: 1px; background: Theme.divider; }
+                ScrollView {
+                    VerticalLayout {
+                        padding: 16px;
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        alignment: start;
+                        VerticalLayout {
+                            spacing: 10px;
+                            Caps { text: "CAMERA"; }
+                            NumberField {
+                                horizontal-stretch: 1;
+                                prefix: "Camera ";
+                                maximum: 16;
+                                value <=> root.camera;
+                                label: "Camera";
+                                tip: "Which camera: its address and settings are under Settings > Camera (0 = the first, or only, camera)";
+                                edited(v) => { root.camera-chosen(v); }
+                            }
+                        }
+                        Rule { }
+                        VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Caps { text: "EXPOSURE"; horizontal-stretch: 1; }
+                                Dim { text: "Auto"; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        checked <=> root.auto;
+                                        enabled: root.can-set;
+                                        label: "Auto";
+                                        tip: "Let the camera choose the exposure -- for looking around only; turn it off before inspecting";
+                                        toggled(on) => { root.auto-toggled(on); }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Dim { text: "Time"; width: 78px; }
+                                VerticalLayout { alignment: center; horizontal-stretch: 1; Slider { maximum: 1000; value <=> root.exposure-slider; enabled: root.can-expose; label: "Time"; tip: root.exposure-tip; edited(v) => { root.exposure-slid(v); } } }
+                                NumberField {
+                                    width: 110px;
+                                    minimum: root.exposure-min;
+                                    maximum: root.exposure-max;
+                                    decimals: 2;
+                                    step: 5;
+                                    unit: " ms";
+                                    value <=> root.exposure;
+                                    enabled: root.can-expose;
+                                    label: "Exposure";
+                                    tip: root.exposure-tip;
+                                    edited(v) => { root.exposure-typed(v); }
+                                    finished(_) => { root.typed(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Dim { text: root.gain-label; width: 78px; }
+                                VerticalLayout { alignment: center; horizontal-stretch: 1; Slider { maximum: 1000; value <=> root.gain-slider; enabled: root.can-set; label: "Gain slider"; tip: root.gain-tip; edited(v) => { root.gain-slid(v); } } }
+                                NumberField {
+                                    width: 110px;
+                                    minimum: root.gain-min;
+                                    maximum: root.gain-max;
+                                    decimals: root.gain-decimals;
+                                    value <=> root.gain;
+                                    enabled: root.can-set;
+                                    label: "Gain";
+                                    tip: root.gain-tip;
+                                    edited(v) => { root.gain-typed(v); }
+                                    finished(_) => { root.typed(); }
+                                }
+                            }
+                        }
+                        Rule { }
+                        VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Caps { text: "LIGHT"; horizontal-stretch: 1; }
+                                Dim { text: root.light-state; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch { checked <=> root.lit; enabled: root.light; label: "Light"; tip: "Switch the light on or off now"; toggled(on) => { root.light-toggled(on); } }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Dim { text: "Level"; width: 78px; }
+                                VerticalLayout { alignment: center; horizontal-stretch: 1; Slider { maximum: 255; value <=> root.level; enabled: root.light; colour: #f5b301; label: "Level"; tip: root.level-tip; edited(v) => { root.level-edited(v); } } }
+                                NumberField { width: 110px; maximum: 255; value <=> root.level; enabled: root.light; label: "Light level"; tip: root.level-tip; edited(v) => { root.level-edited(v); } }
+                            }
+                            Dim { text: root.light-note; wrap: word-wrap; }
+                        }
+                        Rule { }
+                        VerticalLayout {
+                            spacing: 10px;
+                            Caps { text: "GUIDE"; }
+                            ComboBox { choices: root.overlays; index <=> root.overlay; label: "Guide"; tip: "Lines over the picture for lining the part up"; chosen(i, _) => { root.overlay-chosen(i); } }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 0;
+            background: Theme.layer;
+            Rectangle { y: 0px; height: 1px; background: Theme.divider; }
+            VerticalLayout {
+                padding: 6px;
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-bottom: 7px;
+                Text { text: root.status; color: Theme.text; overflow: elide; accessible-role: text; accessible-label: root.status; }
+            }
+        }
+    }
+}

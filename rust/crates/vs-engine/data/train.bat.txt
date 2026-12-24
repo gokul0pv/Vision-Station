@@ -1,0 +1,16 @@
+@echo off
+rem Train this dataset with Vision on Rust, then export it to ONNX for the line.
+rem vforge.exe: beside this file, on PATH, or set VFORGE to its full path
+rem (an installed Vision Station has it in models\forge\).
+setlocal
+cd /d "%~dp0"
+if "%VFORGE%"=="" (
+  if exist "%~dp0vforge.exe" (set "VFORGE=%~dp0vforge.exe") else (set "VFORGE=vforge.exe")
+)
+rem size n (fastest) .. l; 640 px; mirror off: a mirrored board is a different part
+"%VFORGE%" train --data data.yaml --out runs --size n --imgsz 640 --epochs 150 ^
+  --batch 16 --patience 40 --degrees 8 --translate 0.08 --scale 0.25 --fliplr 0
+if errorlevel 1 (echo Training failed. & pause & exit /b 1)
+echo.
+echo Copy runs\best.onnx to projects\^<model^>\models\
+pause

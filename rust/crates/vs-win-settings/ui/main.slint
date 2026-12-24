@@ -1,0 +1,208 @@
+import { Theme, AppWindow, Button, List, ListRow, ScrollPage, PageHeader, MenuPopup, MenuRow, CheckBox, NumberField, GroupBox, DialogButtons, Hint, Mono } from "@vs/all.slint";
+import { FormView, GroupView, ColourView, CellView, RowView } from "form.slint";
+export { Theme }
+
+export struct PageView { title: string, subtitle: string, can-restore: bool, groups: [GroupView], colours: [ColourView] }
+
+// Enter is the default button's wherever the focus is, as in Qt's dialogs. A
+// number typed before it counts: the field is left first.
+component DialogKeys inherits FocusScope {
+    in-out property <bool> enter-types;      // the focus is in a text of several lines
+    callback enter();
+    callback escape();
+    init => { self.focus(); }                // Enter and Escape before anything was clicked
+    capture-key-pressed(e) => {
+        if e.text == Key.Return && !root.enter-types { root.focus(); root.enter(); return accept; }
+        reject
+    }
+    key-pressed(e) => {
+        if e.text == Key.Escape { root.escape(); return accept; }
+        reject
+    }
+}
+
+export component SettingsWindow inherits AppWindow {
+    title: "Settings";
+    preferred-width: 900px;
+    preferred-height: 700px;
+    min-width: 760px;
+    min-height: 520px;
+    in property <[ListRow]> names;
+    in property <[PageView]> pages;
+    in-out property <int> page;
+    in property <bool> busy;                 // settings are being applied
+    in property <[MenuRow]> found;           // the cameras of Find...
+    callback toggled(page: int, id: string, on: bool);
+    callback number(page: int, id: string, v: float);
+    callback chosen(page: int, id: string, i: int);
+    callback typed(page: int, id: string, t: string);
+    callback clicked(page: int, id: string, x: length, y: length);
+    callback picked(page: int, id: string, hex: string);
+    callback custom(page: int, id: string);
+    callback restore(page: int);
+    callback camera-chosen(address: string);
+    callback scanner(text: string);          // from Rust: how its search goes
+    callback cancel();
+    callback apply();
+    callback done();
+    public function focus-it() { keys.focus(); }
+    public function show-found(x: length, y: length) { menu.open(x, y); }
+    keys := DialogKeys {
+        enter => { if !root.busy { root.done(); } }
+        escape => { root.cancel(); }
+        HorizontalLayout {
+            VerticalLayout {
+                width: 209px;
+                padding: 10px;
+                padding-top: 20px;
+                padding-bottom: 12px;
+                List { rows: root.names; sidebar: true; current <=> root.page; }
+            }
+            Rectangle { width: 1px; background: Theme.stroke; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Rectangle {
+                    vertical-stretch: 1;
+                    for p[i] in root.pages: ScrollPage {
+                        visible: root.page == i;
+                        width: parent.width;
+                        height: parent.height;
+                        VerticalLayout {
+                            padding-left: 28px;
+                            padding-right: 28px;
+                            padding-top: 22px;
+                            padding-bottom: 24px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                PageHeader { horizontal-stretch: 1; title: p.title; subtitle: p.subtitle; }
+                                VerticalLayout {
+                                    alignment: start;
+                                    Button { text: "Restore defaults"; tip: "Put this page's settings back as they were when installed"; enabled: p.can-restore; clicked => { root.restore(i); } }
+                                }
+                            }
+                            FormView {
+                                groups: p.groups; colours: p.colours;
+                                toggled(id, on) => { root.toggled(i, id, on); }
+                                number(id, v) => { root.number(i, id, v); }
+                                chosen(id, n) => { root.chosen(i, id, n); }
+                                typed(id, t) => { root.typed(i, id, t); }
+                                clicked(id, x, y) => { root.clicked(i, id, x, y); }
+                                picked(id, h) => { root.picked(i, id, h); }
+                                custom(id) => { root.custom(i, id); }
+                                typing(on) => { keys.enter-types = on; }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.stroke; }
+                HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    alignment: end;
+                    Button { min-width: 84px; text: "Cancel"; clicked => { root.cancel(); } }
+                    Button { min-width: 84px; text: "Apply"; enabled: !root.busy; clicked => { root.apply(); } }
+                    Button { min-width: 84px; text: "Done"; primary: true; enabled: !root.busy; clicked => { root.done(); } }
+                }
+            }
+        }
+    }
+    menu := MenuPopup { entries: root.found; icons: false; chosen(id) => { root.camera-chosen(id); } }
+}
+
+// The barcode settings, from the Run view.
+export component BarcodeWindow inherits AppWindow {
+    title: "Barcode check";
+    preferred-width: 640px;
+    preferred-height: 780px;
+    min-width: 520px;
+    min-height: 400px;
+    in property <[GroupView]> groups;
+    callback toggled(id: string, on: bool);
+    callback number(id: string, v: float);
+    callback chosen(id: string, i: int);
+    callback typed(id: string, t: string);
+    callback scanner(text: string);
+    callback cancel();
+    callback done();
+    DialogKeys {
+        enter => { root.done(); }
+        escape => { root.cancel(); }
+        VerticalLayout {
+            padding-bottom: 16px;
+            spacing: 8px;
+            ScrollPage {
+                VerticalLayout {
+                    padding: 10px;
+                    padding-left: 22px;
+                    padding-right: 22px;
+                    FormView {
+                        groups: root.groups;
+                        toggled(id, on) => { root.toggled(id, on); }
+                        number(id, v) => { root.number(id, v); }
+                        chosen(id, n) => { root.chosen(id, n); }
+                        typed(id, t) => { root.typed(id, t); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 22px;
+                padding-right: 22px;
+                spacing: 8px;
+                alignment: end;
+                Button { text: "Cancel"; clicked => { root.cancel(); } }
+                Button { text: "Done"; primary: true; clicked => { root.done(); } }
+            }
+        }
+    }
+}
+
+// The TCP/IP line interface of the open application.
+export component CommunicationWindow inherits AppWindow {
+    title: "Communication";
+    preferred-width: 560px;
+    preferred-height: 360px;
+    min-width: 460px;
+    min-height: 340px;
+    in-out property <bool> listens;
+    in-out property <int> port: 3000;
+    in-out property <bool> broadcast;
+    /// not empty: nothing can be changed
+    in property <string> why;
+    callback ok();
+    callback cancel();
+    DialogKeys {
+        enter => { root.ok(); }
+        escape => { root.cancel(); }
+        VerticalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-top: 16px;
+            padding-bottom: 14px;
+            spacing: 8px;
+            HorizontalLayout { alignment: start; CheckBox { text: "Listen for the line on TCP/IP"; checked <=> root.listens; enabled: root.why == ""; } }
+            VerticalLayout {
+                padding-left: 26px;
+                spacing: 8px;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    Text { text: "Port:"; color: root.listens ? Theme.text : Theme.text-disabled; vertical-alignment: center; }
+                    NumberField { width: 110px; label: "Port"; minimum: 1; maximum: 65535; value: root.port; enabled: root.listens; edited(v) => { root.port = v; } }
+                }
+                HorizontalLayout { alignment: start; CheckBox { text: "Send every run's results to all connected clients"; checked <=> root.broadcast; enabled: root.listens; } }
+            }
+            if root.why != "": Hint { text: root.why; }
+            Rectangle { height: 6px; }
+            GroupBox {
+                title: "Commands the line can send";
+                Mono { text: "TRIGGER  or  TRIGGER <job>\n\u{a0}\u{a0}\u{2192} RESULT <job> <PASS|FAIL|ERROR> <ms> <failed tools>\n\u{a0}\u{a0}\u{2192} DONE <verdict>\nGET <job>.<tool>.<value>\nSTATUS \u{a0} PING \u{a0} VERSION"; }
+                Hint { text: "One command per line. GET reads a value from the last run; a trigger that arrives during an inspection is answered BUSY."; }
+            }
+            Rectangle { vertical-stretch: 1; }
+            DialogButtons { ok => { root.ok(); } cancel => { root.cancel(); } }
+        }
+    }
+}

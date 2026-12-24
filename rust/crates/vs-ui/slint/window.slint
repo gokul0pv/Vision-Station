@@ -1,0 +1,19 @@
+// What every window inherits: page colour, typeface, and the cover that keeps
+// clicks out while another window waits for an answer.
+import { Theme } from "theme.slint";
+
+export component AppWindow inherits Window {
+    background: Theme.page;
+    default-font-family: Theme.font;
+    default-font-size: 9.75pt;
+    icon: @image-url("../assets/icon/vision_station_256.png");
+    @children
+    if Theme.blocked: cover := FocusScope {
+        init => { self.focus(); }
+        capture-key-pressed(e) => { accept }
+        TouchArea {
+            clicked => { Theme.blocked-clicked(); }
+            scroll-event(e) => { accept }
+        }
+    }
+}

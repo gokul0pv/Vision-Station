@@ -1,0 +1,169 @@
+// A page of settings from data (src/form.rs): what the user changes goes into
+// the model and is told by a callback.
+import { Theme, Button, ButtonKind, Switch, NumberField, ComboBox, TextField, TextArea, RadioButton, ColourPicker, Swatch, PageHeader, FormGroup, FormRow, FormWide, Small, StatusLine } from "@vs/all.slint";
+
+export enum CellKind { switch, number, choice, text, area, button, radio, words, colour }
+export enum Look { plain, status, help, mono }
+export struct CellView {
+    id: string,
+    kind: CellKind,
+    look: Look,
+    text: string,
+    on: bool,
+    value: float,
+    minimum: float,
+    maximum: float,
+    step: float,
+    decimals: int,
+    unit: string,
+    special: string,
+    choices: [string],
+    index: int,
+    editable: bool,
+    enabled: bool,
+    wide: length,
+    tip: string,
+    placeholder: string,
+    tone: string,
+    caption: string,
+    label: string,
+}
+export struct RowView { label: string, help: string, wide: bool, stack: bool, shown: bool, first: bool, tall: bool, fill: bool, cells: [CellView] }
+export struct GroupView { title: string, footer: string, rows: [RowView] }
+export struct ColourView { colour: color, hex: string, ink: color, name: string, recent: [Swatch], swatches: [Swatch] }
+
+component CellBox inherits HorizontalLayout {
+    in property <CellView> c;                // what does not change by itself
+    in property <ColourView> colours;
+    in-out property <string> text;
+    in-out property <float> value;
+    in-out property <bool> on;
+    in-out property <int> index;
+    callback toggled(on: bool);
+    callback number(v: float);
+    callback chosen(i: int);
+    callback typed(t: string);
+    callback clicked(x: length, y: length);
+    callback picked(hex: string);
+    callback custom();
+    callback typing(on: bool);               // in a text of several lines
+    horizontal-stretch: (c.kind == CellKind.words && c.look != Look.plain) || (c.kind == CellKind.text && c.wide == 0px) || c.kind == CellKind.area ? 1 : 0;
+
+    if c.kind == CellKind.switch: VerticalLayout { alignment: center; Switch { checked <=> root.on; enabled: c.enabled; tip: c.tip; label: c.label; toggled(on) => { root.toggled(on); } } }
+    if c.kind == CellKind.number: NumberField {
+        min-width: min(120px, c.wide);
+        preferred-width: c.wide;
+        max-width: c.wide;
+        value <=> root.value; minimum: c.minimum; maximum: c.maximum; step: c.step; decimals: c.decimals; unit: c.unit; special: c.special;
+        enabled: c.enabled; tip: c.tip; label: c.label;
+        edited(v) => { root.number(v); }
+    }
+    if c.kind == CellKind.choice: ComboBox {
+        min-width: min(120px, c.wide);
+        preferred-width: c.wide;
+        max-width: c.wide;
+        horizontal-stretch: 1;
+        choices: c.choices; index <=> root.index; editable: c.editable; text <=> root.text;
+        enabled: c.enabled; tip: c.tip; label: c.label;
+        chosen(i, t) => { root.chosen(i); }
+        edited(t) => { root.typed(t); }
+    }
+    if c.kind == CellKind.text: TextField {
+        min-width: min(120px, c.wide == 0px ? 120px : c.wide);
+        preferred-width: c.wide == 0px ? 300px : c.wide;
+        max-width: c.wide == 0px ? 10000px : c.wide;
+        text <=> root.text; placeholder: c.placeholder; mono: c.look == Look.mono;
+        enabled: c.enabled; tip: c.tip; label: c.label;
+        edited(t) => { root.typed(t); }
+    }
+    if c.kind == CellKind.area: TextArea {
+        min-height: 275px;
+        init => { self.focus-it(); }         // "Edit layout..." was pressed
+        text <=> root.text; mono: true; wraps: false; enabled: c.enabled; label: c.label;
+        edited(t) => { root.typed(t); }
+        changed has-focus => { root.typing(self.has-focus); }
+    }
+    if c.kind == CellKind.button: VerticalLayout {
+        alignment: center;
+        b := Button {
+            min-width: max(c.wide, self.preferred-width);
+            text: c.text; enabled: c.enabled; tip: c.tip; checked: c.on;
+            clicked => { root.clicked(self.absolute-position.x, self.absolute-position.y + self.height); }
+        }
+    }
+    if c.kind == CellKind.radio: VerticalLayout { alignment: center; RadioButton { text: c.text; checked: c.on; enabled: c.enabled; tip: c.tip; clicked => { root.toggled(true); } } }
+    if c.kind == CellKind.words && c.look == Look.plain: Text { text: c.text; color: Theme.text; vertical-alignment: center; }
+    if c.kind == CellKind.words && c.look != Look.plain: Text {
+        horizontal-stretch: 1;
+        text: c.text;
+        color: c.look == Look.mono ? Theme.text2 : c.look == Look.help && c.tone == "" ? Theme.text3 : Theme.tone-text(c.tone);
+        font-family: c.look == Look.mono ? Theme.mono : Theme.font;
+        font-size: c.look == Look.help ? Theme.t-small : Theme.t-body;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    if c.kind == CellKind.colour: ColourPicker {
+        colour: root.colours.colour; hex: root.colours.hex; ink: root.colours.ink; name: root.colours.name;
+        recent: root.colours.recent; swatches: root.colours.swatches;
+        picked(h) => { root.picked(h); }
+        custom => { root.custom(); }
+    }
+}
+
+export component FormView inherits VerticalLayout {
+    in property <[GroupView]> groups;
+    in property <[ColourView]> colours;      // OK and NG
+    callback toggled(id: string, on: bool);
+    callback number(id: string, v: float);
+    callback chosen(id: string, i: int);
+    callback typed(id: string, t: string);
+    callback clicked(id: string, x: length, y: length);
+    callback picked(id: string, hex: string);
+    callback custom(id: string);
+    callback typing(on: bool);
+    spacing: 4px;
+    alignment: start;
+    for g in root.groups: FormGroup {
+        title: g.title;
+        footer: g.footer;
+        for r in g.rows: VerticalLayout {
+            if r.shown && !r.wide: FormRow {
+                first: r.first; label: r.label; help: r.help; tall: r.tall;
+                for c in r.cells: CellBox {
+                    c: c; text <=> c.text; value <=> c.value; on <=> c.on; index <=> c.index;
+                    colours: c.kind == CellKind.colour ? root.colours[c.id == "ngColour" ? 1 : 0] : { };
+                    toggled(v) => { root.toggled(c.id, v); }
+                    number(v) => { root.number(c.id, v); }
+                    chosen(i) => { root.chosen(c.id, i); }
+                    typed(t) => { root.typed(c.id, t); }
+                    clicked(x, y) => { root.clicked(c.id, x, y); }
+                    picked(h) => { root.picked(c.id, h); }
+                    custom => { root.custom(c.id); }
+                }
+            }
+            if r.shown && r.wide: FormWide {
+                first: r.first;
+                if r.stack: VerticalLayout {
+                    spacing: 6px;
+                    for c in r.cells: CellBox { c: c; text <=> c.text; typed(t) => { root.typed(c.id, t); } }
+                }
+                if !r.stack: HorizontalLayout {
+                    spacing: 8px;
+                    for c in r.cells: VerticalLayout {
+                        spacing: 6px;
+                        horizontal-stretch: box.horizontal-stretch;
+                        if c.caption != "": Small { text: c.caption; }
+                        box := CellBox {
+                            c: c; text <=> c.text; value <=> c.value; on <=> c.on; index <=> c.index;
+                            number(v) => { root.number(c.id, v); }
+                            typed(t) => { root.typed(c.id, t); }
+                            typing(on) => { root.typing(on); }
+                            clicked(x, y) => { root.clicked(c.id, x, y); }
+                        }
+                    }
+                    if r.fill: Rectangle { }          // nothing in the row takes the rest
+                }
+            }
+        }
+    }
+}

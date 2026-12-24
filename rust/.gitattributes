@@ -1,0 +1,4 @@
+# cmd.exe loses its place in batch files with Unix line ends
+*.bat text eol=crlf
+/packaging/*.txt text eol=crlf
+/packaging/VisionStation.* text eol=crlf

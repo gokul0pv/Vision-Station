@@ -1,0 +1,33 @@
+{
+  "id": "bottom",
+  "name": "Bottom",
+  "tools": [
+    {
+      "id": "fixture",
+      "type": "align",
+      "params": {
+        "enabled": true,
+        "critical": true,
+        "angle": 0.0,
+        "shape": "rect",
+        "capture": "default",
+        "method": "auto",
+        "min_score": 0.5,
+        "angle_range": [
+          -5,
+          5
+        ],
+        "angle_step": 1.0,
+        "n_features": 2000,
+        "min_inliers": 12,
+        "feature_px": 1400,
+        "roi": [
+          64,
+          42,
+          512,
+          336
+        ]
+      }
+    }
+  ]
+}

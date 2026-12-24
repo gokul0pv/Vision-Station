@@ -1,0 +1,29 @@
+[package]
+name = "vs-win-main"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The main window: running jobs, results, boards, history"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+vs-camera = { path = "../vs-camera" }
+vs-canvas = { path = "../vs-canvas" }
+vs-core = { path = "../vs-core" }
+vs-cv = { path = "../vs-cv" }
+vs-light = { path = "../vs-light" }
+vs-package = { path = "../vs-package" }
+vs-shell = { path = "../vs-shell" }
+vs-station = { path = "../vs-station" }
+vs-ui = { path = "../vs-ui" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+vs-ui-build = { path = "../vs-ui/build" }
+
+[dev-dependencies]
+vs-ui = { path = "../vs-ui", features = ["testing"] }

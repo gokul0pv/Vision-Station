@@ -1,0 +1,355 @@
+// Cards, badges, figures, progress, and the grouped sections of settings pages.
+import { Theme } from "theme.slint";
+import { Icon, Glyph, GlyphKind, Dot } from "icons.slint";
+import { Press, Tip } from "press.slint";
+import { LinkButton } from "buttons.slint";
+
+// Words in the design's text styles.
+export component Title inherits Text { color: Theme.text; font-size: Theme.t-title3; font-weight: 700; overflow: elide; }
+export component PageTitle inherits Text { color: Theme.text; font-size: Theme.t-title1; font-weight: 700; overflow: elide; }
+export component SectionTitle inherits HorizontalLayout {
+    in property <string> text;
+    in property <TextHorizontalAlignment> align: left;
+    padding-left: align == TextHorizontalAlignment.left ? 3px : 0px;
+    padding-top: 2px;
+    padding-bottom: 4px;
+    vertical-stretch: 0;
+    Text { text: root.text; color: Theme.text; font-size: Theme.t-callout; font-weight: 600; overflow: elide; horizontal-alignment: root.align; vertical-alignment: center; }
+}
+export component Body inherits Text { color: Theme.text; wrap: word-wrap; }
+export component Secondary inherits Text { color: Theme.text2; wrap: word-wrap; }
+export component Hint inherits Text { color: Theme.text3; wrap: word-wrap; }
+export component Small inherits Text { color: Theme.text3; font-size: Theme.t-small; wrap: word-wrap; }
+export component Caption inherits Text { color: Theme.text3; font-size: Theme.t-caption; font-weight: 600; overflow: elide; }
+export component Mono inherits Text { color: Theme.text2; font-family: Theme.mono; }
+// A line that says how something went: tone pass, fail, warn or "".
+export component StatusLine inherits Text { in property <string> tone; color: Theme.tone-text(tone); wrap: word-wrap; }
+
+export component Separator inherits Rectangle {
+    in property <bool> vertical;
+    min-width: 1px;
+    min-height: 1px;
+    max-width: vertical ? 1px : 100000px;
+    max-height: vertical ? 100000px : 1px;
+    background: Theme.divider;
+}
+
+// A surface. With `tone` it carries a result: a 4 px strip in its colour at the left.
+export component Card inherits Rectangle {
+    in property <string> tone;
+    in property <bool> large;                // 10 px corners
+    in property <length> pad: 0px;
+    in property <length> spacing: 0px;
+    in property <bool> strip: tone == "pass" || tone == "fail" || tone == "warn";
+    border-radius: large ? Theme.r-large : Theme.r-card;
+    border-width: 1px;
+    border-color: Theme.stroke;
+    background: Theme.layer;
+    if root.strip: Rectangle {
+        x: 0px;
+        width: Theme.strip;
+        clip: true;
+        Rectangle { x: 0px; width: 2 * root.border-radius; border-radius: root.border-radius; background: Theme.tone-mark(root.tone); }
+    }
+    VerticalLayout {
+        padding: root.pad;
+        padding-left: root.pad + (root.strip ? Theme.strip : 0px);
+        spacing: root.spacing;
+        @children
+    }
+}
+
+// ACCEPT / REJECT in a tinted pill.
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "idle";
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 21px;
+    // square, as Qt draws it: design.py's 11px is more than half its height, and Qt then rounds nothing
+    background: Theme.tone-bg(tone);
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        Text { text: root.text; color: Theme.tone-text(root.tone); font-size: Theme.t-small; font-weight: 600; vertical-alignment: center; }
+    }
+}
+// The same, solid with white words: a job's picture.
+export component Pill inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "idle";
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 20px;
+    border-radius: 8px;
+    background: Theme.tone-solid(tone);
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text { text: root.text; color: white; font-size: Theme.t-caption; font-weight: 700; vertical-alignment: center; }
+    }
+}
+
+// A production figure: caption over value.
+export component Kpi inherits Rectangle {
+    in property <string> caption;
+    in property <string> value;
+    in property <string> tone;               // pass or fail colours the value
+    in property <bool> bare;                 // the Run view's: larger, no card
+    in property <string> note;
+    in property <string> tip;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.r-control;
+    // wide enough for any value from the start: "100.0%", "9999 ms"
+    min-width: bare ? 0px : 111px;
+    min-height: bare ? 0px : 46px;
+    border-width: Theme.glass && !bare ? 1px : 0px;
+    border-color: Theme.stroke;
+    background: bare ? transparent : Theme.layer;
+    VerticalLayout {
+        padding-left: root.bare ? 12px : 22px;
+        padding-right: root.bare ? 12px : 24px;
+        padding-top: root.bare ? 0px : 4px;
+        padding-bottom: root.bare ? 0px : 5px;
+        alignment: center;
+        Text { text: root.caption; color: Theme.text3; font-size: Theme.t-caption; font-weight: root.bare ? 600 : 500; }
+        Text {
+            text: root.value;
+            color: root.tone == "pass" || root.tone == "fail" ? Theme.tone-text(root.tone) : Theme.text;
+            font-size: root.bare ? 20pt : Theme.t-figure;
+            font-weight: 600;
+        }
+        if root.note != "": Text { text: root.note; color: Theme.text3; font-size: Theme.t-small; }
+    }
+    if root.tip != "": Tip { text: root.tip; }
+}
+
+// 0..1; below 0: busy, no end known.
+export component ProgressBar inherits Rectangle {
+    in property <float> value;
+    in property <color> colour: Theme.accent;
+    height: 6px;
+    min-width: 60px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    border-radius: 3px;
+    background: Theme.segment-bg;
+    clip: true;
+    accessible-role: progress-indicator;
+    accessible-value: value;
+    if root.value >= 0: Rectangle { x: 0px; width: parent.width * root.value.clamp(0, 1); border-radius: 3px; background: root.colour; }
+    if root.value < 0: Rectangle {
+        property <float> at: Theme.motion ? Math.mod(animation-tick() / 1.4s, 1) : 0.35;
+        x: parent.width * (at * 1.3 - 0.3);
+        width: parent.width * 0.3;
+        border-radius: 3px;
+        background: root.colour;
+    }
+}
+
+export component Spinner inherits Rectangle {
+    in property <length> size: 20px;
+    in property <color> colour: Theme.accent;
+    in property <bool> running: true;
+    property <angle> at: running && Theme.motion ? Math.mod(animation-tick() / 0.9s, 1) * 360deg : 0deg;
+    width: size;
+    height: size;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    Rectangle { border-radius: root.size / 2; border-width: max(2px, root.size / 9); border-color: Theme.segment-bg; }
+    Path {
+        viewbox-width: 100;
+        viewbox-height: 100;
+        fit: fill;
+        fill: transparent;
+        stroke: root.colour;
+        stroke-width: max(2px, root.size / 9);
+        stroke-line-cap: round;
+        MoveTo { x: 50 + 44 * sin(root.at); y: 50 - 44 * cos(root.at); }
+        ArcTo { x: 50 + 44 * sin(root.at + 100deg); y: 50 - 44 * cos(root.at + 100deg); radius-x: 44; radius-y: 44; sweep: true; }
+    }
+}
+
+// Title and a line under it at the top of a settings page.
+export component PageHeader inherits VerticalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    padding-left: 4px;
+    padding-right: 4px;
+    padding-bottom: 2px;
+    spacing: 2px;
+    vertical-stretch: 0;
+    Title { text: root.title; }
+    if root.subtitle != "": Hint { text: root.subtitle; }
+}
+
+// A grouped section: caption, a rounded box of FormRows, a note below.
+//   FormGroup { title: "Connection"; FormRow { first: true; label: "Address"; TextField {} } FormRow {...} }
+export component FormGroup inherits VerticalLayout {
+    in property <string> title;
+    in property <string> footer;
+    in property <string> footer-tone;
+    vertical-stretch: 0;
+    if root.title != "": HorizontalLayout {
+        padding: 4px;
+        padding-left: 7px;
+        padding-top: 14px;
+        padding-bottom: 5px;
+        Text { text: root.title; color: Theme.text2; font-size: Theme.t-small; font-weight: 600; }
+    }
+    Rectangle {
+        border-radius: Theme.r-card;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.layer;
+        VerticalLayout {
+            padding: 1px;
+            padding-top: 3px;
+            padding-bottom: 3px;
+            @children
+        }
+    }
+    if root.footer != "": HorizontalLayout {
+        padding: 4px;
+        padding-left: 7px;
+        padding-top: 5px;
+        padding-bottom: 0px;
+        Text { text: root.footer; color: root.footer-tone == "" ? Theme.text3 : Theme.tone-text(root.footer-tone); font-size: Theme.t-small; wrap: word-wrap; }
+    }
+}
+
+// label and help at the left, the control (its children) at the right. The
+// hairline above it is left out for the `first` one. To hide a row: `if`.
+export component FormRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> help;
+    in property <string> help-tone;          // "warn": amber and bold
+    in property <bool> first;
+    in property <bool> tall;                 // beside a tall control the label stays at the top
+    in property <bool> enabled: true;
+    vertical-stretch: 0;
+    if !root.first: HorizontalLayout { padding-left: 16px; padding-right: 16px; Rectangle { height: 1px; background: Theme.divider; } }
+    HorizontalLayout {
+        padding: 7px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: root.tall ? start : center;
+            spacing: 1px;
+            horizontal-stretch: 1;
+            min-width: 90px;
+            preferred-width: 200px;
+            Text { min-height: 16px; text: root.label; color: root.enabled ? Theme.text : Theme.text-disabled; wrap: word-wrap; }
+            if root.help != "": Text {
+                min-height: 15px;
+                text: root.help;
+                color: !root.enabled ? Theme.text-disabled : root.help-tone == "" ? Theme.text3 : Theme.tone-text(root.help-tone);
+                font-weight: root.help-tone == "warn" ? 600 : 400;
+                font-size: Theme.t-small;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout { alignment: end; spacing: 8px; @children }
+        }
+    }
+}
+
+// A row of a group over its full width: a status line, a bar of buttons.
+export component FormWide inherits VerticalLayout {
+    in property <bool> first;
+    vertical-stretch: 0;
+    if !root.first: HorizontalLayout { padding-left: 16px; padding-right: 16px; Rectangle { height: 1px; background: Theme.divider; } }
+    VerticalLayout {
+        padding: 8px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        @children
+    }
+}
+
+// label over or beside a field in panels that are not grouped
+export component Labelled inherits VerticalLayout {
+    in property <string> label;
+    in property <string> help;
+    spacing: 4px;
+    vertical-stretch: 0;
+    Text { text: root.label; color: Theme.text2; font-size: Theme.t-small; font-weight: 500; }
+    @children
+    if root.help != "": Small { text: root.help; }
+}
+
+// What a page says when it has nothing to show.
+export component EmptyState inherits VerticalLayout {
+    in property <string> icon;
+    in property <string> title;
+    in property <string> text;
+    in property <string> action;
+    callback clicked();
+    alignment: center;
+    spacing: 8px;
+    padding: 16px;
+    if root.icon != "": HorizontalLayout { alignment: center; Icon { name: root.icon; size: 36px; colour: Theme.text3; } }
+    if root.title != "": SectionTitle { text: root.title; align: center; }
+    Text { text: root.text; color: Theme.text3; horizontal-alignment: center; wrap: word-wrap; }
+    if root.action != "": HorizontalLayout { alignment: center; LinkButton { text: root.action; clicked => { root.clicked(); } } }
+}
+
+// A note that floats over a page and goes by itself. Last in the window:
+//   toast := Toast { action: "Undo"; clicked => {...} }   toast.show-text("Saved", "pass")
+export component Toast inherits Rectangle {
+    in property <string> action;
+    in property <duration> stays: 4s;
+    out property <string> text;
+    out property <string> tone;
+    out property <bool> open;
+    callback clicked();
+    public function show-text(t: string, tone: string) { text = t; root.tone = tone; open = true; gone.running = false; gone.running = stays > 0ms; }
+    public function close() { open = false; }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 24px;
+        width: min(parent.width - 32px, row.preferred-width);
+        height: max(40px, row.preferred-height);
+        visible: root.open;
+        border-radius: Theme.r-card;
+        background: Theme.page;
+        Rectangle {
+            border-radius: Theme.r-card;
+            border-width: 1px;
+            border-color: Theme.stroke;
+            background: Theme.float;
+            row := HorizontalLayout {
+                padding: 9px;
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 10px;
+                if root.tone != "": VerticalLayout { alignment: center; Dot { tone: root.tone; } }
+                Text { text: root.text; color: Theme.text; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+                if root.action != "": Rectangle {
+                    border-radius: Theme.r-control;
+                    background: act.hovered ? Theme.accent-hover : Theme.accent;
+                    HorizontalLayout { padding-left: 14px; padding-right: 14px; Text { text: root.action; color: Theme.on-accent; font-weight: 600; vertical-alignment: center; } }
+                    act := Press { clicked => { root.clicked(); root.close(); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 10px;
+                        background: x.hovered ? Theme.subtle-hover : transparent;
+                        Glyph { kind: GlyphKind.close; size: 12px; }
+                        x := Press { focus-on-click: false; clicked => { root.close(); } }
+                    }
+                }
+            }
+        }
+    }
+    gone := Timer { interval: root.stays; running: false; triggered => { self.running = false; root.open = false; } }
+}

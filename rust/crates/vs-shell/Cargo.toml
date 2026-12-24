@@ -1,0 +1,14 @@
+[package]
+name = "vs-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What the windows know of each other, and the station's questions as dialogs"
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "software-renderer-systemfonts", "software-renderer-path", "unstable-winit-030", "unstable-fontique-012", "raw-window-handle-06"] }
+vs-station = { path = "../vs-station" }
+vs-ui = { path = "../vs-ui" }
+
+[dev-dependencies]
+vs-ui = { path = "../vs-ui", features = ["testing"] }

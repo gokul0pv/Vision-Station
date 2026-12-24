@@ -1,0 +1,112 @@
+// Find picture: the box, the list, and the picture chosen in it.
+import { Theme, AppWindow, TextField, ComboBox, CheckBox, Table, Column, TableRow, Button, SplitHandle, Small } from "@vs/all.slint";
+
+export component FindWindow inherits AppWindow {
+    title: "Find picture";
+    preferred-width: 1100px;
+    preferred-height: 680px;
+    min-width: 820px;
+    min-height: 420px;
+    in property <[string]> which;
+    in-out property <[Column]> columns;
+    in property <[TableRow]> rows;
+    in-out property <int> current: -1;
+    in property <image> preview;
+    in property <bool> has-preview;
+    in property <string> words;
+    in property <string> place;
+    in property <string> path;
+    in property <string> status;
+    callback searched(string);
+    callback which-chosen(int);
+    callback originals(bool);
+    callback entered();
+    callback chosen(int);
+    callback open-picture();
+    callback show-folder();
+    callback leave();
+    public function ask() { query.focus-it(); query.select-all(); }
+    property <length> list-width: middle.width * 0.56;
+
+    forward-focus: scope;
+    property <bool> blocked: Theme.blocked;
+    changed blocked => { if !self.blocked { query.focus-it(); } }      // a message's cover had the focus
+    scope := FocusScope {
+        capture-key-pressed(e) => {
+            if e.modifiers.control && e.text == "f" { root.ask(); return accept; }
+            reject
+        }
+        key-pressed(e) => { if e.text == Key.Escape { root.leave(); return accept; } reject }
+        VerticalLayout {
+            padding: 16px;
+            padding-top: 14px;
+            padding-bottom: 12px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                query := TextField {
+                    mono: true;
+                    clearable: true;
+                    font-size: 12.2pt;
+                    placeholder: "Type or scan a barcode - or a date, a job name...";
+                    label: "Search";
+                    horizontal-stretch: 1;
+                    edited(t) => { root.searched(t); }
+                    accepted(_) => { root.entered(); }
+                    key-pressed(e) => {
+                        if e.text == Key.DownArrow && root.rows.length > 0 { table.focus-it(); table.pick(0, false, false); return accept; }
+                        reject
+                    }
+                }
+                ComboBox { width: 130px; choices: root.which; label: "Which"; chosen(i, _) => { root.which-chosen(i); } }
+                CheckBox { text: "Originals"; tip: "Also list the untouched camera pictures"; toggled(on) => { root.originals(on); } }
+            }
+            middle := Rectangle {
+                min-width: 760px;
+                preferred-width: 1060px;
+                max-width: 100000px;
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                min-height: 290px;
+                HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: 100%;
+                    height: 100%;
+                    table := Table {
+                        width: root.list-width.clamp(420px, middle.width - 340px);
+                        columns <=> root.columns;
+                        rows: root.rows;
+                        current <=> root.current;
+                        sortable: false;
+                        chosen(i) => { root.chosen(i); }
+                        double-clicked(_) => { root.show-folder(); }
+                    }
+                    SplitHandle { size <=> root.list-width; }
+                    VerticalLayout {
+                        padding-left: 8px;
+                        spacing: 6px;
+                        horizontal-stretch: 1;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            min-width: 320px;
+                            min-height: 240px;
+                            clip: true;
+                            if root.has-preview: Image { width: 100%; height: 100%; source: root.preview; image-fit: contain; image-rendering: smooth; accessible-role: image; accessible-label: root.place; }
+                            if !root.has-preview: Text { text: root.words; color: Theme.text; width: 100%; horizontal-alignment: center; wrap: word-wrap; }
+                            TouchArea { mouse-cursor: pointer; double-clicked => { root.open-picture(); } }
+                        }
+                        Small { text: root.place; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+                            Button { text: "Open picture"; primary: true; enabled: root.current >= 0; clicked => { root.open-picture(); } }
+                            Button { text: "Show in folder"; primary: true; enabled: root.current >= 0; tip: "Open the folder in Explorer with the picture selected (or double-click the picture in the list)"; clicked => { root.show-folder(); } }
+                        }
+                    }
+                }
+            }
+            Small { text: root.status; wrap: no-wrap; overflow: elide; }
+        }
+    }
+}

@@ -1,0 +1,161 @@
+// The tool editor: one check's settings beside its picture, with the
+// examples it learns from and what it draws; and the two small windows it opens.
+import { Theme, AppWindow, Toolbar, ToolbarSeparator, ToolButton, Button, SplitHandle, StatusBar, StatusText, StatusLine, SheetHeader, TabPages, CheckBox, TrainingColumns, Thumb, MenuPopup, MenuRow, Table, TableRow } from "@vs/all.slint";
+import { VisionDisplay } from "@canvas/display.slint";
+import { SheetPages, SheetView } from "sheet.slint";
+
+export component ToolWindow inherits AppWindow {
+    in property <string> name;
+    in-out property <bool> live;
+    in property <bool> locked;
+    in property <string> undo;
+    in property <string> redo;
+    in property <[Thumb]> good;
+    in property <[Thumb]> bad;
+    in property <string> train-text: "Train";
+    in property <bool> can-train;
+    in property <bool> busy;                 // training or testing now
+    in property <string> report;
+    in property <string> report-tone;
+    in-out property <[bool]> graphics: [true, true, true, true];
+    in property <[MenuRow]> example-menu;
+    in property <string> dot: "idle";
+    in property <string> status;
+    in property <string> time;
+    in property <string> message;
+    in-out property <length> props-width: 440px;
+    // where the parts are, for tests
+    out property <length> sheet-x: pages.absolute-position.x;
+    out property <length> sheet-y: pages.absolute-position.y;
+    out property <length> picture-x: display.absolute-position.x;
+    out property <length> picture-y: display.absolute-position.y;
+    callback command(what: string);
+    callback graphic(index: int, on: bool);
+    callback add-example(label: string);
+    callback example-menu-asked(label: string, index: int);
+    callback example-chosen(what: string);
+    callback sized();
+    title: name;
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: 760px;
+    min-height: 480px;
+    forward-focus: keys;
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.F5 { root.command("run"); return accept; }
+            if e.text == Key.F6 { root.command("continuous"); return accept; }
+            if e.modifiers.control && !e.modifiers.alt && (e.text == "s" || e.text == "S") { root.command("save"); return accept; }
+            reject
+        }
+        key-pressed(e) => {
+            if e.modifiers.control && !e.modifiers.alt {
+                if e.text == "z" && !e.modifiers.shift { root.command("undo"); return accept; }
+                if e.text == "y" || e.text == "Z" || (e.text == "z" && e.modifiers.shift) { root.command("redo"); return accept; }
+            }
+            reject
+        }
+        VerticalLayout {
+            Toolbar {
+                spacing: 6px;
+                ToolButton { icon: "electric"; text: "Live Update"; checked: root.live; tip: "Re-run the job whenever a setting changes (VisionPro's Electric mode)"; clicked => { root.live = !root.live; root.command("live"); } }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton { icon: "arrow_counter_clockwise"; tip: root.undo == "" ? "Undo   (Ctrl+Z)" : "Undo " + root.undo + "   (Ctrl+Z)"; enabled: root.undo != "" && !root.locked; clicked => { root.command("undo"); } }
+                ToolButton { icon: "rotate_cw"; tip: root.redo == "" ? "Redo   (Ctrl+Y)" : "Redo " + root.redo + "   (Ctrl+Y)"; enabled: root.redo != "" && !root.locked; clicked => { root.command("redo"); } }
+                ToolButton { icon: "run"; tip: "Run this job once   (F5)"; clicked => { root.command("run"); } }
+                ToolbarSeparator { }
+                ToolButton { icon: "grid_results"; tip: "Everything this tool measured, in a table"; clicked => { root.command("grid"); } }
+                ToolButton { icon: "floating"; tip: "Open another, movable display of this tool's records"; clicked => { root.command("float"); } }
+                ToolbarSeparator { }
+                ToolButton { icon: "open"; tip: "Load this tool's settings from a file"; enabled: !root.locked; clicked => { root.command("open"); } }
+                ToolButton { icon: "save"; tip: "Save this tool's settings to a file"; clicked => { root.command("save-tool"); } }
+                ToolButton { icon: "reset"; tip: "Restore default settings, keeping the region"; enabled: !root.locked; clicked => { root.command("reset"); } }
+                ToolbarSeparator { }
+                ToolButton { icon: "help"; tip: "What this tool does"; clicked => { root.command("help"); } }
+            }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                padding-left: 8px;
+                padding-right: 8px;
+                VerticalLayout {
+                    width: root.props-width;
+                    SheetHeader { title: SheetView.title; text: SheetView.about; }
+                    pages := SheetPages {
+                        vertical-stretch: 1;
+                        tabs: [{ text: "Settings" }, { text: "Region" }, { text: "Last result" }, { text: "Train" }, { text: "Graphics" }];
+                        if SheetView.page == 3: VerticalLayout {
+                            padding: 6px;
+                            spacing: 6px;
+                            columns := TrainingColumns {
+                                vertical-stretch: 1;
+                                good: root.good;
+                                bad: root.bad;
+                                thumb-width: 110px;
+                                thumb-height: 82px;
+                                enabled: !root.busy && !root.locked;
+                                add(label) => { root.add-example(label); }
+                                menu-asked(label, i, x, y) => {
+                                    if i >= 0 {
+                                        root.example-menu-asked(label, i);
+                                        example-popup.open(self.absolute-position.x + x, self.absolute-position.y + y);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                vertical-stretch: 0;
+                                VerticalLayout { alignment: center; Button { text: root.train-text; enabled: root.can-train && !root.busy && !root.locked; clicked => { root.command("train"); } } }
+                                VerticalLayout { alignment: center; Button { text: "Test"; enabled: !root.busy; tip: "Run the job on every image here: the OKs must pass, the NGs must be rejected"; clicked => { root.command("test"); } } }
+                                StatusLine { text: root.report; tone: root.report-tone; horizontal-stretch: 1; vertical-alignment: center; }
+                            }
+                        }
+                        if SheetView.page == 4: VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            alignment: start;
+                            for words[i] in ["Region outline", "Results - what the tool found", "Labels", "Search guides - where it looks"]: CheckBox {
+                                text: words;
+                                checked: root.graphics[i];
+                                enabled: !root.locked;
+                                toggled(on) => { root.graphics[i] = on; root.graphic(i, on); }
+                            }
+                        }
+                    }
+                }
+                SplitHandle { width: 8px; line: false; size <=> root.props-width; minimum: 280px; maximum: max(280px, root.width - 380px); released => { root.sized(); } }
+                display := VisionDisplay { canvas-id: 0; horizontal-stretch: 1; vertical-stretch: 1; }
+            }
+            StatusBar {
+                StatusText { text: root.status; dot: root.dot; }
+                Rectangle { horizontal-stretch: 1; }
+                StatusText { text: root.message; }
+                StatusText { text: root.time; }
+            }
+        }
+    }
+    example-popup := MenuPopup { entries: root.example-menu; chosen(id) => { root.example-chosen(id); } }
+}
+
+export component GridWindow inherits AppWindow {
+    in property <string> name;
+    in property <[TableRow]> rows;
+    title: "Results - " + name;
+    preferred-width: 460px;
+    preferred-height: 420px;
+    Table {
+        bare: true;
+        sortable: false;
+        columns: [{ title: "Result", width: 150px }, { title: "Value" }];
+        rows: root.rows;
+        count: root.rows.length;
+        empty-text: "This tool has not run yet - press Run (F5).";
+    }
+}
+
+export component FloatWindow inherits AppWindow {
+    in property <string> name;
+    title: "Display - " + name;
+    preferred-width: 700px;
+    preferred-height: 520px;
+    VisionDisplay { canvas-id: 0; }
+}

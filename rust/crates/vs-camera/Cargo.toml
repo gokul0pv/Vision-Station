@@ -1,0 +1,15 @@
+[package]
+name = "vs-camera"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The camera: Basler through Pylon's own library, others through OpenCV, one thread per camera"
+
+[dependencies]
+libloading = "0.8"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+vs-cv = { path = "../vs-cv" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Media_DirectShow", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }

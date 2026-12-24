@@ -1,0 +1,411 @@
+// The one picture display: the picture with its areas, and its bars in a band
+// round it. Rust (vs_canvas::displays!) does the work.
+//   VisionDisplay { canvas-id: 0; }
+import { Theme, ToolButton, FloatBar, FloatColumn, ComboBox, NumberField, Mono, Tip, MenuPopup, MenuRow, Button } from "@vs/all.slint";
+
+export struct DisplayBars {
+    rail: bool, record: bool, status: bool,
+    drawing: bool, tool: int, grid: bool, graphics: bool, search: bool,
+    records: [string], record-index: int, spaces: [string], space-index: int,
+    note: string, action: string,
+    selected: bool, transform: bool, single: bool, multi: bool, locked: bool, movable: int,
+    x: int, y: int, w: int, h: int, angle: float,
+}
+export struct DisplayRead { position: string, value: string, zoom: string, tip: string, cursor: string }
+// what the bars want, in pixels
+export struct DisplaySizes {
+    rail-w: float, rail-h: float, record-w: float, record-h: float, status-w: float, status-h: float,
+    zoom-w: float, zoom-h: float, note-w: float, transform-0: float, transform-1: float, transform-2: float,
+    // only so that a change of these asks again
+    selected: bool, transform: bool, single: bool, multi: bool,
+}
+export struct DisplayPlaces {
+    left: length, top: length, bottom: length,
+    rail-x: length, rail-y: length, record-x: length, record-y: length, status-x: length, status-y: length,
+    zoom-x: length, zoom-y: length, note-x: length, note-y: length, note-w: length,
+    transform-x: length, transform-y: length, transform-as: int,
+}
+
+export global Displays {
+    in property <[DisplayBars]> bars;
+    in property <[DisplayRead]> reads;
+    in property <[int]> frames;               // goes up when the picture must be drawn again
+    in property <[MenuRow]> menu;
+    pure callback frame(id: int, no: int) -> image;
+    pure callback place(id: int, w: float, h: float, sizes: DisplaySizes) -> DisplayPlaces;
+    callback resized(id: int, w: float, h: float, left: float, top: float, bottom: float, scale: float);
+    callback pointer(id: int, kind: int, button: int, x: float, y: float, shift: bool, ctrl: bool, alt: bool);
+    callback wheel(id: int, delta: float, x: float, y: float, shift: bool, ctrl: bool, alt: bool);
+    callback menu-asked(id: int, x: float, y: float) -> bool;
+    callback menu-chosen(id: int, line: string);
+    callback key(id: int, text: string, down: bool, shift: bool, ctrl: bool, alt: bool) -> bool;
+    callback pressed(id: int, what: string);
+    callback chosen(id: int, what: string, index: int);
+    callback numbers(id: int, x: int, y: int, w: int, h: int, angle: float);
+}
+
+component Line inherits Rectangle {
+    width: 1px;
+    height: 18px;
+    background: Theme.divider;
+}
+component Between inherits VerticalLayout {
+    alignment: center;
+    padding-left: 2px;
+    padding-right: 2px;
+    horizontal-stretch: 0;
+    Line { }
+}
+component BarButton inherits ToolButton { bar: true; icon-size: 16px; }
+
+// Python's own cursor: a curved double arrow, the middle on the pointer
+component TurnCursor inherits Rectangle {
+    width: 26px;
+    height: 26px;
+    Path { viewbox-width: 26; viewbox-height: 26; stroke: white; stroke-width: 4.2px; commands: "M 5.48 15.74 A 8 8 0 1 1 20.52 15.74"; }
+    Path { viewbox-width: 26; viewbox-height: 26; fill: white; commands: "M 5.91 19.31 L 1.91 16.16 L 9.06 15.31 Z M 20.09 19.31 L 24.09 16.16 L 16.94 15.31 Z"; }
+    Path { viewbox-width: 26; viewbox-height: 26; stroke: #111111; stroke-width: 1.8px; commands: "M 5.48 15.74 A 8 8 0 1 1 20.52 15.74"; }
+    Path { viewbox-width: 26; viewbox-height: 26; fill: #111111; commands: "M 5.79 18.32 L 2.90 16.04 L 8.06 15.43 Z M 20.21 18.32 L 23.10 16.04 L 17.94 15.43 Z"; }
+}
+
+component Number inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> tip;
+    in property <float> value;
+    in property <float> least: 2;
+    in property <float> most: 100000;
+    in property <int> decimals;
+    in property <string> unit;
+    in property <bool> enabled: true;
+    in property <length> size: 64px;
+    out property <float> now: field.value;
+    callback finished();
+    spacing: 4px;
+    horizontal-stretch: 0;
+    Text { text: root.name; color: Theme.text3; font-size: Theme.t-caption; font-weight: 600; vertical-alignment: center; }
+    VerticalLayout {
+        alignment: center;
+        field := NumberField {
+            width: root.size;
+            bare: true;
+            arrows: false;
+            minimum: root.least;
+            maximum: root.most;
+            decimals: root.decimals;
+            unit: root.unit;
+            tip: root.tip;
+            label: root.name;
+            enabled: root.enabled;
+            value: root.value;
+            finished => { root.finished(); }
+        }
+    }
+    // typing breaks the binding: follow what Rust says from then on
+    changed value => { if !field.has-focus { field.value = value; } }
+}
+
+export component VisionDisplay inherits Rectangle {
+    in property <int> canvas-id;
+    property <DisplayBars> b: Displays.bars[root.canvas-id];
+    property <DisplayRead> r: Displays.reads[root.canvas-id];
+    property <float> scale: 1px / 1phx;
+    property <DisplayPlaces> at: Displays.place(root.canvas-id, root.width / 1px, root.height / 1px, {
+        rail-w: rail.preferred-width / 1px, rail-h: rail.preferred-height / 1px,
+        record-w: record.preferred-width / 1px, record-h: record.preferred-height / 1px,
+        status-w: status.preferred-width / 1px, status-h: status.preferred-height / 1px,
+        zoom-w: zoom.preferred-width / 1px, zoom-h: zoom.preferred-height / 1px,
+        note-w: note-inner.preferred-width / 1px,
+        transform-0: transform.whole / 1px, transform-1: transform.no-numbers / 1px, transform-2: transform.no-turning / 1px,
+        selected: b.selected, transform: b.transform, single: b.single, multi: b.multi,
+    });
+    function press(what: string) { Displays.pressed(root.canvas-id, what); }
+    function tell() {
+        Displays.resized(root.canvas-id, root.width / 1px, root.height / 1px, at.left / 1px, at.top / 1px, at.bottom / 1px, root.scale);
+    }
+    background: Theme.canvas;
+    border-radius: 18px;                      // Python's _RoundCorners
+    clip: true;
+    min-width: 120px;
+    min-height: 90px;
+    forward-focus: keys;
+    accessible-role: groupbox;
+    accessible-label: "Picture";
+
+    init => { tell(); }
+    changed width => { tell(); }
+    changed height => { tell(); }
+    changed at => { tell(); }
+    changed scale => { tell(); }
+
+    view := Rectangle {
+        x: at.left;
+        y: at.top;
+        width: root.width - at.left;
+        height: max(0px, root.height - at.top - at.bottom);
+        clip: true;
+        shown := Image {
+            x: 0px;
+            y: 0px;
+            source: Displays.frame(root.canvas-id, Displays.frames[root.canvas-id]);
+            width: self.source.width * 1phx;
+            height: self.source.height * 1phx;
+            image-fit: fill;
+            image-rendering: pixelated;
+        }
+        keys := FocusScope {
+            width: 100%;
+            height: 100%;
+            focus-on-click: false;
+            key-pressed(e) => {
+                Displays.key(root.canvas-id, e.text, true, e.modifiers.shift, e.modifiers.control, e.modifiers.alt) ? accept : reject
+            }
+            key-released(e) => {
+                Displays.key(root.canvas-id, e.text, false, e.modifiers.shift, e.modifiers.control, e.modifiers.alt) ? accept : reject
+            }
+            area := TouchArea {
+                function send(kind: int, button: int, e: PointerEvent) {
+                    Displays.pointer(root.canvas-id, kind, button, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.shift, e.modifiers.control, e.modifiers.alt);
+                }
+                mouse-cursor: r.cursor == "Cross" ? MouseCursor.crosshair : r.cursor == "OpenHand" ? MouseCursor.grab
+                    : r.cursor == "ClosedHand" ? MouseCursor.grabbing : r.cursor == "SizeAll" ? MouseCursor.move
+                    : r.cursor == "SizeHor" ? MouseCursor.ew-resize : r.cursor == "SizeVer" ? MouseCursor.ns-resize
+                    : r.cursor == "SizeFDiag" ? MouseCursor.nwse-resize : r.cursor == "SizeBDiag" ? MouseCursor.nesw-resize
+                    : r.cursor == "Rotate" ? MouseCursor.none : MouseCursor.default;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down { keys.focus(); }
+                    self.send(e.kind == PointerEventKind.down ? 1 : e.kind == PointerEventKind.up ? 2 : e.kind == PointerEventKind.move ? 0 : 3,
+                        e.button == PointerEventButton.left ? 0 : e.button == PointerEventButton.right ? 1 : e.button == PointerEventButton.middle ? 2 : 3, e);
+                    // Windows opens it when the button comes up
+                    if e.kind == PointerEventKind.up && e.button == PointerEventButton.right && Displays.menu-asked(root.canvas-id, self.mouse-x / 1px, self.mouse-y / 1px) {
+                        menu.open(self.mouse-x, self.mouse-y);
+                    }
+                }
+                scroll-event(e) => {
+                    Displays.wheel(root.canvas-id, e.delta-y / 1px, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.shift, e.modifiers.control, e.modifiers.alt);
+                    accept
+                }
+                changed has-hover => { if !self.has-hover { Displays.pointer(root.canvas-id, 4, 3, 0, 0, false, false, false); } }
+            }
+            Tip { text: r.tip; }
+        }
+        if r.cursor == "Rotate" && area.has-hover: TurnCursor { x: area.mouse-x - 13px; y: area.mouse-y - 13px; }
+        menu := MenuPopup {
+            entries: Displays.menu;
+            chosen(line) => { Displays.menu-chosen(root.canvas-id, line); }
+        }
+    }
+
+    rail := FloatColumn {
+        visible: b.rail;
+        x: at.rail-x;
+        y: at.rail-y;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        ToolButton { bar: true; icon: "pointer"; solid-check: true; checked: b.tool == 0; tip: "Pointer - Select, move, resize and rotate regions; hold the left button on the picture to drag it   (V)\nShift-drag on the picture selects several regions"; clicked => { root.press("select"); } }
+        if b.drawing: ToolButton { bar: true; icon: "rect"; solid-check: true; checked: b.tool == 1; tip: "Rectangle - Draw the region as a rectangle   (R)"; clicked => { root.press("draw_rect"); } }
+        if b.drawing: ToolButton { bar: true; icon: "ellipse"; solid-check: true; checked: b.tool == 2; tip: "Ellipse - Draw the region as an ellipse; Shift for a circle   (E)"; clicked => { root.press("draw_ellipse"); } }
+        if b.drawing: ToolButton { bar: true; icon: "polygon"; solid-check: true; checked: b.tool == 3; tip: "Polygon - Trace the region point by point; Enter or right-click closes it   (P)"; clicked => { root.press("draw_polygon"); } }
+        if b.drawing: Rectangle { height: 7px; Rectangle { height: 1px; width: 22px; background: Theme.divider; } }
+        ToolButton { bar: true; icon: "grid"; checked: b.grid; tip: "Grid - Pixel grid, shown at 8x zoom and above"; clicked => { root.press("grid"); } }
+        ToolButton { bar: true; icon: "graphics"; checked: b.graphics; tip: "Graphics - Show what the tools found"; clicked => { root.press("graphics"); } }
+        ToolButton { bar: true; icon: "guides"; checked: b.search; tip: "Search guides - Show where tools search - rings, calipers, directions"; clicked => { root.press("search"); } }
+    }
+
+    record := FloatBar {
+        visible: b.record;
+        x: at.record-x;
+        y: at.record-y;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        property <int> wanted: b.record-index;
+        changed wanted => { which.index = wanted; }
+        which := ComboBox {
+            width: 165px;
+            bare: true;
+            choices: b.records;
+            index: b.record-index;
+            label: "Which picture";
+            tip: "Which picture to show. Checks are drawn and taught on the Teach picture; Last inspection shows where each check found its part";
+            chosen(i, t) => { Displays.chosen(root.canvas-id, "record", i); }
+        }
+    }
+
+    status := Rectangle {
+        visible: b.status;
+        x: at.status-x;
+        y: at.status-y;
+        preferred-width: status-inner.preferred-width;
+        preferred-height: status-inner.preferred-height;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        border-radius: Theme.r-card;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.float;
+        property <int> wanted: b.space-index;
+        changed wanted => { space.index = wanted; }
+        status-inner := HorizontalLayout {
+            padding: 2px;
+            padding-left: 4px;
+            padding-right: 10px;
+            spacing: 10px;
+            space := ComboBox {
+                width: 70px;
+                bare: true;
+                choices: b.spaces;
+                index: b.space-index;
+                label: "Coordinate space";
+                popup-width: 180px;
+                tip: "Coordinate space: # is image pixels; a fixture's space is the part's own coordinates";
+                chosen(i, t) => { Displays.chosen(root.canvas-id, "space", i); }
+            }
+            Mono { text: r.position; color: Theme.text; vertical-alignment: center; }
+            Mono { text: r.value; color: Theme.text; vertical-alignment: center; }
+        }
+    }
+
+    zoom := Rectangle {
+        visible: b.rail;
+        x: at.zoom-x;
+        y: at.zoom-y;
+        preferred-width: zoom-inner.preferred-width;
+        preferred-height: zoom-inner.preferred-height;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        border-radius: Theme.r-card;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.float;
+        zoom-inner := HorizontalLayout {
+            padding: 3px;
+            padding-left: 4px;
+            padding-right: 4px;
+            spacing: 2px;
+            BarButton { icon: "zoom_out"; tip: "Zoom out   (Ctrl -)"; clicked => { root.press("zoom_out"); } }
+            Rectangle {
+                width: max(46px, percent.preferred-width);
+                percent := Mono { color: Theme.text; width: 100%; height: 100%; text: r.zoom; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.press("fit"); } }
+                Tip { text: "Zoom - click to fit"; }
+            }
+            BarButton { icon: "zoom_in"; tip: "Zoom in   (Ctrl +, or the wheel over the image)"; clicked => { root.press("zoom_in"); } }
+            Between { }
+            BarButton { icon: "fit"; tip: "Fit the image, and keep fitting on resize   (Ctrl+0)"; clicked => { root.press("fit"); } }
+            BarButton { icon: "actual"; tip: "One image pixel per screen pixel   (Ctrl+1)"; clicked => { root.press("actual"); } }
+        }
+    }
+
+    // exact numbers for one area, or arranging several
+    transform := Rectangle {
+        property <length> tail: lock-part.preferred-width;
+        out property <length> whole: 14px + (b.single ? numbers.preferred-width + 4px : 0px) + turning.preferred-width + 4px + (b.multi ? several.preferred-width + 4px : 0px) + tail;
+        out property <length> no-numbers: whole - (b.single ? numbers.preferred-width + 4px : 0px);
+        out property <length> no-turning: no-numbers - turning.preferred-width - 4px;
+        property <length> after-numbers: 8px + (numbers.visible ? numbers.preferred-width + 4px : 0px);
+        property <length> after-turning: after-numbers + (turning.visible ? turning.preferred-width + 4px : 0px);
+        visible: b.transform && at.transform-as < 3;
+        x: at.transform-x;
+        y: at.transform-y;
+        width: at.transform-as == 0 ? whole : at.transform-as == 1 ? no-numbers : no-turning;
+        height: 41px;
+        border-radius: Theme.r-card;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.float;
+        numbers := HorizontalLayout {
+            visible: b.single && at.transform-as == 0;
+            x: 8px;
+            width: self.preferred-width;
+            spacing: 4px;
+            function done() { Displays.numbers(root.canvas-id, nx.now, ny.now, nw.now, nh.now, na.now); }
+            nx := Number { name: "X"; least: -100000; tip: "Left edge of the region, in image pixels"; value: b.x; enabled: !b.locked; finished => { numbers.done(); } }
+            ny := Number { name: "Y"; least: -100000; tip: "Top edge of the region, in image pixels"; value: b.y; enabled: !b.locked; finished => { numbers.done(); } }
+            nw := Number { name: "W"; tip: "Width"; value: b.w; enabled: !b.locked; finished => { numbers.done(); } }
+            nh := Number { name: "H"; tip: "Height"; value: b.h; enabled: !b.locked; finished => { numbers.done(); } }
+            na := Number { name: "∠"; least: -180; most: 180; decimals: 1; unit: "°"; size: 60px; tip: "Angle in degrees, clockwise"; value: b.angle; enabled: !b.locked; finished => { numbers.done(); } }
+        }
+        turning := HorizontalLayout {
+            visible: at.transform-as < 2;
+            x: parent.after-numbers;
+            width: self.preferred-width;
+            padding-top: 5px;
+            padding-bottom: 5px;
+            spacing: 4px;
+            Between { }
+            BarButton { icon: "rotate_ccw"; enabled: !b.locked; tip: "Rotate 90° anticlockwise   ([ turns 1°, Shift+[ 15°)"; clicked => { root.press("rotate_ccw"); } }
+            BarButton { icon: "rotate_cw"; enabled: !b.locked; tip: "Rotate 90° clockwise   (] turns 1°, Shift+] 15°)"; clicked => { root.press("rotate_cw"); } }
+            BarButton { icon: "rotate_zero"; enabled: !b.locked; tip: "Straighten to 0°"; clicked => { root.press("rotate_zero"); } }
+        }
+        several := HorizontalLayout {
+            visible: b.multi;
+            x: parent.after-turning;
+            width: self.preferred-width;
+            padding-top: 5px;
+            padding-bottom: 5px;
+            spacing: 2px;
+            Between { }
+            for op in [
+                { name: "align_left", tip: "Align left edges", least: 2 },
+                { name: "align_hcenter", tip: "Align centres horizontally", least: 2 },
+                { name: "align_right", tip: "Align right edges", least: 2 },
+                { name: "align_top", tip: "Align top edges", least: 2 },
+                { name: "align_vcenter", tip: "Align centres vertically", least: 2 },
+                { name: "align_bottom", tip: "Align bottom edges", least: 2 },
+                { name: "distribute_h", tip: "Space evenly, left to right (three or more)", least: 3 },
+                { name: "distribute_v", tip: "Space evenly, top to bottom (three or more)", least: 3 },
+                { name: "match_width", tip: "Make them all as wide as the widest", least: 2 },
+                { name: "match_height", tip: "Make them all as tall as the tallest", least: 2 },
+            ]: BarButton { icon: op.name; tip: op.tip; enabled: b.movable >= op.least; clicked => { root.press(op.name); } }
+        }
+        lock-part := HorizontalLayout {
+            x: parent.width - 6px - self.width;
+            width: self.preferred-width;
+            padding-top: 5px;
+            padding-bottom: 5px;
+            spacing: 4px;
+            Between { }
+            BarButton {
+                solid-check: true;                 // as Python colours it: solid, the icon still in the ink
+                check-ink: Theme.ink;
+                icon: b.locked ? "lock" : "unlock";
+                checked: b.locked;
+                tip: b.locked ? "Unlock - let it be moved again" : "Lock the position, so a stray drag cannot move it";
+                clicked => { root.press("lock"); }
+            }
+        }
+    }
+
+    note := Rectangle {
+        visible: b.note != "";
+        x: at.note-x;
+        y: at.note-y;
+        width: at.note-w;
+        height: max(b.action == "" ? 34px : 38px, note-text.preferred-height + 12px);
+        border-radius: Theme.r-card;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.float;
+        // as wide as its words on one line, for asking
+        note-inner := HorizontalLayout {
+            visible: false;
+            height: 0px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            Text { text: b.note; }
+            if b.action != "": Text { text: b.action; font-weight: 600; }
+            if b.action != "": Rectangle { width: 30px; }
+        }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 4px;
+            spacing: 8px;
+            note-text := Text { text: b.note; color: Theme.text; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+            if b.action != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Button { primary: true; text: b.action; clicked => { root.press("note"); } }
+            }
+        }
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "vs-package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Job packages (.vsp), the check before a run, and running a package without windows"
+
+[[bin]]
+name = "vision-run"
+path = "src/bin/vision-run.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha1 = "0.10"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+vs-cv = { path = "../vs-cv" }
+vs-core = { path = "../vs-core" }
+vs-store = { path = "../vs-store" }
+vs-engine = { path = "../vs-engine" }
+vs-os = { path = "../vs-os" }
+
+[dev-dependencies]
+crc32fast = "1"

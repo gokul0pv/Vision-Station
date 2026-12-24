@@ -1,0 +1,388 @@
+// Where the picture of a good part comes from, the AI's best pictures, a
+// job's image source, posted items, terminals to add, and the check picker.
+import { Theme, AppWindow, Button, BigChoice, Body, Hint, Small, Title, PageTitle, Secondary, SearchField, TextField, CheckBox, RadioButton, NumberField, List, ListRow, Tree, TreeRow, ComboBox, StatusLine, DialogButtons, Thumbs, Thumb, ScrollView, Icon, Press } from "@vs/all.slint";
+import { VisionDisplay } from "@canvas/display.slint";
+
+component Choice inherits VerticalLayout {
+    in property <string> text;
+    in property <string> icon;
+    in property <string> about;
+    in property <bool> primary;
+    callback clicked();
+    public function focus-it() { b.focus-it(); }
+    spacing: 4px;
+    b := Button { min-height: 44px; horizontal-stretch: 1; text: root.text; icon: root.icon; primary: root.primary; font-size: Theme.t-body * 1.08; clicked => { root.clicked(); } }
+    HorizontalLayout { padding-left: 6px; padding-right: 6px; padding-bottom: 8px; Small { text: root.about; } }
+}
+
+export component SourceChoiceWindow inherits AppWindow {
+    in property <string> name;
+    in property <string> advanced-note;      // "" when advanced training is off
+    callback chosen(what: string);
+    title: name;
+    width: 520px;
+    forward-focus: keys;
+    init => { ai.focus-it(); }
+    keys := FocusScope {
+        capture-key-pressed(e) => { if e.text == Key.Escape { root.chosen(""); return accept; } reject }
+        VerticalLayout {
+            padding: 24px;
+            padding-top: 20px;
+            padding-bottom: 18px;
+            spacing: 10px;
+            Text { text: "Where does the picture of a GOOD part come from?"; color: Theme.text; font-size: Theme.t-body * 1.2; font-weight: 700; wrap: word-wrap; }
+            Small { text: "Every part is compared with it."; }
+            if root.advanced-note != "": Rectangle {
+                border-width: 1px;
+                border-color: Theme.accent;
+                border-radius: 6px;
+                VerticalLayout {
+                    padding: 10px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 2px;
+                    Text { text: "Advanced model training will be used for this job."; color: Theme.text; font-weight: 700; wrap: word-wrap; }
+                    Body { text: root.advanced-note; }
+                }
+            }
+            ai := Choice { primary: true; icon: "sparkle"; text: "AI reference image from the camera"; about: "The camera takes it. When Vision Station controls the light, the AI first tries it at several levels and keeps the clearest picture, with the camera's white balanced under the light. The job then takes its pictures from the camera, at that light."; clicked => { root.chosen("camera"); } }
+            Choice { icon: "open"; text: "Browse for a picture file..."; about: "A picture of a good part you already have."; clicked => { root.chosen("file"); } }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout { alignment: end; Button { min-width: 100px; text: "Cancel"; clicked => { root.chosen(""); } } }
+        }
+    }
+}
+
+export component PickWindow inherits AppWindow {
+    in property <string> name;
+    in property <[Thumb]> pictures;
+    in property <string> caption;
+    in-out property <int> current;
+    callback chosen(index: int);
+    callback done(use: bool);
+    title: name;
+    preferred-width: 1060px;
+    preferred-height: 760px;
+    min-width: 700px;
+    min-height: 620px;
+    forward-focus: keys;
+    init => { strip.focus-it(); }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.done(false); return accept; }
+            if e.text == Key.Return { root.done(true); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 16px;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 10px;
+            Text { text: "Choose the reference picture"; color: Theme.text; font-size: Theme.t-body * 1.2; font-weight: 700; }
+            Small { text: "Each was taken at its own light level and exposure. Every run of this job takes its picture the way you choose; the other pictures are not kept."; }
+            VisionDisplay { canvas-id: 0; vertical-stretch: 1; }
+            Text { text: root.caption; color: Theme.text; horizontal-alignment: center; wrap: word-wrap; }
+            strip := Thumbs {
+                height: 184px;
+                vertical-stretch: 0;
+                thumbs: root.pictures;
+                thumb-width: 168px;
+                thumb-height: 114px;
+                current <=> root.current;
+                chosen(i) => { root.chosen(i); }
+                activated(i) => { root.done(true); }       // a double click or Enter
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button { text: "Cancel"; clicked => { root.done(false); } }
+                Button { primary: true; text: "Use this picture"; clicked => { root.done(true); } }
+            }
+        }
+    }
+}
+
+export component ImageSourceWindow inherits AppWindow {
+    in property <string> name;
+    in-out property <int> mode;              // 0 reference, 1 files, 2 folder, 3 camera
+    in property <[ListRow]> files;
+    in-out property <string> folder;
+    in-out property <bool> consume;
+    in-out property <bool> feed;
+    in-out property <int> camera;
+    in property <string> camera-status;
+    callback add-files();
+    callback clear-files();
+    callback browse();
+    callback live();
+    callback done(ok: bool);
+    title: "Image Source - " + name;
+    preferred-width: 600px;
+    preferred-height: 460px;
+    min-width: 520px;
+    min-height: 420px;
+    forward-focus: keys;
+    keys := FocusScope {
+        // Enter in the list is OK, as a double click is not
+        capture-key-pressed(e) => { if e.text == Key.Return && names.has-focus { root.done(true); return accept; } reject }
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.done(false); return accept; }
+            if e.text == Key.Return { root.done(true); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 18px;
+            padding-top: 16px;
+            padding-bottom: 14px;
+            spacing: 6px;
+            RadioButton { text: "Reference image"; checked: root.mode == 0; clicked => { root.mode = 0; } }
+            RadioButton { text: "Image files, one per run"; checked: root.mode == 1; clicked => { root.mode = 1; } }
+            HorizontalLayout {
+                padding-left: 26px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                vertical-stretch: 1;
+                names := List { rows: root.files; count: root.files.length; }
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    Button { text: "Add files..."; enabled: root.mode == 1; clicked => { root.add-files(); } }
+                    Button { text: "Clear"; enabled: root.mode == 1; clicked => { root.clear-files(); } }
+                }
+            }
+            RadioButton { text: "Folder - every image in it, one per run"; checked: root.mode == 2; clicked => { root.mode = 2; } }
+            VerticalLayout {
+                padding-left: 26px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    TextField { horizontal-stretch: 1; text <=> root.folder; label: "Folder"; placeholder: "folder of part images"; enabled: root.mode == 2; }
+                    Button { text: "Browse..."; enabled: root.mode == 2; clicked => { root.browse(); } }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    CheckBox {
+                        text: "Job folder: oldest picture first, deleted once taken";
+                        tip: "Each picture is inspected once and removed from the folder, so a picture is never inspected twice or for another board. Keep result pictures on in Settings > Results to keep a copy. With barcodes, one job at a time, the board's next job is taken as soon as a picture lands in its folder.";
+                        enabled: root.mode == 2;
+                        checked <=> root.consume;
+                        toggled(on) => { if !on { root.feed = false; } }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    CheckBox {
+                        text: "The camera saves its picture here (Capture takes one; camera number below)";
+                        tip: "Capture: the camera takes the picture, saves it in this folder, and the job inspects it from there; it is deleted once taken, like any job folder picture.";
+                        enabled: root.mode == 2;
+                        checked <=> root.feed;
+                        toggled(on) => { if on { root.consume = true; } }
+                    }
+                }
+            }
+            RadioButton { text: "Camera"; checked: root.mode == 3; clicked => { root.mode = 3; } }
+            HorizontalLayout {
+                property <bool> on: root.mode == 3 || (root.mode == 2 && root.feed);
+                padding-left: 26px;
+                padding-bottom: 8px;
+                spacing: 8px;
+                Text { text: "Camera number:"; color: parent.on ? Theme.text : Theme.text-disabled; vertical-alignment: center; }
+                NumberField { width: 90px; label: "Camera number"; minimum: 0; maximum: 16; value: root.camera; enabled: parent.on; edited(v) => { root.camera = v; } }
+                Button { text: "Live view..."; tip: "See the camera's picture to aim it and set the exposure"; enabled: parent.on; clicked => { root.live(); } }
+                Text { text: root.camera-status; color: Theme.critical-text; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+            Hint { text: "Saved with the job, and used by an exported job file."; }
+            DialogButtons { ok => { root.done(true); } cancel => { root.done(false); } }
+        }
+    }
+}
+
+export component PostedWindow inherits AppWindow {
+    in property <[TreeRow]> rows;
+    callback toggled(index: int);
+    callback ticked(index: int);
+    callback done(ok: bool);
+    title: "Configure Posted Items";
+    preferred-width: 520px;
+    preferred-height: 480px;
+    min-width: 380px;
+    min-height: 300px;
+    forward-focus: keys;
+    keys := FocusScope {
+        // Enter in the list is OK, as a double click is not
+        capture-key-pressed(e) => { if e.text == Key.Return && tree.has-focus { root.done(true); return accept; } reject }
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.done(false); return accept; }
+            if e.text == Key.Return { root.done(true); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            tree := Tree {
+                row-height: 22px;
+                columns: [{ title: "Result" }, { title: "Last value", width: 120px }];
+                rows: root.rows;
+                toggled(i, open) => { root.toggled(i); }
+                check-toggled(i) => { root.ticked(i); }
+            }
+            Hint { text: "Tick the values to show as columns in the results queue. They come from the last run - run the application once first if a tool is missing."; }
+            DialogButtons { ok => { root.done(true); } cancel => { root.done(false); } }
+        }
+    }
+}
+
+export component TerminalsWindow inherits AppWindow {
+    in property <string> name;
+    in property <[ListRow]> settings;
+    in-out property <int> setting;
+    in property <[string]> sources;
+    in-out property <int> source;
+    in property <string> words;
+    callback setting-chosen(index: int);
+    callback add();
+    callback done();
+    title: "Add Terminals - " + name;
+    preferred-width: 520px;
+    preferred-height: 360px;
+    min-width: 400px;
+    min-height: 280px;
+    forward-focus: keys;
+    keys := FocusScope {
+        capture-key-pressed(e) => { if e.text == Key.Return && drives.has-focus { root.add(); return accept; } reject }
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.done(); return accept; }
+            if e.text == Key.Return { root.add(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 10px;
+                vertical-stretch: 1;
+                Text { width: 130px; text: "Setting to drive:"; color: Theme.text; }
+                drives := List { vertical-stretch: 1; row-height: 22px; rows: root.settings; count: root.settings.length; current <=> root.setting; chosen(i) => { root.setting-chosen(i); } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                vertical-stretch: 0;
+                Text { width: 130px; text: "From earlier result:"; color: Theme.text; vertical-alignment: center; }
+                ComboBox { horizontal-stretch: 1; label: "From earlier result"; choices: root.sources; index <=> root.source; }
+            }
+            StatusLine { text: root.words; tone: "warn"; }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button { text: "Add Input"; primary: true; clicked => { root.add(); } }
+                Button { text: "Close"; clicked => { root.done(); } }
+            }
+        }
+    }
+}
+
+export struct PickCard { ty: string, name: string, why: string }
+export struct PickQuestion { ask: string, about: string, rows: [[PickCard]] }
+
+component CheckCard inherits Rectangle {
+    in property <PickCard> card;
+    callback clicked();
+    height: 92px;
+    min-width: 220px;
+    horizontal-stretch: 1;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: p.has-focus || p.hovered ? Theme.accent : Theme.stroke;
+    background: p.hovered ? Theme.layer-alt : Theme.layer;
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        VerticalLayout { alignment: start; Icon { name: "tool:" + root.card.ty; size: 30px; } }
+        VerticalLayout {
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text { text: root.card.name; color: Theme.text; font-weight: 600; overflow: elide; vertical-stretch: 0; }
+            Text { text: root.card.why; color: Theme.text2; wrap: word-wrap; overflow: elide; vertical-alignment: top; vertical-stretch: 1; }
+        }
+    }
+    p := Press {
+        accessible-role: button;
+        accessible-label: root.card.name;
+        tip: root.card.why;
+        cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component CheckPickWindow inherits AppWindow {
+    in property <[PickQuestion]> questions;
+    in-out property <string> words;
+    in-out property <bool> advanced;
+    callback filter();
+    callback first();
+    callback chosen(ty: string);
+    title: "Add a check";
+    preferred-width: 940px;
+    preferred-height: 680px;
+    min-width: 760px;
+    min-height: 420px;
+    forward-focus: keys;
+    init => { search.focus-it(); }
+    keys := FocusScope {
+        capture-key-pressed(e) => { if e.text == Key.Escape { root.chosen(""); return accept; } reject }
+        VerticalLayout {
+            padding: 22px;
+            padding-top: 18px;
+            padding-bottom: 16px;
+            spacing: 8px;
+            PageTitle { text: "What do you want to check?"; }
+            Secondary { text: "Pick a question. The check is added to the picture as a box you drag over the feature; then you say what to expect."; }
+            HorizontalLayout {
+                spacing: 12px;
+                search := SearchField { horizontal-stretch: 1; placeholder: "Search - screws, text, colour, scratch, length..."; text <=> root.words; edited => { root.filter(); } accepted => { root.first(); } }
+                VerticalLayout { alignment: center; CheckBox { text: "Show advanced checks"; checked <=> root.advanced; toggled => { root.filter(); } } }
+            }
+            scroll := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.width;
+                content-height: max(self.height, col.preferred-height);
+                col := VerticalLayout {
+                    width: scroll.width;
+                    alignment: start;
+                    padding-top: 6px;
+                    padding-right: 14px;
+                    padding-bottom: 6px;
+                    spacing: 16px;
+                    for q in root.questions: VerticalLayout {
+                        spacing: 6px;
+                        Title { text: q.ask; }
+                        Secondary { text: q.about; }
+                        VerticalLayout {
+                            padding-top: 2px;
+                            padding-bottom: 10px;
+                            spacing: 10px;
+                            for r in q.rows: HorizontalLayout {
+                                spacing: 10px;
+                                // a card in every place, so that a short last row keeps the width
+                                for c in r: Rectangle {
+                                    preferred-width: 1px;
+                                    min-width: 220px;
+                                    horizontal-stretch: 1;
+                                    height: 92px;
+                                    if c.ty != "": CheckCard { width: 100%; card: c; clicked => { root.chosen(c.ty); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                Hint { horizontal-stretch: 1; vertical-alignment: center; text: root.questions.length == 0 ? "Nothing matches - try another word, or tick Show advanced checks." : ""; }
+                Button { text: "Cancel"; primary: true; clicked => { root.chosen(""); } }
+            }
+        }
+    }
+}

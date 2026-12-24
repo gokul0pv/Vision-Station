@@ -1,0 +1,566 @@
+// List, tree with columns, table. Rows come from a model made in Rust; only
+// those in sight are drawn.
+import { Theme } from "theme.slint";
+import { Icon, Glyph, GlyphKind, Dot } from "icons.slint";
+import { Press, TipBox } from "press.slint";
+import { ListView } from "scroll.slint";
+
+export struct ListRow {
+    id: string,
+    text: string,
+    detail: string,         // at the right
+    icon: string,
+    dot: string,            // "" none, else pass | fail | warn | idle
+    tone: string,           // colours `detail`
+    tip: string,
+    heading: bool,          // a caption between rows, not selectable
+    disabled: bool,
+    selected: bool,         // with `multi`
+}
+export struct Cell { text: string, tone: string, dot: string, icon: string, strong: bool }
+export struct Column { title: string, width: length, right: bool, unsortable: bool }   // width 0px: takes the rest
+export struct TableRow { id: string, cells: [Cell], selected: bool, tip: string }
+export struct TreeRow {
+    id: string,
+    text: string,
+    icon: string,
+    dot: string,
+    tone: string,           // colours `text`
+    depth: int,
+    parent: bool,           // has rows under it
+    open: bool,
+    strong: bool,
+    disabled: bool,
+    check: int,             // 0 none, 1 empty, 2 ticked, 3 partly
+    cells: [Cell],          // the columns after the first
+    tip: string,
+}
+
+component RowPress inherits TouchArea {
+    in property <string> tip;
+    in property <bool> movable;
+    out property <bool> dragging;
+    callback pick(control: bool, shift: bool);
+    callback menu(x: length, y: length);
+    callback drag-to(y: length);             // counted from the row's top
+    callback let-go();
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down {
+            root.pick(e.modifiers.control, e.modifiers.shift);
+            if e.button == PointerEventButton.right { root.menu(self.mouse-x, self.mouse-y); }
+        }
+        if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) && root.dragging {
+            root.dragging = false;
+            root.let-go();
+        }
+    }
+    moved => {
+        if root.movable && self.pressed {
+            if abs(self.mouse-y - self.pressed-y) > 6px { root.dragging = true; }
+            if root.dragging { root.drag-to(self.mouse-y); }
+        }
+    }
+    if root.tip != "": Rectangle { Tooltip { TipBox { text: root.tip; } } }
+}
+
+component Tick inherits Rectangle {
+    in property <int> state;                 // 1 empty, 2 ticked, 3 partly
+    callback clicked();
+    width: 17px;
+    height: 17px;
+    border-radius: 5px;
+    border-width: 2px;
+    border-color: state > 1 ? Theme.accent : Theme.input-bottom;
+    background: state > 1 ? Theme.accent : Theme.layer;
+    if root.state > 1: Glyph { kind: root.state == 3 ? GlyphKind.dash : GlyphKind.check; size: 15px; }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+component Words inherits Text {
+    in property <string> tone;
+    in property <bool> disabled;
+    color: disabled ? Theme.text-disabled : tone == "" ? Theme.text : Theme.tone-text(tone);
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component CellView inherits HorizontalLayout {
+    in property <Cell> cell;
+    in property <bool> right;
+    in property <bool> disabled;
+    padding-left: 11px;
+    padding-right: 11px;
+    spacing: 6px;
+    if cell.dot != "": VerticalLayout { alignment: center; Dot { tone: cell.dot; } }
+    if cell.icon != "": VerticalLayout { alignment: center; Icon { name: cell.icon; enabled: !root.disabled; } }
+    Words {
+        text: cell.text;
+        tone: cell.tone;
+        disabled: root.disabled;
+        font-weight: cell.strong ? 600 : 400;
+        horizontal-alignment: root.right ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        horizontal-stretch: 1;
+    }
+}
+
+// What the three share: the box, the empty text, keys, which row is current.
+component Rows inherits Rectangle {
+    in property <bool> bare;                 // no border or fill of its own (inside a card)
+    in property <int> count;
+    in property <string> empty-text;
+    in property <length> row-height: Theme.row-h;
+    in-out property <int> current: -1;
+    in property <length> head: 0px;
+    out property <bool> has-focus: scope.has-focus;
+    callback go(index: int);
+    callback activated(index: int);
+    callback key(e: KeyEvent) -> EventResult;
+    public function focus-it() { scope.focus(); }
+    pure function page() -> int { max(1, Math.floor((root.height - head) / row-height) - 1) }
+    min-height: 60px;
+    min-width: 80px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    border-radius: bare ? 0px : Theme.r-card;
+    border-width: bare ? 0px : 1px;
+    border-color: scope.has-focus ? Theme.stroke-strong : Theme.stroke;
+    background: bare ? transparent : Theme.layer;
+    clip: true;
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.DownArrow { root.go(min(root.count - 1, root.current + 1)); return accept; }
+            if e.text == Key.UpArrow { root.go(max(0, root.current - 1)); return accept; }
+            if e.text == Key.PageDown { root.go(min(root.count - 1, root.current + root.page())); return accept; }
+            if e.text == Key.PageUp { root.go(max(0, root.current - root.page())); return accept; }
+            if e.text == Key.Home { root.go(0); return accept; }
+            if e.text == Key.End { root.go(root.count - 1); return accept; }
+            if e.text == Key.Return && root.current >= 0 { root.activated(root.current); return accept; }
+            root.key(e)
+        }
+        @children
+    }
+    if root.count == 0 && root.empty-text != "": Text {
+        x: 12px;
+        y: root.head + 8px;
+        width: parent.width - 24px;
+        height: parent.height - root.head - 16px;
+        text: root.empty-text;
+        color: Theme.text3;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A list; with `sidebar` the source list at the left of a window.
+export component List inherits Rows {
+    in property <[ListRow]> rows;
+    in property <bool> sidebar;
+    in property <length> icon-size: sidebar ? 18px : 24px;      // Qt's own for a list
+    // Ctrl and Shift select more: rows[i].selected, which picked() has to set
+    // (vs_ui::rows::select)
+    in property <bool> multi;
+    callback picked(index: int, control: bool, shift: bool);
+    in property <bool> movable;              // dragged to another place: moved(from, to)
+    callback chosen(index: int);             // by click or key
+    callback double-clicked(index: int);
+    callback menu-asked(index: int, x: length, y: length);   // -1: beside the rows
+    callback moved(from: int, to: int);      // to: the index it has afterwards
+    property <int> drop: -1;
+    property <int> dragged: -1;
+    count: rows.length;
+    bare: sidebar;
+    row-height: sidebar ? Theme.sidebar-row-h + 2px : Theme.item-h;
+    public function pick(i: int, control: bool, shift: bool) {
+        if i < 0 || i >= rows.length || rows[i].heading || rows[i].disabled { return; }
+        if multi { picked(i, control, shift); }
+        root.current = i;
+        chosen(i);
+    }
+    pure function free(i: int) -> bool { i >= 0 && i < rows.length && !rows[i].heading && !rows[i].disabled }
+    function next(i: int, by: int) {         // past captions and rows switched off
+        to = free(i) ? i : free(i + by) ? i + by : free(i + 2 * by) ? i + 2 * by : i + 3 * by;
+        if free(to) {
+            view.reveal(to * root.row-height, root.row-height);
+            pick(to, false, false);
+        }
+    }
+    property <int> to;
+    go(i) => { root.next(i, i < root.current ? -1 : 1); }
+    public function reveal(i: int) { view.reveal(i * root.row-height, root.row-height); }
+    TouchArea {
+        clicked => { root.focus-it(); }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.right { root.menu-asked(-1, self.mouse-x, self.mouse-y); } }
+    }
+    view := ListView {
+        x: root.sidebar ? 0px : 1px;
+        width: parent.width - (root.sidebar ? 0px : 2px);
+        y: root.sidebar ? 0px : 1px;
+        height: parent.height - (root.sidebar ? 0px : 2px);
+        for row[i] in root.rows: Rectangle {
+            property <bool> chosen: !row.heading && (root.multi ? row.selected : root.current == i);
+            height: root.row-height;
+            if row.heading: HorizontalLayout {
+                padding-left: 10px;
+                padding-bottom: 4px;
+                Text { text: row.text; color: Theme.text3; font-size: Theme.t-caption; font-weight: 600; vertical-alignment: bottom; overflow: elide; }
+            }
+            if !row.heading: Rectangle {
+                x: root.sidebar ? 4px : 0px;
+                width: parent.width - (root.sidebar ? 8px : 0px);
+                y: root.sidebar ? 1px : 0px;
+                height: parent.height - (root.sidebar ? 2px : 0px);
+                border-radius: Theme.r-control;
+                background: chosen ? (root.sidebar ? Theme.selected : Theme.accent-subtle) : area.has-hover && !row.disabled ? Theme.subtle-hover : transparent;
+                accessible-role: list-item;
+                accessible-label: row.text;
+                accessible-item-selected: chosen;
+                accessible-action-default => { root.pick(i, false, false); }
+                area := RowPress {
+                    tip: row.tip;
+                    movable: root.movable;
+                    pick(c, s) => { root.focus-it(); root.pick(i, c, s); }
+                    double-clicked => { root.double-clicked(i); root.activated(i); }
+                    menu(x, y) => { root.menu-asked(i, x + self.absolute-position.x - root.absolute-position.x, y + self.absolute-position.y - root.absolute-position.y); }
+                    drag-to(y) => { root.dragged = i; root.drop = Math.round((i * root.row-height + y) / root.row-height).clamp(0, root.rows.length); }
+                    let-go => {
+                        if root.drop != i && root.drop != i + 1 { root.moved(i, root.drop > i ? root.drop - 1 : root.drop); }
+                        root.drop = -1;
+                        root.dragged = -1;
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: root.sidebar ? 13px : 9px;
+                    padding-right: 10px;
+                    spacing: 6px;
+                    if row.dot != "": VerticalLayout { alignment: center; Dot { tone: row.dot; } }
+                    if row.icon != "": VerticalLayout { alignment: center; Icon { name: row.icon; size: root.icon-size; enabled: !row.disabled; } }
+                    Text {
+                        text: row.text;
+                        color: row.disabled ? Theme.text-disabled : root.sidebar && chosen ? Theme.accent-text : Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    if row.detail != "": Words { text: row.detail; tone: row.tone == "" ? "idle" : row.tone; disabled: row.disabled; }
+                }
+            }
+            if root.drop == i || (root.drop == i + 1 && i == root.rows.length - 1): Rectangle {
+                y: root.drop == i ? 0px : parent.height - 2px;
+                height: 2px;
+                background: Theme.accent;
+            }
+        }
+    }
+}
+
+// The headings of a tree or table: sorted by a click, resized at their edges.
+component Heads inherits Rectangle {
+    in property <[Column]> columns;
+    in property <int> sort-column: -1;
+    in property <bool> sort-down;
+    in property <bool> sortable;
+    in property <length> shift;
+    out property <length> needed: row.min-width;
+    callback clicked(column: int);
+    height: 31px;
+    clip: true;
+    row := HorizontalLayout {
+        x: root.shift;
+        width: max(root.width, self.min-width);
+        for c[i] in root.columns: Rectangle {
+            min-width: c.width > 0px ? c.width : 80px;
+            preferred-width: self.min-width;    // else each row would share the rest out by its own words
+            max-width: c.width > 0px ? c.width : 10000px;
+            horizontal-stretch: c.width > 0px ? 0 : 1;
+            background: area.has-hover && root.sortable && !c.unsortable ? Theme.subtle-hover : transparent;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 4px;
+                Text {
+                    text: c.title;
+                    color: Theme.text3;
+                    font-size: Theme.t-small;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    horizontal-alignment: c.right ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    horizontal-stretch: root.sort-column == i ? 0 : 1;
+                    overflow: elide;
+                }
+                if root.sort-column == i: VerticalLayout { alignment: center; Glyph { kind: root.sort-down ? GlyphKind.down : GlyphKind.up; size: 12px; } }
+                if root.sort-column == i: Rectangle { horizontal-stretch: 1; }
+            }
+            area := TouchArea { enabled: root.sortable && !c.unsortable; clicked => { root.clicked(i); } }
+            if i < root.columns.length - 1: Rectangle { x: parent.width - 1px; width: 1px; background: Theme.divider; }
+            if i < root.columns.length - 1 && c.width > 0px: TouchArea {
+                x: parent.width - 5px;
+                width: 8px;
+                mouse-cursor: ew-resize;
+                moved => { c.width = max(36px, c.width + self.mouse-x - self.pressed-x); }
+            }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.divider; }
+}
+
+// A table. Clicking a heading asks for another order: sort the model in Rust.
+export component Table inherits Rows {
+    in-out property <[Column]> columns;
+    in property <[TableRow]> rows;
+    in property <bool> sortable: true;
+    in-out property <int> sort-column: -1;
+    in-out property <bool> sort-down;
+    in property <bool> multi;                // as in List
+    callback picked(index: int, control: bool, shift: bool);
+    in property <bool> striped: true;
+    callback sort-asked(column: int, down: bool);
+    callback chosen(index: int);
+    callback double-clicked(index: int);
+    callback menu-asked(index: int, x: length, y: length);
+    property <length> across: max(view.width, heads.needed);
+    count: rows.length;
+    head: 31px;
+    public function pick(i: int, control: bool, shift: bool) {
+        if i < 0 || i >= rows.length { return; }
+        if multi { picked(i, control, shift); }
+        root.current = i;
+        chosen(i);
+    }
+    public function reveal(i: int) { view.reveal(i * root.row-height, root.row-height); }
+    go(i) => { root.reveal(i); root.pick(i, false, false); }
+    heads := Heads {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        columns: root.columns;
+        sort-column: root.sort-column;
+        sort-down: root.sort-down;
+        sortable: root.sortable;
+        shift: view.content-x;
+        clicked(c) => {
+            root.sort-down = root.sort-column == c && !root.sort-down;
+            root.sort-column = c;
+            root.sort-asked(c, root.sort-down);
+        }
+    }
+    TouchArea { y: root.head; height: parent.height - root.head; clicked => { root.focus-it(); } }
+    view := ListView {
+        x: 1px;
+        y: root.head + 1px;
+        width: parent.width - 2px;
+        height: parent.height - root.head - 2px;
+        content-width: root.across;
+        for row[i] in root.rows: Rectangle {
+            property <bool> chosen: root.multi ? row.selected : root.current == i;
+            height: root.row-height;
+            width: root.across;
+            background: chosen ? Theme.accent-subtle : area.has-hover ? Theme.subtle-hover : root.striped && Math.mod(i, 2) == 1 ? Theme.layer-alt : transparent;
+            accessible-role: list-item;
+            accessible-label: row.cells[0].text;
+            accessible-item-selected: chosen;
+            accessible-action-default => { root.pick(i, false, false); }
+            area := RowPress {
+                tip: row.tip;
+                pick(c, s) => { root.focus-it(); root.pick(i, c, s); }
+                double-clicked => { root.double-clicked(i); root.activated(i); }
+                menu(x, y) => { root.menu-asked(i, x + self.absolute-position.x - root.absolute-position.x, y + self.absolute-position.y - root.absolute-position.y); }
+            }
+            HorizontalLayout {
+                for c[k] in root.columns: CellView {
+                    min-width: c.width > 0px ? c.width : 80px;
+                    preferred-width: self.min-width;    // else each row would share the rest out by its own words
+                    max-width: c.width > 0px ? c.width : 10000px;
+                    horizontal-stretch: c.width > 0px ? 0 : 1;
+                    cell: row.cells[k];
+                    right: c.right;
+                }
+            }
+        }
+    }
+}
+
+export enum DropPlace { before, inside, after }
+
+// A tree: the model holds the rows that show, top to bottom, with their depth
+// (vs_ui::tree makes that list). Columns after the first come from `cells`;
+// with `columns` empty there are no headings and the rest is as wide as it needs.
+export component Tree inherits Rows {
+    in-out property <[Column]> columns;
+    in property <[TreeRow]> rows;
+    in property <bool> movable;
+    in property <length> indent: 20px;
+    callback chosen(index: int);
+    callback double-clicked(index: int);
+    callback toggled(index: int, open: bool);     // the arrow, or left and right keys
+    callback check-toggled(index: int);
+    callback menu-asked(index: int, x: length, y: length);
+    callback dropped(from: int, onto: int, place: DropPlace);
+    // shown while dragging; override to forbid places
+    pure callback can-drop(from: int, onto: int, place: DropPlace) -> bool;
+    can-drop(from, onto, place) => { from != onto }
+    row-height: Theme.item-h;
+    property <int> onto: -1;
+    property <DropPlace> place;
+    property <bool> titled: columns.length > 0;
+    property <length> across: titled ? max(view.width, heads.needed) : view.width;
+    count: rows.length;
+    head: titled ? 31px : 0px;
+    public function pick(i: int) {
+        if i < 0 || i >= rows.length || rows[i].disabled { return; }
+        root.current = i;
+        chosen(i);
+    }
+    public function reveal(i: int) { view.reveal(i * root.row-height, root.row-height); }
+    go(i) => { root.reveal(i); root.pick(i); }
+    key(e) => {
+        if root.current >= 0 && root.current < root.rows.length && root.rows[root.current].parent {
+            if e.text == Key.RightArrow && !root.rows[root.current].open { root.toggled(root.current, true); return accept; }
+            if e.text == Key.LeftArrow && root.rows[root.current].open { root.toggled(root.current, false); return accept; }
+        }
+        if e.text == " " && root.current >= 0 && root.rows[root.current].check > 0 { root.check-toggled(root.current); return accept; }
+        root.other-key(e)
+    }
+    callback other-key(e: KeyEvent) -> EventResult;
+    if root.titled: Rectangle { }
+    heads := Heads {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: root.head;
+        visible: root.titled;
+        columns: root.columns;
+        shift: view.content-x;
+    }
+    TouchArea {
+        clicked => { root.focus-it(); }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.right { root.menu-asked(-1, self.mouse-x, self.mouse-y); } }
+    }
+    view := ListView {
+        x: 1px;
+        y: root.head + 1px;
+        width: parent.width - 2px;
+        height: parent.height - root.head - 2px;
+        content-width: root.across;
+        for row[i] in root.rows: Rectangle {
+            property <bool> chosen: root.current == i;
+            height: root.row-height;
+            width: root.across;
+            background: chosen ? Theme.accent-subtle : area.has-hover && !row.disabled ? Theme.subtle-hover : transparent;
+            accessible-role: list-item;
+            accessible-label: row.text;
+            accessible-item-selected: chosen;
+            accessible-action-default => { root.pick(i); }
+            area := RowPress {
+                tip: row.tip;
+                movable: root.movable;
+                pick(c, s) => { root.focus-it(); root.pick(i); }
+                double-clicked => { root.double-clicked(i); root.activated(i); }
+                menu(x, y) => { root.menu-asked(i, x + self.absolute-position.x - root.absolute-position.x, y + self.absolute-position.y - root.absolute-position.y); }
+                drag-to(y) => {
+                    at = i + y / root.row-height;
+                    root.onto = Math.floor(at).clamp(0, root.rows.length - 1);
+                    root.place = at - root.onto < 0.25 ? DropPlace.before : at - root.onto > 0.75 ? DropPlace.after : DropPlace.inside;
+                    if !root.can-drop(i, root.onto, root.place) { root.onto = -1; }
+                }
+                let-go => {
+                    if root.onto >= 0 { root.dropped(i, root.onto, root.place); }
+                    root.onto = -1;
+                }
+                property <float> at;
+            }
+            HorizontalLayout {
+                HorizontalLayout {
+                    min-width: root.titled && root.columns[0].width > 0px ? root.columns[0].width : 80px;
+                    max-width: root.titled && root.columns[0].width > 0px ? root.columns[0].width : 10000px;
+                    horizontal-stretch: root.titled && root.columns[0].width > 0px ? 0 : 1;
+                    padding-left: row.depth * root.indent;
+                    padding-right: 8px;
+                    spacing: 6px;
+                    Rectangle {
+                        width: 23px;
+                        if row.parent: Glyph { x: 0px; size: 20px; kind: row.open ? GlyphKind.down : GlyphKind.right; colour: Theme.text3; }
+                        if row.parent: TouchArea { clicked => { root.toggled(i, !row.open); } }
+                    }
+                    if row.check > 0: VerticalLayout { alignment: center; Tick { state: row.check; clicked => { root.check-toggled(i); } } }
+                    if row.dot != "": VerticalLayout { alignment: center; Dot { tone: row.dot; } }
+                    if row.icon != "": VerticalLayout { alignment: center; Icon { name: row.icon; enabled: !row.disabled; } }
+                    Words { text: row.text; tone: row.tone; disabled: row.disabled; font-weight: row.strong ? 600 : 400; horizontal-stretch: 1; }
+                }
+                for cell[k] in row.cells: CellView {
+                    min-width: root.titled ? (root.columns[k + 1].width > 0px ? root.columns[k + 1].width : 80px) : self.preferred-width;
+                    max-width: root.titled && root.columns[k + 1].width > 0px ? root.columns[k + 1].width : 10000px;
+                    horizontal-stretch: root.titled && root.columns[k + 1].width <= 0px ? 1 : 0;
+                    cell: cell;
+                    right: root.titled && root.columns[k + 1].right;
+                    disabled: row.disabled;
+                }
+            }
+            if root.onto == i: Rectangle {
+                y: root.place == DropPlace.after ? parent.height - 2px : 0px;
+                height: root.place == DropPlace.inside ? parent.height : 2px;
+                border-width: root.place == DropPlace.inside ? 1px : 0px;
+                border-color: Theme.accent;
+                background: root.place == DropPlace.inside ? Theme.accent-subtle : Theme.accent;
+            }
+        }
+    }
+}
+
+// Pictures with a caption side by side, wrapping: the training sets, picture lists.
+export struct Thumb { id: string, picture: image, text: string, tone: string, selected: bool, tip: string }
+export component Thumbs inherits Rows {
+    in property <[Thumb]> thumbs;
+    in property <length> thumb-width: 120px;
+    in property <length> thumb-height: 90px;
+    callback chosen(index: int);
+    callback double-clicked(index: int);
+    callback menu-asked(index: int, x: length, y: length);
+    property <int> per-row: max(1, Math.floor((root.width - 14px) / (thumb-width + 12px)));
+    count: thumbs.length;
+    row-height: thumb-height + 32px;
+    function pick(i: int) { if i >= 0 && i < thumbs.length { root.current = i; chosen(i); } }
+    go(i) => { root.pick(i); view.reveal(Math.floor(i / root.per-row) * root.row-height, root.row-height); }
+    key(e) => {
+        if e.text == Key.RightArrow { root.go(min(root.count - 1, root.current + 1)); return accept; }
+        if e.text == Key.LeftArrow { root.go(max(0, root.current - 1)); return accept; }
+        root.other-key(e)
+    }
+    callback other-key(e: KeyEvent) -> EventResult;
+    view := ListView {
+        x: 4px;
+        y: 4px;
+        width: parent.width - 8px;
+        height: parent.height - 8px;
+        for r in Math.ceil(root.thumbs.length / root.per-row): Rectangle {
+            height: root.row-height;
+            for k in root.per-row: Rectangle {
+                property <int> i: r * root.per-row + k;
+                property <Thumb> t: root.thumbs[i];
+                visible: i < root.thumbs.length;
+                x: k * (root.thumb-width + 12px);
+                width: root.thumb-width + 12px;
+                border-radius: Theme.r-control;
+                background: root.current == i || t.selected ? Theme.accent-subtle : area.has-hover ? Theme.subtle-hover : transparent;
+                Image { x: 6px; y: 5px; width: root.thumb-width; height: root.thumb-height; source: t.picture; image-fit: contain; }
+                Text {
+                    x: 4px;
+                    y: root.thumb-height + 8px;
+                    width: parent.width - 8px;
+                    text: t.text;
+                    color: t.tone == "" ? Theme.text : Theme.tone-text(t.tone);
+                    font-size: Theme.t-small;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+                area := RowPress {
+                    tip: t.tip;
+                    pick(c, s) => { root.focus-it(); root.pick(i); }
+                    double-clicked => { root.double-clicked(i); root.activated(i); }
+                    menu(x, y) => { root.menu-asked(i, x + self.absolute-position.x - root.absolute-position.x, y + self.absolute-position.y - root.absolute-position.y); }
+                }
+            }
+        }
+    }
+}

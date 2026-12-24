@@ -1,0 +1,26 @@
+[package]
+name = "vs-win-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The job editor and the tool editor"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2"] }
+vs-canvas = { path = "../vs-canvas" }
+vs-core = { path = "../vs-core" }
+vs-cv = { path = "../vs-cv" }
+vs-engine = { path = "../vs-engine" }
+vs-shell = { path = "../vs-shell" }
+vs-station = { path = "../vs-station" }
+vs-ui = { path = "../vs-ui" }
+vs-win-tools = { path = "../vs-win-tools" }
+
+[build-dependencies]
+vs-ui-build = { path = "../vs-ui/build" }
+
+[dev-dependencies]
+vs-camera = { path = "../vs-camera" }
+vs-light = { path = "../vs-light" }
+vs-ui = { path = "../vs-ui", features = ["testing"] }

@@ -1,0 +1,133 @@
+import { Theme, AppWindow, AppMenuBar, List, SidePanel, PanelSide, SplitHandle, StatusBar, StatusText, Table, ToolButton, ContextMenu, MenuPopup } from "@vs/all.slint";
+import { VisionDisplay, Displays } from "@canvas/display.slint";
+import { Main, Board, T } from "state.slint";
+import { CommandBar } from "bar.slint";
+import { RunPage } from "run.slint";
+import { InspectPage } from "inspect.slint";
+import { HistoryWindow, OpenWindow, LiveWindow, JobsWindow, ReportWindow, KeysWindow, AboutWindow } from "windows.slint";
+export { Theme, Displays, Main, Board, T, HistoryWindow, OpenWindow, LiveWindow, JobsWindow, ReportWindow, KeysWindow, AboutWindow }
+
+component Sidebar inherits VerticalLayout {
+    padding: 8px;
+    padding-top: 14px;
+    padding-bottom: 14px;
+    spacing: 4px;
+    HorizontalLayout { padding-left: 19px; padding-bottom: 4px; Text { text: Main.advanced ? "Jobs" : "Inspections"; color: Theme.text3; font-size: Theme.t-caption; font-weight: 600; } }
+    area := Rectangle {
+        vertical-stretch: 1;
+        list := List {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            sidebar: true;
+            rows: Main.jobs;
+            current <=> Main.job;
+            double-clicked(i) => { Main.job-opened(i); }
+            menu-asked(i, x, y) => { Main.job-menu-asked(i); menu.open(x, y); }
+            key(e) => {
+                if e.text == Key.F2 { Main.act("job-rename"); return accept; }
+                if e.text == Key.Delete && Main.job >= 0 { Main.act("job-remove"); return accept; }
+                reject
+            }
+        }
+        menu := MenuPopup { entries: Main.job-menu; chosen(id) => { Main.act(id); } }
+    }
+    HorizontalLayout {
+        padding-left: 7px;
+        spacing: 6px;
+        alignment: space-between;
+        ToolButton { icon: "add"; text: "Add job"; tip: "Add a job to this project   (Ctrl+J)"; clicked => { Main.act("add-job"); } }
+        ToolButton { icon: "rename"; text: "Rename"; tip: "Rename the selected job   (F2)"; clicked => { Main.act("job-rename"); } }
+        Rectangle { width: 9px; }
+    }
+}
+
+component QueuePage inherits Rectangle {
+    // table and picture share a new width in proportion, as Python's splitter
+    property <length> split: (Main.queue-split * (self.width / Main.queue-split-at)).clamp(160px, max(160px, self.width - 330px));
+    changed split => { handle.size = self.split; Main.queue-shown = self.split; }
+    init => { handle.size = self.split; Main.queue-shown = self.split; }
+    Table {
+        x: 9px;
+        y: 5px;
+        width: parent.width - root.split - 22px;
+        height: parent.height - 10px;
+        bare: true;
+        sortable: false;
+        row-height: 26px;
+        empty-text: "No inspections yet - press Run Once (F5).";
+        columns: Main.queue-heads;
+        rows: Main.queue-rows;
+        current <=> Main.queue-row;
+        chosen(i) => { Main.queue-chosen(i); }
+    }
+    handle := SplitHandle {
+        x: parent.width - root.split - 13px;
+        y: 0px;
+        width: 8px;
+        height: parent.height;
+        after: true;
+        line: false;
+        minimum: 160px;
+        maximum: max(160px, root.width - 330px);
+        moved(size) => { Main.queue-split-at = root.width; Main.queue-split = size; }
+    }
+    VisionDisplay { x: parent.width - root.split - 5px; y: 5px; width: root.split; height: parent.height - 10px; canvas-id: 0; }
+}
+
+export component MainWindow inherits AppWindow {
+    in property <string> caption: "Vision Station";
+    title: caption;
+    min-width: 980px;
+    min-height: 620px;
+    preferred-width: 1400px;
+    preferred-height: 880px;
+    // The focus goes with what had it: a button of a panel that closes, or the
+    // cover of a dialog. The window's keys take it then, or F5 would be dead.
+    public function focus-it() { keys.focus(); }
+    property <bool> blocked: Theme.blocked;
+    property <int> parts: (Main.inspect ? 1 : 0) + (Main.board-shown ? 2 : 0) + (Main.board-open ? 4 : 0) + (Main.code-shown ? 8 : 0) + (Main.has-jobs ? 16 : 0) + (Main.advanced ? 32 : 0) + (Main.sidebar ? 64 : 0);
+    changed blocked => { if !self.blocked { self.focus-it(); } }
+    changed parts => { if !self.blocked { self.focus-it(); } }
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => { Main.key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt) ? accept : reject }
+        VerticalLayout {
+            if Main.advanced: AppMenuBar { entries: Main.menu-bar; chosen(id) => { Main.act(id); } }
+            CommandBar { }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                HorizontalLayout { horizontal-stretch: 0; padding: Main.sidebar ? 4px : 0px; padding-right: 0px; SidePanel {
+                    side: PanelSide.left;
+                    closable: false;
+                    open <=> Main.sidebar;
+                    size <=> Main.sidebar-size;
+                    minimum: 180px;
+                    maximum: 420px;
+                    HorizontalLayout { padding-left: 0px; Sidebar { } }
+                } }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    if Main.inspect: InspectPage { }
+                    if !Main.inspect: RunPage { }
+                }
+            }
+            HorizontalLayout { vertical-stretch: 0; padding: Main.queue ? 4px : 0px; padding-top: 0px; SidePanel {
+                side: PanelSide.bottom;
+                title: Main.queue-title;
+                open <=> Main.queue;
+                size <=> Main.queue-size;
+                minimum: 110px;
+                maximum: root.height * 0.6;
+                closed => { Main.act("queue-closed"); }
+                QueuePage { }
+            } }
+            StatusBar {
+                Text { text: Main.status; color: Theme.text3; font-size: Theme.t-small; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; accessible-role: text; }
+                if Main.line != "": StatusText { text: Main.line; tone: Main.line-tone; tip: "TCP/IP line interface - Run > Communication"; }
+                StatusText { text: Main.engine; tip: "Text and model engines warm up in the background so the first part is not the slow one"; }
+            }
+        }
+    }
+}

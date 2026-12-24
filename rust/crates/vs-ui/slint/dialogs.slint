@@ -1,0 +1,137 @@
+// The windows vs_ui::dialogs opens.
+import { Theme } from "theme.slint";
+import { AppWindow } from "window.slint";
+import { Icon } from "icons.slint";
+import { Button, ButtonKind } from "buttons.slint";
+import { TextField, NumberField, ComboBox } from "fields.slint";
+import { CheckBox } from "choices.slint";
+import { ProgressBar, Secondary, SectionTitle } from "cards.slint";
+import { ColourMixer } from "picker.slint";
+
+export struct DialogButton { text: string, kind: ButtonKind }
+export enum DialogAsks { nothing, words, number, choice, colour }
+
+export component DialogWindow inherits AppWindow {
+    in property <string> heading;            // the window's title
+    in property <string> message;
+    in property <string> icon-name;          // "": none
+    in property <string> tone;
+    in property <DialogAsks> asks;
+    in-out property <string> words;
+    in property <string> placeholder;
+    in property <bool> secret;
+    in-out property <float> number;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step: 1;
+    in property <int> decimals;
+    in property <string> unit;
+    in property <[string]> choices;
+    in-out property <int> choice;
+    in property <string> check-text;         // "": no check box
+    in-out property <bool> checked;
+    in-out property <float> hue;
+    in-out property <float> saturation;
+    in-out property <float> brightness;
+    in property <string> hex;
+    in property <string> problem;            // red line under the field
+    in property <[DialogButton]> buttons;
+    in property <int> enter: 0;              // pressed by Enter
+    in property <int> escape: -1;            // pressed by Escape and by closing the window
+    callback answered(button: int);
+    callback mixed();
+    callback typed-hex(hex: string);
+    title: heading;
+    min-width: 340px;
+    preferred-width: asks == DialogAsks.colour ? 420px : 460px;
+    max-width: 640px;
+    keys := FocusScope {
+        init => { if root.asks == DialogAsks.nothing { self.focus(); } }
+        key-pressed(e) => {
+            if e.text == Key.Escape && root.escape >= 0 { root.answered(root.escape); return accept; }
+            if e.text == Key.Return && root.enter >= 0 { root.answered(root.enter); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 20px;
+            spacing: 16px;
+            HorizontalLayout {
+                spacing: 14px;
+                vertical-stretch: 1;
+                if root.icon-name != "": VerticalLayout {
+                    alignment: start;
+                    Icon { name: root.icon-name; size: 28px; plain: true; colour: root.tone == "" ? Theme.accent-text : Theme.tone-text(root.tone); }
+                }
+                VerticalLayout {
+                    spacing: 10px;
+                    horizontal-stretch: 1;
+                    alignment: start;
+                    if root.message != "": Text { text: root.message; color: Theme.text; wrap: word-wrap; }
+                    if root.asks == DialogAsks.words: TextField {
+                        init => { self.focus-it(); self.select-all(); }
+                        text <=> root.words;
+                        placeholder: root.placeholder;
+                        password: root.secret;
+                        label: root.message;
+                        accepted => { root.answered(root.enter); }
+                    }
+                    if root.asks == DialogAsks.number: NumberField {
+                        init => { self.focus-it(); }
+                        value <=> root.number;
+                        minimum: root.minimum;
+                        maximum: root.maximum;
+                        step: root.step;
+                        decimals: root.decimals;
+                        unit: root.unit;
+                        label: root.message;
+                        accepted => { root.answered(root.enter); }
+                    }
+                    if root.asks == DialogAsks.choice: ComboBox { choices: root.choices; index <=> root.choice; label: root.message; horizontal-stretch: 1; }
+                    if root.asks == DialogAsks.colour: ColourMixer {
+                        hue <=> root.hue;
+                        saturation <=> root.saturation;
+                        brightness <=> root.brightness;
+                        hex: root.hex;
+                        edited => { root.mixed(); }
+                        typed(h) => { root.typed-hex(h); }
+                    }
+                    if root.problem != "": Text { text: root.problem; color: Theme.critical-text; wrap: word-wrap; }
+                    if root.check-text != "": CheckBox { text: root.check-text; checked <=> root.checked; }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                vertical-stretch: 0;
+                for b[i] in root.buttons: Button {
+                    min-width: 80px;
+                    text: b.text;
+                    kind: i == root.enter && b.kind == ButtonKind.secondary ? ButtonKind.primary : b.kind;
+                    clicked => { root.answered(i); }
+                }
+            }
+        }
+    }
+}
+
+export component ProgressWindow inherits AppWindow {
+    in property <string> heading;
+    in property <string> message;
+    in property <float> value: -1;
+    in property <string> cancel-text: "Cancel";   // "": cannot be stopped
+    in property <bool> stopping;
+    callback cancelled();
+    title: heading;
+    min-width: 380px;
+    preferred-width: 420px;
+    VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+        Text { text: root.message; color: Theme.text; wrap: word-wrap; }
+        ProgressBar { value: root.value; }
+        if root.cancel-text != "": HorizontalLayout {
+            alignment: end;
+            Button { min-width: 80px; text: root.cancel-text; enabled: !root.stopping; clicked => { root.cancelled(); } }
+        }
+    }
+}

@@ -1,0 +1,117 @@
+// The settings of one check: name, pages Settings, Region, Last result
+// (PropertySheet), and the bar for its group (GroupBar).
+import { Theme, Setting, PropertyForm, SheetHeader, TabPages, TabItem, GroupBox, Hint, Table, TableRow, Column, LinkButton, Button, NumberField, CheckBox, Small } from "@vs/all.slint";
+
+export global SheetView {
+    in property <string> title;
+    in property <string> about;
+    in property <bool> loaded;
+    in property <[Setting]> settings;
+    in property <[Setting]> region;
+    in property <[TableRow]> readings;
+    in-out property <int> page;
+    callback number(key: string, value: float);
+    callback toggled(key: string, on: bool);
+    callback chosen(key: string, index: int);
+    callback text(key: string, text: string);
+    callback clicked(key: string);
+}
+
+export global GroupView {
+    in property <bool> shown;
+    in property <string> title;
+    in property <bool> keyed;
+    in-out property <float> threshold;
+    in property <string> threshold-label;
+    in property <bool> reads;
+    in property <string> scores;
+    in-out property <bool> on;
+    in-out property <bool> partly;
+    callback threshold-set(value: float);
+    callback teach();
+    callback turned(on: bool);
+    callback select-all();
+}
+
+export component Form inherits PropertyForm {
+    number(k, v) => { SheetView.number(k, v); }
+    toggled(k, on) => { SheetView.toggled(k, on); }
+    chosen(k, i, t) => { SheetView.chosen(k, i); }
+    text(k, t) => { SheetView.text(k, t); }
+    clicked(k) => { SheetView.clicked(k); }
+}
+
+component RegionPage inherits VerticalLayout {
+    padding: 11px;
+    spacing: 8px;
+    alignment: start;
+    GroupBox {
+        title: "Region";
+        Form { padding: 0px; left: true; label-width: 90px; settings: SheetView.region; }
+    }
+    Hint {
+        text: "Drag the region on the image, or type exact values here. Drag the round grip above a selected region to rotate it; hold Shift while rotating to snap to 15 degrees.\n\nAn ellipse uses the same X/Y/W/H box, inscribed. Pixels outside it are neutralised so round pads, screw heads and LEDs do not drag in their square corners.\n\nClick a region to select it. Shift-click to add another. Hold the left button on the picture to drag it; Shift-drag on empty canvas to marquee-select several. Alt-drag or Ctrl+D duplicates. Arrow keys nudge.";
+    }
+}
+
+// The pages; a window adds its own after them, from page 3.
+export component SheetPages inherits TabPages {
+    in property <[TabItem]> more;
+    fill: root.index == 2 || root.index == 3;
+    index <=> SheetView.page;
+    if root.index == 0: Form { settings: SheetView.settings; }
+    if root.index == 1: RegionPage { }
+    if root.index == 2: Table {
+        bare: true;
+        sortable: false;
+        columns: [{ title: "Value", width: 140px }, { title: "Reading" }];
+        rows: SheetView.readings;
+        count: SheetView.readings.length;
+        empty-text: "Run the job to see what this tool measured.";
+    }
+    @children
+}
+
+export component GroupBar inherits Rectangle {
+    vertical-stretch: 0;
+    background: Theme.accent-subtle;
+    border-radius: Theme.r-card;
+    VerticalLayout {
+        padding: 8px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        Text { text: GroupView.title; color: Theme.text; font-weight: 600; wrap: word-wrap; }
+        if GroupView.keyed: HorizontalLayout {
+            spacing: 8px;
+            Text { text: GroupView.threshold-label; color: Theme.text; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+            // finished, not edited: one change for a typed number (setKeyboardTracking(False))
+            NumberField {
+                width: 90px;
+                label: "Threshold for all";
+                minimum: 0; maximum: 1; step: 0.05; decimals: 2;
+                value: GroupView.threshold;
+                finished(v) => { GroupView.threshold-set(v); }
+            }
+        }
+        if GroupView.scores != "": Small { text: GroupView.scores; }
+        if GroupView.reads: Button {
+            text: "Expect what each reads now";
+            horizontal-stretch: 1;
+            tip: "Each text check expects the text it reads on the teach picture - for Read text checks made before they expected anything, which passed a scribbled or wrong marking";
+            clicked => { GroupView.teach(); }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            LinkButton { text: "Select all on the picture"; clicked => { GroupView.select-all(); } }
+            Rectangle { horizontal-stretch: 1; }
+            CheckBox {
+                text: "Run them";
+                tip: "Turn every check of the group on or off";
+                checked <=> GroupView.on;
+                partial <=> GroupView.partly;
+                toggled(on) => { GroupView.turned(on); }
+            }
+        }
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "vs-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vision Station's inspection: the checks, the job that runs them, and the result picture"
+
+[dependencies]
+vs-core = { path = "../vs-core" }
+vs-cv = { path = "../vs-cv" }
+vs-os = { path = "../vs-os" }
+vs-store = { path = "../vs-store" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crc32fast = "1"
+fancy-regex = "0.16"
+half = "2"
+# the runtime itself is a library beside the program: api-20 runs with any from 1.20 on
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20", "directml", "cuda"] }
+rxing = { version = "0.9.4", default-features = false, features = ["decoders", "qrcode", "datamatrix", "oned", "pdf417", "aztec", "multi_barcode_readers", "encoding_rs"] }
+# AVIF: no assembler, so that Windows needs no nasm
+avif-serialize = "0.8.9"
+rav1d = { version = "=1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rav1e = { version = "0.8.1", default-features = false, features = ["threading"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

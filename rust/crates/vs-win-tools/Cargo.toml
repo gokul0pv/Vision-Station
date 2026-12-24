@@ -1,0 +1,32 @@
+[package]
+name = "vs-win-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Find parts, find picture, training, live camera, picture settings"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+vs-camera = { path = "../vs-camera" }
+vs-canvas = { path = "../vs-canvas" }
+vs-core = { path = "../vs-core" }
+vs-cv = { path = "../vs-cv" }
+vs-engine = { path = "../vs-engine" }
+vs-light = { path = "../vs-light" }
+vs-shell = { path = "../vs-shell" }
+vs-station = { path = "../vs-station" }
+vs-store = { path = "../vs-store" }
+vs-ui = { path = "../vs-ui" }
+
+[build-dependencies]
+vs-ui-build = { path = "../vs-ui/build" }
+
+[features]
+# the windows' own types, and one with the panels in it
+testing = []
+
+[dev-dependencies]
+vs-win-tools = { path = ".", features = ["testing"] }
+vs-ui = { path = "../vs-ui", features = ["testing"] }

@@ -1,0 +1,275 @@
+// Tool bars, status bar, tabs, panels at the side and the handles between them.
+import { Theme } from "theme.slint";
+import { Icon, Glyph, GlyphKind, Dot } from "icons.slint";
+import { Press, Tip } from "press.slint";
+
+export component Toolbar inherits Rectangle {
+    in property <length> spacing: 8px;
+    height: 50px;
+    vertical-stretch: 0;
+    background: Theme.bg;
+    HorizontalLayout {
+        padding: 8px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: root.spacing;
+        @children
+    }
+}
+export component ToolbarSeparator inherits Rectangle {
+    width: 13px;
+    Rectangle { width: 1px; height: max(8px, parent.height - 12px); background: Theme.divider; }
+}
+// Tools over the picture, across or down.
+export component FloatBar inherits Rectangle {
+    in property <bool> down;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: Theme.stroke;
+    background: Theme.float;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    HorizontalLayout { padding: 5px; spacing: 2px; @children }
+}
+export component FloatColumn inherits Rectangle {
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: Theme.stroke;
+    background: Theme.float;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    VerticalLayout { padding: 5px; spacing: 2px; @children }
+}
+
+export component StatusBar inherits Rectangle {
+    height: 26px;
+    vertical-stretch: 0;
+    background: Theme.bg;
+    HorizontalLayout { padding-left: 8px; padding-right: 8px; spacing: 4px; @children }
+}
+export component StatusText inherits Rectangle {
+    in property <string> text;
+    in property <string> tone;               // colours the words
+    in property <string> dot;                // a dot before them: pass, fail, warn, idle
+    in property <string> tip;
+    horizontal-stretch: 0;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 6px;
+        if root.dot != "": VerticalLayout { alignment: center; Dot { tone: root.dot; } }
+        Text { text: root.text; color: root.tone == "" ? Theme.text3 : Theme.tone-text(root.tone); font-size: Theme.t-small; vertical-alignment: center; overflow: elide; }
+    }
+    if root.tip != "": Tip { text: root.tip; }
+}
+
+export struct TabItem { text: string, icon: string, closable: bool, dot: string, tip: string }
+
+// Tabs over a page: the page itself is `if tabs.index == 0: ...`.
+export component Tabs inherits Rectangle {
+    in property <[TabItem]> tabs;
+    in-out property <int> index;
+    in property <bool> documents;            // larger, for the open documents
+    callback chosen(index: int);
+    callback close-asked(index: int);
+    callback menu-asked(index: int, x: length, y: length);
+    height: documents ? 40px : 34px;
+    min-width: 60px;
+    vertical-stretch: 0;
+    horizontal-stretch: 1;
+    clip: true;
+    accessible-role: tab-list;
+    property <length> over: max(0px, row.preferred-width - root.width);
+    property <length> shift;
+    function go(i: int) { if i >= 0 && i < tabs.length && i != index { index = i; chosen(i); } }
+    row := HorizontalLayout {
+        x: -min(root.over, root.shift);
+        width: max(root.width, self.preferred-width);
+        padding-left: root.documents ? 0px : 2px;
+        alignment: start;
+        spacing: 4px;
+        for t[i] in root.tabs: VerticalLayout {
+            padding-top: root.documents ? 5px : 3px;
+            padding-bottom: root.documents ? 5px : 3px;
+            frame := Rectangle {
+                max-width: 280px;
+                min-width: root.documents ? 90px : 0px;
+                border-radius: Theme.r-control;
+                border-width: 1px;
+                border-color: press.has-focus ? Theme.accent : root.index == i ? Theme.stroke : transparent;
+                background: root.index == i ? Theme.layer : press.hovered ? Theme.subtle-hover : transparent;
+                accessible-role: tab;
+                accessible-label: t.text;
+                accessible-checked: root.index == i;
+                accessible-action-default => { root.go(i); }
+                press := Press {
+                    focus-on-click: false;
+                    tip: t.tip;
+                    clicked => { root.go(i); }
+                    menu-asked(x, y) => { root.menu-asked(i, x + frame.absolute-position.x - root.absolute-position.x, y); }
+                }
+                heavy := Text { visible: false; text: t.text; font-weight: 600; }
+                wide := Text { visible: false; text: t.text; }
+                HorizontalLayout {
+                    padding-left: root.documents ? 14px : 16px;
+                    padding-right: t.closable ? 5px : 16px;
+                    spacing: 7px;
+                    if t.icon != "": VerticalLayout { alignment: center; Icon { name: t.icon; } }
+                    if t.dot != "": VerticalLayout { alignment: center; Dot { tone: t.dot; } }
+                    Text {
+                        // as wide as it is when chosen, so that nothing moves
+                        preferred-width: root.documents ? wide.preferred-width : heavy.preferred-width;
+                        text: t.text;
+                        color: root.index == i || press.hovered ? Theme.text : Theme.text2;
+                        font-weight: root.index == i && !root.documents ? 600 : 400;
+                        vertical-alignment: center;
+                        horizontal-alignment: root.documents ? TextHorizontalAlignment.left : TextHorizontalAlignment.center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    if t.closable: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 7px;
+                            background: x.hovered ? Theme.subtle-pressed : transparent;
+                            Glyph { kind: GlyphKind.close; size: 14px; }
+                            x := Press { focus-on-click: false; focus-on-tab-navigation: false; clicked => { root.close-asked(i); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // more tabs than room: arrows, as Qt's
+    if root.over > 0px: Rectangle {
+        x: parent.width - 52px;
+        width: 52px;
+        background: Theme.page;
+        for right in [false, true]: Rectangle {
+            x: right ? 27px : 2px;
+            y: 4px;
+            width: 23px;
+            height: parent.height - 8px;
+            border-radius: Theme.r-control;
+            border-width: 1px;
+            border-color: Theme.stroke;
+            background: arrow.hovered ? Theme.layer-alt : Theme.layer;
+            Glyph { kind: right ? GlyphKind.right : GlyphKind.left; size: 12px; }
+            arrow := Press { focus-on-click: false; repeats: true; clicked => { root.shift = (root.shift + (right ? 90px : -90px)).clamp(0px, root.over + 52px); } }
+        }
+    }
+}
+
+// The line between two parts. Bind `size` to the width or height of the part
+// before it (or after it, with `after`), which it changes:
+//   HorizontalLayout { Rectangle { width: w; } SplitHandle { size <=> w; } Rectangle {} }
+export component SplitHandle inherits Rectangle {
+    in-out property <length> size;
+    in property <length> minimum: 120px;
+    in property <length> maximum: 2000px;
+    in property <bool> down;                 // between one above and one below
+    in property <bool> after;
+    in property <bool> line: true;
+    callback moved(size: length);
+    callback released(size: length);
+    min-width: 8px;
+    min-height: 8px;
+    max-width: down ? 100000px : 8px;
+    max-height: down ? 8px : 100000px;
+    horizontal-stretch: down ? 1 : 0;
+    vertical-stretch: down ? 0 : 1;
+    Rectangle {
+        width: root.down ? parent.width : area.has-hover || area.pressed ? 3px : 1px;
+        height: root.down ? (area.has-hover || area.pressed ? 3px : 1px) : parent.height;
+        background: area.has-hover || area.pressed ? Theme.accent : root.line ? Theme.divider : transparent;
+    }
+    area := TouchArea {
+        mouse-cursor: root.down ? ns-resize : ew-resize;
+        moved => {
+            // the handle moves with the part, so the pointer's offset is the change
+            change = root.down ? self.mouse-y - self.pressed-y : self.mouse-x - self.pressed-x;
+            root.size = (root.size + (root.after ? -change : change)).clamp(root.minimum, max(root.minimum, root.maximum));
+            root.moved(root.size);
+        }
+        property <length> change;
+        pointer-event(e) => { if e.kind == PointerEventKind.up { root.released(root.size); } }
+    }
+}
+
+export enum PanelSide { left, right, bottom }
+
+// A panel docked at a side of the window (QDockWidget without floating): put
+// it before or after the middle part in a layout. The user drags its inner
+// edge; `open` shows and hides it.
+export component SidePanel inherits Rectangle {
+    in property <string> title;
+    in property <PanelSide> side: PanelSide.right;
+    in-out property <bool> open: true;
+    in-out property <length> size: 300px;
+    in property <length> minimum: 160px;
+    in property <length> maximum: 900px;
+    in property <bool> closable: true;
+    in property <bool> card: true;           // its content on a white card
+    callback closed();
+    callback resized(size: length);
+    property <bool> low: side == PanelSide.bottom;
+    visible: open;
+    clip: true;
+    horizontal-stretch: low ? 1 : 0;
+    vertical-stretch: low ? 0 : 1;
+    // the open size on one axis, free on the other
+    min-width: low ? 60px : open ? size : 0px;
+    max-width: low ? 100000px : self.min-width;
+    min-height: !low ? 60px : open ? size : 0px;
+    max-height: !low ? 100000px : self.min-height;
+    VerticalLayout {
+        padding-left: root.side == PanelSide.right ? 8px : 0px;
+        padding-right: root.side == PanelSide.left ? 8px : 0px;
+        padding-top: root.side == PanelSide.bottom ? 8px : 0px;
+        if root.title != "" || root.closable: Rectangle {
+            height: 30px;
+            over := TouchArea { }                // the x shows while the pointer is on the title
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 6px;
+                Text { text: root.title; color: Theme.text3; font-size: Theme.t-caption; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                if root.closable: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        border-radius: Theme.r-control;
+                        background: x.hovered ? Theme.subtle-hover : transparent;
+                        Glyph { kind: GlyphKind.close; size: 14px; }
+                        visible: over.has-hover || x.hovered;
+                        x := Press { focus-on-click: false; clicked => { root.open = false; root.closed(); } }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: root.card ? Theme.r-large : 0px;
+            border-width: root.card ? 1px : 0px;
+            border-color: Theme.stroke;
+            background: root.card ? Theme.layer : transparent;
+            clip: true;
+            VerticalLayout { padding: root.card ? 1px : 0px; @children }
+        }
+    }
+    SplitHandle {
+        x: root.side == PanelSide.left ? parent.width - 8px : 0px;
+        y: 0px;
+        width: root.side == PanelSide.bottom ? parent.width : 8px;
+        height: root.side == PanelSide.bottom ? 8px : parent.height;
+        down: root.side == PanelSide.bottom;
+        after: root.side != PanelSide.left;
+        line: false;
+        size <=> root.size;
+        minimum: root.minimum;
+        maximum: root.maximum;
+        released(s) => { root.resized(s); }
+    }
+}

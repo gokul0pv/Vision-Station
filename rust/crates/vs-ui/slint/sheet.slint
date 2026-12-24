@@ -1,0 +1,285 @@
+// A panel of settings made from data: the properties of a tool (PropertySheet
+// of classic_window.py), and the pages around it.
+import { Theme } from "theme.slint";
+import { Press, Tip } from "press.slint";
+import { ScrollView } from "scroll.slint";
+import { Button, LinkButton } from "buttons.slint";
+import { CheckBox, Switch, Slider } from "choices.slint";
+import { TextField, NumberField, ComboBox } from "fields.slint";
+import { Tabs, TabItem } from "panels.slint";
+import { Thumbs, Thumb } from "lists.slint";
+
+// check: a box with `text` beside it; text: a field; value: words to read;
+// link: `text` as something to click; note: `text` over the full width
+export enum SettingKind { number, choice, check, switch, slider, text, value, link, note }
+export struct Setting {
+    key: string,
+    label: string,
+    kind: SettingKind,
+    text: string,
+    placeholder: string,
+    value: float,
+    minimum: float,
+    maximum: float,
+    step: float,
+    decimals: int,
+    unit: string,
+    special: string,        // shown for the minimum: "auto"
+    index: int,             // of `choices`
+    choices: [string],
+    on: bool,
+    help: string,           // a sentence under the field
+    tip: string,
+    problem: string,        // the entry is not used: red, this as its hint
+    disabled: bool,
+}
+
+// One row: the name at the right of its column, the field, the sentence under it.
+export component SheetRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> help;
+    in property <bool> enabled: true;
+    in property <length> label-width: 110px;
+    in property <bool> left;                 // names at the left (the Region page)
+    vertical-stretch: 0;
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            width: root.label-width;
+            alignment: center;
+            Text { text: root.label; color: root.enabled ? Theme.text : Theme.text-disabled; wrap: word-wrap; horizontal-alignment: root.left ? TextHorizontalAlignment.left : TextHorizontalAlignment.right; }
+        }
+        VerticalLayout { horizontal-stretch: 1; alignment: center; @children }
+    }
+    if root.help != "": HorizontalLayout {
+        padding-left: root.label-width + 13px;
+        padding-bottom: 6px;
+        Text { text: root.help; color: Theme.text3; font-size: Theme.t-small; wrap: word-wrap; }
+    }
+}
+
+// All settings of a tool. What the user changes is written into the model and
+// told by one of the callbacks; numbers come as finished values.
+export component PropertyForm inherits VerticalLayout {
+    in property <[Setting]> settings;
+    in property <length> label-width: 110px;
+    in property <bool> left;
+    callback number(key: string, value: float);
+    callback toggled(key: string, on: bool);
+    callback chosen(key: string, index: int, text: string);
+    callback text(key: string, text: string);       // Enter, or the field was left
+    callback clicked(key: string);
+    padding: 11px;
+    spacing: 7px;
+    alignment: start;
+    for s in root.settings: VerticalLayout {
+        if s.kind == SettingKind.note: Text { text: s.text; color: Theme.text3; wrap: word-wrap; }
+        if s.kind != SettingKind.note: SheetRow {
+            label: s.label;
+            help: s.help;
+            left: root.left;
+            enabled: !s.disabled;
+            label-width: root.label-width;
+            if s.kind == SettingKind.number: NumberField {
+                horizontal-stretch: 1;
+                value: s.value; minimum: s.minimum; maximum: s.maximum; step: s.step; decimals: s.decimals; unit: s.unit; special: s.special;
+                enabled: !s.disabled; tip: s.tip; label: s.label;
+                edited(v) => { s.value = v; root.number(s.key, v); }
+            }
+            if s.kind == SettingKind.slider: HorizontalLayout {
+                spacing: 8px;
+                bar := Slider {
+                    value: s.value; minimum: s.minimum; maximum: s.maximum; step: s.step;
+                    enabled: !s.disabled; tip: s.tip; label: s.label;
+                    edited(v) => { s.value = v; root.number(s.key, v); }
+                }
+                Text { min-width: 40px; text: s.value.to-fixed(s.decimals) + s.unit; color: Theme.text2; horizontal-alignment: right; vertical-alignment: center; }
+            }
+            if s.kind == SettingKind.choice: ComboBox {
+                horizontal-stretch: 1;
+                choices: s.choices; index: s.index;
+                enabled: !s.disabled; tip: s.tip; label: s.label;
+                chosen(i, t) => { s.index = i; root.chosen(s.key, i, t); }
+            }
+            if s.kind == SettingKind.text: TextField {
+                text: s.text; placeholder: s.placeholder; invalid: s.problem != "";
+                enabled: !s.disabled; tip: s.problem != "" ? s.problem : s.tip; label: s.label;
+                finished(t) => { s.text = t; root.text(s.key, t); }
+            }
+            if s.kind == SettingKind.check: HorizontalLayout {
+                alignment: start;
+                CheckBox {
+                    text: s.text; checked: s.on; enabled: !s.disabled; tip: s.tip; label: s.label;
+                    toggled(on) => { s.on = on; root.toggled(s.key, on); }
+                }
+            }
+            if s.kind == SettingKind.switch: HorizontalLayout {
+                alignment: start;
+                Switch {
+                    checked: s.on; enabled: !s.disabled; tip: s.tip; label: s.label;
+                    toggled(on) => { s.on = on; root.toggled(s.key, on); }
+                }
+            }
+            if s.kind == SettingKind.value: Text { text: s.text; color: s.disabled ? Theme.text-disabled : Theme.text; vertical-alignment: center; wrap: word-wrap; }
+            if s.kind == SettingKind.link: HorizontalLayout { alignment: start; LinkButton { text: s.text; tip: s.tip; enabled: !s.disabled; clicked => { root.clicked(s.key); } } }
+        }
+    }
+}
+
+// The name of what is selected and a line about it, over its settings.
+export component SheetHeader inherits VerticalLayout {
+    in property <string> title;
+    in property <string> text;
+    vertical-stretch: 0;
+    padding-left: 14px;
+    padding-right: 14px;
+    padding-top: 12px;
+    padding-bottom: 10px;
+    spacing: 4px;
+    Text { text: root.title; color: Theme.text; font-size: Theme.t-callout; font-weight: 600; overflow: elide; }
+    if root.text != "": Text { text: root.text; color: Theme.text2; wrap: word-wrap; }
+}
+
+// Tabs over a card with the chosen page in it:
+//   p := TabPages { tabs: [...]; if p.index == 0: PropertyForm {...} if p.index == 1: ... }
+// The page scrolls when it is taller than its place (ScrollTabs), or fills it
+// with `fill` (a table, which scrolls by itself).
+export component TabPages inherits VerticalLayout {
+    in property <[TabItem]> tabs;
+    in-out property <int> index;
+    in property <bool> fill;
+    callback chosen(index: int);
+    Tabs { tabs: root.tabs; index <=> root.index; chosen(i) => { view.content-y = 0px; root.chosen(i); } }
+    Rectangle {
+        vertical-stretch: 1;
+        horizontal-stretch: 1;
+        min-height: 60px;
+        border-radius: Theme.r-card;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.layer;
+        clip: true;
+        view := ScrollView {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            content-width: self.width;
+            content-height: root.fill ? self.height : max(self.height, page.preferred-height);
+            page := VerticalLayout {
+                width: view.width;
+                height: view.content-height;
+                @children
+            }
+        }
+    }
+}
+
+// QGroupBox: a caption over a box.
+export component GroupBox inherits VerticalLayout {
+    in property <string> title;
+    in property <length> spacing-inside: 7px;
+    vertical-stretch: 0;
+    if root.title != "": HorizontalLayout {
+        padding-left: 4px;
+        padding-bottom: 4px;
+        Text { text: root.title; color: Theme.text3; font-size: Theme.t-small; font-weight: 600; }
+    }
+    Rectangle {
+        border-radius: Theme.r-card;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        background: Theme.layer;
+        VerticalLayout { padding: 11px; spacing: root.spacing-inside; @children }
+    }
+}
+
+// The OK and Cancel every dialog ends with.
+export component DialogButtons inherits HorizontalLayout {
+    in property <string> ok-text: "OK";
+    in property <string> cancel-text: "Cancel";      // "": only the first
+    in property <bool> ok-enabled: true;
+    in property <string> ok-tip;
+    callback ok();
+    callback cancel();
+    alignment: end;
+    spacing: 8px;
+    vertical-stretch: 0;
+    @children
+    Button { min-width: 80px; text: root.ok-text; primary: true; enabled: root.ok-enabled; tip: root.ok-tip; clicked => { root.ok(); } }
+    if root.cancel-text != "": Button { min-width: 80px; text: root.cancel-text; clicked => { root.cancel(); } }
+}
+
+// OK or NG over its pictures: white words on the result's colour.
+export component TrainHead inherits Rectangle {
+    in property <string> text;
+    in property <string> tone;
+    height: 24px;
+    min-width: 40px;
+    vertical-stretch: 0;
+    border-radius: Theme.r-control;
+    background: Theme.tone-mark(tone);
+    Text { text: root.text; color: white; font-weight: 600; }
+}
+
+component TrainColumn inherits VerticalLayout {
+    in property <string> name;
+    in property <string> tone;
+    in property <[Thumb]> thumbs;
+    in property <length> thumb-width;
+    in property <length> thumb-height;
+    in property <bool> enabled;
+    callback add();
+    callback menu-asked(index: int, x: length, y: length);
+    callback double-clicked(index: int);
+    spacing: 6px;
+    horizontal-stretch: 1;
+    TrainHead { text: root.name; tone: root.tone; }
+    pictures := Thumbs {
+        min-height: root.thumb-height + 40px;
+        thumbs: root.thumbs;
+        thumb-width: root.thumb-width;
+        thumb-height: root.thumb-height;
+        menu-asked(i, x, y) => { root.menu-asked(i, x + self.absolute-position.x - root.absolute-position.x, y + self.absolute-position.y - root.absolute-position.y); }
+        double-clicked(i) => { root.double-clicked(i); }
+    }
+    Button { text: "+ Add current image"; enabled: root.enabled; tip: "Add the image on the display to the " + root.name + " set"; horizontal-stretch: 1; clicked => { root.add(); } }
+}
+
+// The OK and NG pictures a check learns from, side by side. `label` is "ok" or "ng".
+export component TrainingColumns inherits Rectangle {
+    in property <[Thumb]> good;
+    in property <[Thumb]> bad;
+    in property <length> thumb-width: 120px;
+    in property <length> thumb-height: 90px;
+    in property <bool> enabled: true;
+    callback add(label: string);
+    callback menu-asked(label: string, index: int, x: length, y: length);   // open a MenuPopup there
+    callback double-clicked(label: string, index: int);
+    HorizontalLayout {
+        spacing: 8px;
+        a := TrainColumn {
+            name: "OK"; tone: "pass"; thumbs: root.good; thumb-width: root.thumb-width; thumb-height: root.thumb-height; enabled: root.enabled;
+            add => { root.add("ok"); }
+            menu-asked(i, x, y) => { root.menu-asked("ok", i, x + a.x, y); }
+            double-clicked(i) => { root.double-clicked("ok", i); }
+        }
+        b := TrainColumn {
+            name: "NG"; tone: "fail"; thumbs: root.bad; thumb-width: root.thumb-width; thumb-height: root.thumb-height; enabled: root.enabled;
+            add => { root.add("ng"); }
+            menu-asked(i, x, y) => { root.menu-asked("ng", i, x + b.x, y); }
+            double-clicked(i) => { root.double-clicked("ng", i); }
+        }
+    }
+}
+
+// A page that fades in when it appears: if tabs.index == 1: FadeIn { Page {} }
+// Not for pictures or very large pages: those should be there at once.
+export component FadeIn inherits Rectangle {
+    property <float> seen: 0;
+    opacity: seen;
+    animate seen { duration: Theme.fade; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+    init => { seen = 1; }
+    @children
+}

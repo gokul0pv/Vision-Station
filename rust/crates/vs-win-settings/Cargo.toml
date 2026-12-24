@@ -1,0 +1,25 @@
+[package]
+name = "vs-win-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The settings windows"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2"] }
+vs-camera = { path = "../vs-camera" }
+vs-core = { path = "../vs-core" }
+vs-engine = { path = "../vs-engine" }
+vs-light = { path = "../vs-light" }
+vs-os = { path = "../vs-os" }
+vs-shell = { path = "../vs-shell" }
+vs-station = { path = "../vs-station" }
+vs-ui = { path = "../vs-ui" }
+
+[build-dependencies]
+vs-ui-build = { path = "../vs-ui/build" }
+
+[dev-dependencies]
+vs-cv = { path = "../vs-cv" }
+vs-ui = { path = "../vs-ui", features = ["testing"] }
