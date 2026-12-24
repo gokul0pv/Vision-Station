@@ -6,6 +6,8 @@
 .DS_Store
 third_party/opencv/
 third_party/build/
+third_party/opencv-windows/
+third_party/build-windows/
 
 # downloaded networks and the model runtime (tools/get_models.py)
 /models/

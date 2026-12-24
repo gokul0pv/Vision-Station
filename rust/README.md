@@ -23,14 +23,23 @@ VS_HOME=$PWD cargo run --release -p vs-app
 
 ## Build for Windows
 
-**These scripts have never been run: there was no Windows PC.** Expect to repair something the first time.
+On a Mac or Linux, with MinGW (`brew install mingw-w64`, `rustup target add x86_64-pc-windows-gnu`):
+
+```sh
+tools/build_opencv_mingw.sh <opencv_contrib_python-5.1.0.95 source folder>    # once
+packaging/build_on_mac.sh          # dist/program and a zip with everything a PC needs
+```
+
+The script names the DLLs it needs beside the program (ONNX Runtime with DirectML, Microsoft's C++ runtime). This build has no Intel IPP: pictures are computed as on the Mac where the program was compared with Python.
+
+On Windows, with Visual Studio 2022 or later with C++, rustup and Inno Setup 6 - **these two have never been run**:
 
 | Command | Makes |
 |---|---|
 | `packaging\build.bat` | OpenCV (the first time), `VisionStation.exe`, `vision-run.exe`, and in `dist\program` everything a PC needs |
 | `packaging\package.bat` | the same, then `dist\VisionStation-<version>-Setup.exe` |
 
-They need Visual Studio 2022 or later with C++, rustup, Inno Setup 6 and, the first time, the internet. The networks are taken from `models\` (or the folder `VS_MODELS` names). What is not there is listed in `dist\missing.txt`: the part finder's and the surface check's networks and the trainer `vforge.exe` are not public and have to be copied from the PC that has them.
+The networks are taken from `models/` (or the folder `VS_MODELS` names). What is not there is listed in `dist/missing.txt`: the part finder's and the surface check's networks and the trainer `vforge.exe` are not public and have to be copied from the PC that has them.
 
 Basler cameras need the pylon software from Basler on the PC, the trainer's window needs Microsoft Edge WebView2 (part of Windows 11). Neither is in the package.
 
