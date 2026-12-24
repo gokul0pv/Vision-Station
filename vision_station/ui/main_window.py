@@ -2839,7 +2839,8 @@ class ToolEditControl(QMainWindow):
 
     def closeEvent(self, e):
         _save_split(self.qb, self.split, "toolEdit/split")
-        self.qb._tool_editors.pop((self.pid, self.tool_id), None)
+        if self.qb._tool_editors.get((self.pid, self.tool_id)) is self:
+            del self.qb._tool_editors[(self.pid, self.tool_id)]
         for fd in self._floating:
             fd.close()
         super().closeEvent(e)
@@ -4718,7 +4719,10 @@ class JobEditor(QMainWindow):
         _save_split(self.qb, self.side, "jobEditor/side")
         if self.aCont.isChecked():
             self.qb.station.stop()
-        self.qb._job_editors.pop(self.pid, None)
+        # itself only: the frame's later clean-up closes it a second time, and
+        # that took a new editor of the same job off the list
+        if self.qb._job_editors.get(self.pid) is self:
+            del self.qb._job_editors[self.pid]
         super().closeEvent(e)
         _close_frame(self)
 
@@ -5723,6 +5727,12 @@ class QuickBuild(QMainWindow):
         ren.setShortcutContext(Qt.WidgetShortcut)
         ren.triggered.connect(lambda: self.rename_job())
         self.jobs.addAction(ren)
+        rem = QAction("Remove job", self.jobs)       # asks first, as the menu does
+        rem.setShortcut(QKeySequence("Del"))
+        rem.setShortcutContext(Qt.WidgetShortcut)
+        rem.triggered.connect(lambda: self.jobs.currentItem() is not None and self.remove_job(
+            self.jobs.currentItem().data(0, Qt.UserRole)))
+        self.jobs.addAction(rem)
         # 12-17: Add and Rename under the jobs, not only in menus
         jb = QWidget()
         jl = QHBoxLayout(jb)
@@ -8628,14 +8638,21 @@ class QuickBuild(QMainWindow):
         if "/" not in pid:
             # a single model: its name is in its recipe, and it is the
             # project's name too
-            p = self.station.projects.get(pid)
-            if p is not None:
-                p.spec["name"] = name.strip()
-                write_recipe_keys(p.path, {"name": name.strip()})
-            self.rename_project(name.strip())
+            if self.rename_project(name.strip()) is False:
+                return
             return self.rename_job_done(pid, name)
-        jobmod.Job(self.station.app_folder()).rename_side(pid.split("/", 1)[1], name.strip())
+        try:
+            jobmod.Job(self.station.app_folder()).rename_side(pid.split("/", 1)[1], name.strip())
+        except OSError as e:
+            self._not_renamed("Rename job", self.job_name(pid), e)
+            return
         return self.rename_job_done(pid, name)
+
+    def _not_renamed(self, title, name, e):
+        """A read-only or full disk, a file another program holds: said. The
+        rename used to end there with the old name and no word."""
+        QMessageBox.warning(self, title, "%s was not renamed:\n%s\n\nNothing was changed."
+                            % (name, e))
 
     def _job_in_front(self):
         sub = self.mdi.activeSubWindow() if hasattr(self, "mdi") else None
@@ -8668,17 +8685,21 @@ class QuickBuild(QMainWindow):
             if not ok or not name.strip():
                 return
         name = name.strip()
-        if self.station.is_job_app():
-            path = os.path.join(self.station.app_folder(), "job.json")
-            with open(path, encoding="utf-8") as f:
-                spec = json.load(f)
-            spec["name"] = name
-            atomic.write_json(path, spec)
-        else:
-            p = self.station.projects.get(self.station.app_id)
-            if p is not None and p.spec.get("name") != name:
-                p.spec["name"] = name
-                write_recipe_keys(p.path, {"name": name})
+        try:
+            if self.station.is_job_app():
+                path = os.path.join(self.station.app_folder(), "job.json")
+                with open(path, encoding="utf-8") as f:
+                    spec = json.load(f)
+                spec["name"] = name
+                atomic.write_json(path, spec)
+            else:
+                p = self.station.projects.get(self.station.app_id)
+                if p is not None and p.spec.get("name") != name:
+                    write_recipe_keys(p.path, {"name": name})
+                    p.spec["name"] = name
+        except OSError as e:
+            self._not_renamed("Rename project", cur, e)
+            return False
         self.setWindowTitle("%s - Vision Station" % name)
         if hasattr(self, "brandApp"):
             self.brandApp.setText(name)
@@ -8748,6 +8769,11 @@ class QuickBuild(QMainWindow):
             if mine:
                 self.dirty.add(pid)
             return False
+        # the other jobs' editors, the one in front last: opened again below
+        front = self.mdi.activeSubWindow()
+        front = front.widget() if front is not None else None
+        again = sorted((p for p in self._job_editors if p != pid),
+                       key=lambda p: self._job_editors[p] is front)
         # Its results database is open, and Windows will not move a folder
         # holding an open file: removing a job failed with "Access is denied".
         self.station.stop()
@@ -8785,6 +8811,10 @@ class QuickBuild(QMainWindow):
         self.cycle = self.last_cycle = None
         self.station.store.cache.pop(pid, None)
         self.open_application(self.station.app_id)
+        for p in again:
+            # reading the project again closed every editor: deleting one job
+            # shut the job being worked on
+            self.open_job_editor(p)
         return True
 
     # ------------------------------------------------------------ the line

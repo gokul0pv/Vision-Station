@@ -5,7 +5,7 @@ every job with a pencil (rename it here) and a bin (delete it), a click on a
 name opens that job, and + Add job at the foot. It replaces separate Add,
 Rename and Remove entries scattered over menus and a right-click.
 """
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QCursor, QPalette
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QToolButton, QVBoxLayout, QWidget)
@@ -129,7 +129,22 @@ class JobsPopup(QFrame):
         return row
 
     # ------------------------------------------------------------ actions
+    def _commit_pending(self):
+        """A name typed but not yet confirmed is kept, as a click elsewhere
+        does in Explorer; Escape is the way to drop it. Clicking away, or on
+        another job's pencil, threw it away without a word."""
+        pid = self._editing
+        if pid is not None:
+            self.commit_rename(pid, self.buttons[pid][0].text())
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if self._editing is not None:
+            # once the popup is gone: a "name already used" box may follow
+            QTimer.singleShot(0, self._commit_pending)
+
     def pick(self, pid):
+        self._commit_pending()
         self.close()
         if self.on_pick is not None:
             self.on_pick(pid)
@@ -139,6 +154,7 @@ class JobsPopup(QFrame):
     def start_rename(self, pid):
         if self.locked():
             return
+        self._commit_pending()
         self._editing = pid
         self.fill()
         ed = self.buttons[pid][0]
@@ -155,10 +171,12 @@ class JobsPopup(QFrame):
     def delete(self, pid):
         if not self.can_delete():
             return False
+        self._commit_pending()
         self.close()                       # the question box takes the focus anyway
         return bool(self.qb.remove_job(pid))
 
     def add(self):
+        self._commit_pending()
         self.close()
         pid = self.qb.add_job()
         if pid and self.on_pick is not None:

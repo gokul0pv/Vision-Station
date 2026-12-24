@@ -341,6 +341,12 @@ class Job:
                         raise
                     time.sleep(0.25)             # another program reading it: wait
         self.spec["sides"] = [m for m in self.spec.get("sides", []) if m["id"] != side_id]
+        if self.spec.get("posted"):
+            # its result columns go with it: a job added later under the same
+            # folder name showed the deleted one's
+            mine = (side_id, "%s/%s" % (self.id, side_id))
+            self.spec["posted"] = [i for i in self.spec["posted"]
+                                   if i.rpartition("/")[0] not in mine]
         try:
             self.save()
         except OSError:
