@@ -116,6 +116,20 @@ fn s(t: &str) -> SharedString {
 pub(crate) fn model<T: Clone + 'static>(rows: impl IntoIterator<Item = T>) -> ModelRc<T> {
     ModelRc::new(rows.into_iter().collect::<VecModel<T>>())
 }
+/// The rows of a menu as they are now. The same rows stay in place and only what is new in them is written: another
+/// model would throw the rows away, and with them a click whose button is still down (a run goes on under an open menu).
+fn menu_again(old: ModelRc<MenuRow>, rows: Vec<actions::Row>) -> ModelRc<MenuRow> {
+    let new = menu(rows);
+    if old.row_count() != new.row_count() || old.iter().zip(new.iter()).any(|(a, b)| a.id != b.id || a.parent != b.parent) {
+        return new;
+    }
+    for (i, r) in new.iter().enumerate() {
+        if old.row_data(i).as_ref() != Some(&r) {
+            old.set_row_data(i, r);
+        }
+    }
+    old
+}
 fn menu(rows: Vec<actions::Row>) -> ModelRc<MenuRow> {
     model(rows.into_iter().map(|r| MenuRow {
         id: r.id.into(), text: s(&r.text), icon: r.icon.into(), keys: r.keys.into(), parent: r.under.into(), separator: r.separator,
@@ -389,9 +403,9 @@ impl Main {
         g.set_advanced(st.advanced);
         g.set_operator(st.operator);
         g.set_mode_tips(model(actions::MODE_TIPS.iter().enumerate().map(|(i, t)| s(if i == 1 && st.operator { actions::BUILD_LOCKED } else { t }))));
-        g.set_menu_bar(menu(actions::menu_bar(st)));
-        g.set_more(menu(actions::more(st)));
-        g.set_run_menu(menu(actions::run_menu(st)));
+        g.set_menu_bar(menu_again(g.get_menu_bar(), actions::menu_bar(st)));
+        g.set_more(menu_again(g.get_more(), actions::more(st)));
+        g.set_run_menu(menu_again(g.get_run_menu(), actions::run_menu(st)));
         g.set_sidebar(if st.advanced { self.side.get() } else { self.side_simple.get() });
         self.menus.replace(Some(new));
     }

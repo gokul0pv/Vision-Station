@@ -396,7 +396,7 @@ fn window() {
     theme::apply("light");
     // WIN_MAIN_PART=pictures: only that part, while working on it
     let only = std::env::var("WIN_MAIN_PART").unwrap_or_default();
-    for (name, part) in [("session", session as fn()), ("pictures", pictures), ("bar", bar), ("boards", boards), ("slow", slow), ("ending", ending), ("many", many), ("commands", commands), ("clicks", clicks), ("first", first_start)] {
+    for (name, part) in [("session", session as fn()), ("pictures", pictures), ("bar", bar), ("boards", boards), ("slow", slow), ("ending", ending), ("many", many), ("commands", commands), ("clicks", clicks), ("held", held), ("first", first_start)] {
         if only.is_empty() || only == name {
             part();
             assert_eq!(win::modals(), 0, "{name} left a window open");
@@ -1056,6 +1056,33 @@ fn pick(d: &Day, rows: slint::ModelRc<ui::MenuRow>, under: &str, id: &str, x: f3
         y += h;
     }
     panic!("no {id} in this menu");
+}
+/// The station goes on while a button is held down: what is pressed stays, and the click counts.
+fn held() {
+    use slint::platform::PointerEventButton::Left;
+    let (out, _) = answering();
+    let d = Day::new("held", Some(&cases().join("station")), Arc::new(Settings::in_memory()), out);
+    feed(&d);
+    d.settle();
+    d.calls();
+    // "Parallel" in the menu bar tells that the window was drawn again
+    let parallel = || d.g().get_menu_bar().iter().find(|r| r.id == "parallel").unwrap().checked;
+    let y = |id: &str| {
+        let rows = d.g().get_more();
+        let above: f32 = rows.iter().take_while(|r| r.id != id).map(|r| if r.separator { 13.0 } else { 30.0 }).sum();
+        58.0 + 7.0 + above + 15.0
+    };
+    for turn in 0..2 {
+        t::click(d.w.window(), 1368.0, 35.0);
+        t::wait(60);
+        let (y, was) = (y("settings"), parallel());
+        t::press(d.w.window(), 1137.0, y, Left);
+        d.c.set_parallel(!was);
+        assert!(t::until(20.0, || parallel() != was), "drawn again");
+        t::release(d.w.window(), 1137.0, y, Left);
+        t::wait(60);
+        assert_eq!(d.calls(), ["show_settings general"], "a row of More held while the window is drawn, {turn}");
+    }
 }
 /// The same with the mouse: where things are is taken from the pictures.
 fn clicks() {
