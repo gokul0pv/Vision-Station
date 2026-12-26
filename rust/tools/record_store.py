@@ -76,19 +76,24 @@ for _ in range(30):
 from vision_station.core import job as J, atomic as A
 import time as _t
 NAMES = ["Top", "top", "Side 2", "CON", "com7", "COM10", "x" * 60, "a" * 39 + "  b", "", "__", "é side", "日本", "²", "Ⓐ", "İ", "a/b", "Top_2", "job"]
-for _ in range(150):
+def job_case(R, kinds):
     root = tempfile.mkdtemp(); f = os.path.join(root, "board"); j = J.create_job(f, "Board é"); ops, log = [], []
     J.time = types.SimpleNamespace(time=lambda: 1766400000.5, monotonic=_t.monotonic, sleep=_t.sleep, perf_counter=_t.perf_counter)
     for _i in range(R.randint(2, 9)):
-        ids = [m["id"] for m in j.spec["sides"]]; op = R.choice(["add", "add", "add", "rename", "remove", "post"]); n = R.choice(NAMES); sid = R.choice(ids + ["gone"])
+        ids = [m["id"] for m in j.spec["sides"]]; op = R.choice(kinds); n = R.choice(NAMES); sid = R.choice(ids + ["gone"])
         if op == "add":
             sid = j.unique_side_id(n); d = os.path.join(f, "sides", sid); os.makedirs(os.path.join(d, "models"))
             A.write_json(os.path.join(d, "project.json"), {"id": sid, "name": n, "tools": []}); j.spec.setdefault("sides", []).append({"id": sid, "name": n}); j.save()
         elif op == "rename": j.rename_side(sid, n)
         elif op == "remove": j.remove_side(sid, 0)
+        elif op == "busy":                      # nothing can be moved into removed/
+            to = os.path.join(f, "removed"); os.makedirs(to, exist_ok=True); os.chmod(to, 0o555); j.remove_side(sid, 0)
+            if os.path.isdir(to): os.chmod(to, 0o755)
+        elif op == "tidy": J.Job.move_leftovers(f); j.load()
         else: n = ["board/%s/t.score" % i for i in ids] + ["%s/t.n" % sid, "board/x/y"]; j.set_posted(n)
         ops.append([op, sid, n]); log.append([open(j.path, encoding="utf-8").read(), sorted(os.listdir(os.path.join(f, "sides"))), sorted(os.listdir(os.path.join(f, "removed"))) if os.path.isdir(os.path.join(f, "removed")) else []])
     rec("job", [ops], log); shutil.rmtree(root)
+for _ in range(150): job_case(R, ["add", "add", "add", "rename", "remove", "post"])
 
 NOW = 1766400000.0
 RS.time = types.SimpleNamespace(time=lambda: NOW, sleep=__import__("time").sleep)
@@ -112,4 +117,7 @@ for k in range(12):
         c = st._connect(); o["values"] = [r[0] for r in c.execute("SELECT values_json FROM tool_results ORDER BY id")]; c.close()
         o["hourly"] = st.hourly_yield(12); o["failed"] = [st.failed_tools_for(i) for i in (1, 2, 5)]; return o
     a = reads(); n = st.purge_older_than(1); rec("results", [runs, gone, NOW], [a, n, reads()]); st.close(); shutil.rmtree(root)
+# 26 December: folders in use when their job is deleted, moved later. Last, so that the cases before stay as they were
+R2 = random.Random(20261226)
+for _ in range(40): job_case(R2, ["add", "add", "add", "rename", "remove", "post", "busy", "busy", "tidy"])
 out.close(); print(sum(count.values()), "cases", count)

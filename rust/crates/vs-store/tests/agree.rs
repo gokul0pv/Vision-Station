@@ -127,7 +127,24 @@ fn answer(f: &str, a: &[Value]) -> Value {
                         j.add_side(&id, name, &json!([])).unwrap();
                     }
                     "rename" => j.rename_side(side, name).unwrap(),
-                    "remove" => j.remove_side(side, 1766400000.5, Duration::ZERO).unwrap(),
+                    "remove" => assert!(j.remove_side(side, 1766400000.5, Duration::ZERO).unwrap()),
+                    // no folder can be moved into removed/, as when another program holds one
+                    "busy" => {
+                        let to = j.folder.join("removed");
+                        std::fs::create_dir_all(&to).unwrap();
+                        mode(&to, 0o555);
+                        // Windows knows no such mode, but moves no folder with an open file in it
+                        let _held = cfg!(windows).then(|| std::fs::File::open(j.side_folder(side).join("project.json")));
+                        let was = j.side_folder(side).is_dir();
+                        assert_eq!(j.remove_side(side, 1766400000.5, Duration::ZERO).unwrap(), !was);
+                        if to.exists() {
+                            mode(&to, 0o755);
+                        }
+                    }
+                    "tidy" => {
+                        Job::move_leftovers(&j.folder, 1766400000.5).unwrap();
+                        j = Job::load(&j.folder).unwrap();
+                    }
                     _ => {
                         let items: Vec<_> = o[2].as_array().unwrap().iter().map(|i| st(i).to_string()).collect();
                         j.set_posted(&items).unwrap();
@@ -202,6 +219,14 @@ fn rust_stores_as_python_did() {
     assert!(n > 5_000 && bad.is_empty());
 }
 
+#[cfg(unix)]
+fn mode(p: &Path, m: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+}
+#[cfg(not(unix))]
+fn mode(_: &Path, _: u32) {}
+
 #[test]
 fn a_stalled_disk_drops_the_oldest_run_and_says_so() {
     let t = Temp::new();
@@ -223,17 +248,15 @@ fn a_stalled_disk_drops_the_oldest_run_and_says_so() {
 #[cfg(unix)]
 #[test]
 fn a_job_that_cannot_be_written_stays_as_it_was() {
-    use std::os::unix::fs::PermissionsExt;
     let t = Temp::new();
     let mut j = Job::create(&t.0.join("board"), "Board").unwrap();
     j.add_side("top", "Top", &json!([])).unwrap();
     j.set_posted(&["board/top/a.score".into()]).unwrap();
     std::fs::create_dir(j.folder.join("removed")).unwrap();
     let before = std::fs::read(j.folder.join("job.json")).unwrap();
-    let mode = |m| std::fs::set_permissions(&t.0.join("board"), std::fs::Permissions::from_mode(m)).unwrap();
-    mode(0o555);
+    mode(&t.0.join("board"), 0o555);
     let (renamed, removed) = (j.rename_side("top", "Other"), j.remove_side("top", 1.0, Duration::ZERO));
-    mode(0o755);
+    mode(&t.0.join("board"), 0o755);
     assert!(renamed.is_err() && removed.is_err());
     assert_eq!(j.sides(), [("top".to_string(), "Top".to_string())]);
     assert_eq!(std::fs::read(j.folder.join("job.json")).unwrap(), before);

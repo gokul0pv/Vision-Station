@@ -21,7 +21,7 @@ use crate::level::{self, clip_limit, follows_reference, measure, next_level, num
 use crate::port::{list_ports, real_opener, Opener, Port, PortSettings};
 use crate::{guarded, lock};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, Weak};
@@ -261,6 +261,30 @@ struct State {
     error: String,
     /// brightness of each channel when first connected
     found: Vec<(i64, i64)>,
+    /// job -> its level, and the levels its last runs asked for
+    asked: BTreeMap<Option<String>, (i64, Vec<i64>)>,
+}
+impl State {
+    /// The level to change to, once `STEADY_RUNS` runs in a row at this level
+    /// asked to go the same way: the smallest change among them. Until then the
+    /// level as it is.
+    fn steady(&mut self, job: Option<&str>, now: i64, new: i64) -> i64 {
+        let job = job.map(String::from);
+        let (at, mut asked) = self.asked.remove(&job).unwrap_or((now, vec![]));
+        if new == now {
+            return now;
+        }
+        if at != now || asked.last().is_some_and(|a| (*a > now) != (new > now)) {
+            asked.clear();
+        }
+        asked.push(new);
+        if asked.len() < level::STEADY_RUNS {
+            self.asked.insert(job, (now, asked));
+            return now;
+        }
+        let least = if new > now { asked.iter().min() } else { asked.iter().max() };
+        least.copied().unwrap_or(now)
+    }
 }
 /// Held for as long as a command takes.
 #[derive(Default)]
@@ -328,7 +352,7 @@ impl Light {
     pub fn with(env: Env) -> Arc<Light> {
         let l = Arc::new_cyclic(|me| Light {
             op: Default::default(),
-            st: Mutex::new(State { cfg: defaults(), holders: Default::default(), is_on: None, lit: None, on_since: 0.0, sent_level: None, error: String::new(), found: vec![] }),
+            st: Mutex::new(State { cfg: defaults(), asked: BTreeMap::new(), holders: Default::default(), is_on: None, lit: None, on_since: 0.0, sent_level: None, error: String::new(), found: vec![] }),
             env,
             me: me.clone(),
             heard: Default::default(),
@@ -749,7 +773,10 @@ impl Light {
     }
     /// A new teach picture: Keep adjusted starts again from its level.
     pub fn forget_job(&self, job: &str) {
-        let had = self.with_state(|s| s.cfg.get_mut("job_levels").and_then(Value::as_object_mut).and_then(|j| j.shift_remove(job)).is_some_and(|v| !v.is_null()));
+        let had = self.with_state(|s| {
+            s.asked.remove(&Some(job.to_string()));
+            s.cfg.get_mut("job_levels").and_then(Value::as_object_mut).and_then(|j| j.shift_remove(job)).is_some_and(|v| !v.is_null())
+        });
         if had {
             self.saved();
             self.deliver();
@@ -758,8 +785,9 @@ impl Light {
     fn reference(&self, cfg: &Dict, picture: Option<&Mat>) -> Option<Measure> {
         picture.filter(|_| follows_reference(cfg)).and_then(measure)
     }
-    /// Keep adjusted: the level for the next part, from this part's picture:
-    /// the job's own when it has one, else the setting. None: nothing changed.
+    /// Keep adjusted: the level for the next part, from this part's picture and
+    /// the ones before it (`STEADY_RUNS`): the job's own when it has one, else
+    /// the setting. None: nothing changed.
     pub fn auto_step(&self, picture: &Mat, reference: Option<&Mat>, job: Option<&str>, taught: Option<i64>) -> Option<i64> {
         let cfg = self.cfg();
         if !self.enabled() || !truthy(cfg.get("auto")) {
@@ -769,7 +797,10 @@ impl Light {
         let r = self.reference(&cfg, reference);
         let own = job.filter(|j| taught.is_some() || cfg.get("job_levels").and_then(|l| l.get(j)).is_some());
         let now = own.and_then(|j| self.job_level(j, taught)).unwrap_or_else(|| self.level());
-        let new = next_level(now, m, target_of(&cfg, r), clip_limit(&cfg, r));
+        let (target, limit) = (target_of(&cfg, r), clip_limit(&cfg, r));
+        let room = (m.mean < target).then(|| level::headroom(picture, limit));
+        let new = next_level(now, m, target, limit, room);
+        let new = self.with_state(|s| s.steady(own, now, new));
         if new == now {
             return None;
         }

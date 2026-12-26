@@ -81,7 +81,7 @@ impl Project {
         let folder = std::path::absolute(folder).map_err(|e| file_error(folder, e))?;
         let path = folder.join("project.json");
         let text = std::fs::read(&path).map_err(|e| file_error(&path, e))?;
-        let spec: Value = serde_json::from_slice(&text)
+        let spec: Value = vs_store::atomic::parse(&text)
             .map_err(|e| PyErr::new("JSONDecodeError", format!("{}: {e}", path.display())))?;
         let Value::Object(spec) = spec else { return Err(PyErr::value(format!("{} is not a job", path.display()))) };
         let mut p = Self::empty(folder, spec);
@@ -582,7 +582,7 @@ impl Store {
             let job = d.join("job.json");
             if job.exists() {
                 let read = std::fs::read(&job).map_err(|e| e.to_string())
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+                    .and_then(|b| vs_store::atomic::parse::<Value>(&b).map_err(|e| e.to_string()));
                 let job = match read {
                     Ok(j) => j,
                     Err(e) => {

@@ -934,7 +934,7 @@ impl Run {
         let _ = std::fs::remove_dir_all(&self.new);
         // the job as it is on disk now: the window may hold changes
         let pj = folder.join("project.json");
-        let mut spec: Value = serde_json::from_slice(&std::fs::read(&pj).map_err(io(&pj))?).map_err(|e| PyErr::value(e.to_string()))?;
+        let mut spec: Value = vs_store::atomic::parse(&std::fs::read(&pj).map_err(io(&pj))?).map_err(|e| PyErr::value(e.to_string()))?;
         spec["advanced"] = json!({"requested": true, "trained": true, "model": "advanced/model.onnx", "trained_at": trained_at});
         vs_store::atomic::write_json(&pj, &spec, Some(2)).map_err(io(&pj))?;
         self.stage("install", 1.0, "");

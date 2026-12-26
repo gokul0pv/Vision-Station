@@ -18,7 +18,7 @@ pub fn path(root: &Path, pid: &str) -> PathBuf {
 /// What the draft was made from: the saved recipe and the reference picture.
 fn base(folder: &Path) -> std::io::Result<Value> {
     let recipe = std::fs::read(folder.join("project.json"))?;
-    let spec: Value = serde_json::from_slice(&recipe)?;
+    let spec: Value = atomic::parse(&recipe)?;
     let name = spec.get("reference_image").and_then(Value::as_str).unwrap_or("reference.png");
     let stamp = match std::fs::metadata(folder.join(name)) {
         Ok(m) => {

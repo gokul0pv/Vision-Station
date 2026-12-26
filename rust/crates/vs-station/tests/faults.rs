@@ -414,3 +414,66 @@ fn a_run_without_a_picture_is_told_to_those_who_listen() {
     assert_eq!(line(), "DONE INCOMPLETE 1");
     assert!(!b.c.view().running);
 }
+
+// ------------------------------------- the line PC's logs, 26 December 2026
+/// One damaged job.json, and the Python program did not start any more.
+#[test]
+fn a_damaged_project_does_not_keep_the_others_from_opening() {
+    let b = Bench::new("damaged", Settings::in_memory());
+    let bad = b.root.join("broken");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("job.json"), "{\"name\": \"B\", \"sides\": [,]}").unwrap();
+    assert_eq!(b.c.open_application("broken", &Said::nothing()), Ok(false));
+    assert!(b.heard("broken was not opened") && b.heard("job.json cannot be read") && b.heard("line 1"), "{:?}", b.said);
+    let v = b.c.view();
+    assert_eq!((v.app.as_deref(), v.jobs.len()), (Some("app"), 1), "the open one is gone");
+    // at the start: "app" cannot be read, "broken" comes after it and can
+    std::fs::rename(b.job(), bad.join("job.json")).unwrap();
+    std::fs::rename(b.root.join("app/sides"), bad.join("sides")).unwrap();
+    std::fs::write(b.job(), "{").unwrap();
+    let mut setup = Setup::new(&b.root, Arc::new(Settings::in_memory()));
+    setup.start_camera = Arc::new(|i, _| panic!("a test asked for this computer's camera {i}"));
+    let c = Controller::new(setup).unwrap();
+    until("the other one is open", || c.view().app.as_deref() == Some("broken") && c.view().jobs.len() == 1);
+}
+#[test]
+fn a_job_file_saved_by_notepad_opens() {
+    let b = Bench::new("notepad", Settings::in_memory());
+    for f in [b.job(), b.root.join("app/sides/a/project.json")] {
+        let text = [&b"\xef\xbb\xbf"[..], &std::fs::read(&f).unwrap()].concat();
+        std::fs::write(&f, text).unwrap();
+    }
+    assert_eq!(b.c.open_application("app", &Said::nothing()), Ok(true), "{:?}", b.said);
+    assert_eq!(b.c.view().jobs.len(), 1);
+    b.c.set_result_output("elsewhere", true, false).unwrap();
+}
+/// Windows moves no folder while any program holds a file in it: the job is
+/// removed all the same and its folder moved when the project is opened again.
+#[test]
+#[cfg(unix)]
+fn a_job_is_deleted_while_its_folder_is_in_use() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Bench::new("in-use", Settings::in_memory());
+    let app = b.root.join("app");
+    std::fs::create_dir_all(app.join("sides/b/models")).unwrap();
+    for f in ["project.json", "reference.png"] {
+        std::fs::copy(app.join("sides/a").join(f), app.join("sides/b").join(f)).unwrap();
+    }
+    std::fs::write(b.job(), json!({"name": "App", "sides": [{"id": "a", "name": "A"}, {"id": "b", "name": "B"}]}).to_string()).unwrap();
+    assert_eq!(b.c.open_application("app", &Said::nothing()), Ok(true));
+    let mode = |m| std::fs::set_permissions(app.join("removed"), std::fs::Permissions::from_mode(m)).unwrap();
+    std::fs::create_dir_all(app.join("removed/older")).unwrap();
+    mode(0o555);
+    let said = Said::nothing().with(Q::Sure, Answer::Yes);
+    let gone = b.c.remove_job("app/b", &said);
+    mode(0o755);
+    assert_eq!(gone, Ok(true), "{:?}", b.said);
+    assert!(b.heard("it is moved to removed/ when"));
+    let ids = || b.c.view().jobs.iter().map(|j| j.pid.clone()).collect::<Vec<_>>();
+    assert_eq!((ids(), &kept(&b.job())["leftover"]), (vec!["app/a".to_string()], &json!(["b"])));
+    assert!(app.join("sides/b/project.json").exists(), "half moved");
+    assert_eq!(b.c.open_application("app", &Said::nothing()), Ok(true));
+    assert!(!app.join("sides/b").exists() && kept(&b.job()).get("leftover").is_none());
+    assert_eq!(std::fs::read_dir(app.join("removed")).unwrap().count(), 2);
+    assert_eq!(ids(), ["app/a"]);
+}

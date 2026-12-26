@@ -213,7 +213,7 @@ def rules_alone():
         put("parse", reply=bytes(b).decode("latin-1"), channel=ch, out=out)
     for _ in range(600):
         a = [R.choice([0, 1, 2, 3, 5, 100, 254, 255, 300, R.randint(1, 255)]), R.choice([0.0, .002, R.random(), R.random() * .2]), R.choice([0.0, 0.0, .004, R.random() * .02]),
-             R.choice([.45, .02, .95, R.random()]), R.choice([.005, 0.0, .02])]
+             R.choice([.45, .02, .95, R.random()]), R.choice([.005, 0.0, .02]), R.choice([None, 1.0, 1.05, 1.2, R.uniform(1, 2)])]
         if R.random() < .3:
             a[1] = a[3] * R.uniform(.92, 1.08)
         put("next", args=a, out=L.next_level(*a))
@@ -228,7 +228,8 @@ def rules_alone():
         m = L.measure(a)
         cfg = {k: v for k, v in (("target", R.choice(["reference", "fixed", "other"])), ("target_percent", R.choice([45, 1, 99, 30.5, "60"])), ("max_clipped", R.choice([.5, 0, 3, 100]))) if R.random() < .7}
         ref = a if R.random() < .7 else None
-        put("measure", picture=pic(a), out=m, cfg=cfg, reference=ref is not None, target=L.target_of(cfg, ref), limit=L.clip_limit(cfg, ref))
+        limits = [0, .005, R.random() * .3, 1]
+        put("measure", limits=limits, room=[L.headroom(a, x) for x in limits], picture=pic(a), out=m, cfg=cfg, reference=ref is not None, target=L.target_of(cfg, ref), limit=L.clip_limit(cfg, ref))
     for names in (["COM10", "COM2", "COM1", "LPT", "COM02"], ["/dev/cu.usbserial-10", "/dev/cu.B", "/dev/cu.usbserial-9", "/dev/cu.A"]):
         put("ports", names=names, out=sorted(names, key=L._port_order))
 
@@ -414,8 +415,9 @@ def light_session(board=None):
             args = [R.randint(1, 4), R.choice([0, 20, 255, 999])]
             fn = lt.set_channel
         elif what == "step":
-            args = [R.choice([.1, .5, 1.0, 2.5]), R.random() < .7, R.choice([None, "a", "c"]), R.choice([None, None, 90])]
-            fn = lambda d, r, p, t: lt.auto_step(shot(base, d), ref if r else None, p, t)
+            d = R.choice([.1, .5, 1.0, 2.5])     # parts in a row, each a little different
+            args = [[round(d * R.uniform(.85, 1.15), 3) for _ in range(R.choice([1, 2, 5, 7, 12]))], R.random() < .7, R.choice([None, "a", "c"]), R.choice([None, None, 90])]
+            fn = lambda g, r, p, t: [lt.auto_step(shot(base, d), ref if r else None, p, t) for d in g]
         elif what in ("adjust", "match"):
             args = [R.random() < .8]
             f = lt.adjust_now if what == "adjust" else lambda g, r, **k: lt.match_reference(r, g, **k)

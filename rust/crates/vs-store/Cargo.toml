@@ -7,6 +7,7 @@ description = "Vision Station's files: results database, result pictures, pictur
 
 [dependencies]
 vs-core = { path = "../vs-core" }
+serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

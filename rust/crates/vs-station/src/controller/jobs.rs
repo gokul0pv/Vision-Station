@@ -473,17 +473,21 @@ impl Core {
         }
         self.tell(Event::CloseEditors { pids: Some(vec![pid.into()]) });
         let side = pid.split_once('/').map_or(pid, |p| p.1);
-        if let Err(e) = Job::load(&folder).and_then(|mut j| j.remove_side(side, now(), REMOVE_WAIT)) {
+        let moved = Job::load(&folder).and_then(|mut j| j.remove_side(side, now(), REMOVE_WAIT));
+        if let Err(e) = &moved {
             self.st.open_logs(); // nothing changed: logged on
             if mine {
                 self.dirty.insert(pid.into());
             }
-            self.warn("Remove job", format!("{name} was not removed: another program is using its folder.\n\n{}\n\nClose Vision Result or any window \
-                showing that folder, wait a moment and try again. Nothing was changed.", os_error(&e, &folder)));
+            self.warn("Remove job", format!("{name} was not removed: the project's job.json could not be written.\n\n{}\n\nNothing was changed.",
+                                            os_error(e, &folder)));
             return false;
         }
         self.clear_draft(pid);
         self.open(&app);
+        if matches!(moved, Ok(false)) {
+            self.say(format!("{name} removed. Another program is using its folder: it is moved to removed/ when the project is opened again."), 12000);
+        }
         true
     }
 }

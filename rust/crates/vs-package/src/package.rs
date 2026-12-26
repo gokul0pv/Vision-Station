@@ -52,7 +52,7 @@ pub(crate) fn open_zip(path: &Path) -> PyResult<ZipArchive<File>> {
 }
 pub(crate) fn read_json(p: &Path) -> PyResult<Value> {
     let data = std::fs::read(p).map_err(|e| os_error(p, e))?;
-    serde_json::from_slice(&data).map_err(|e| PyErr::new("JSONDecodeError", format!("{}: {e}", p.display())))
+    vs_store::atomic::parse(&data).map_err(|e| PyErr::new("JSONDecodeError", format!("{}: {e}", p.display())))
 }
 fn name_of(p: &Path) -> String {
     p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())

@@ -85,11 +85,11 @@ pub(crate) fn level_of(spec: &Dict) -> Option<i64> {
 /// empty one, the next change wrote it back without its jobs.
 pub(crate) fn read_app(path: &Path) -> Result<Dict, String> {
     let b = std::fs::read(path).map_err(|e| crate::source::os_error(&e, path))?;
-    serde_json::from_slice(&b).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))
+    atomic::parse(&b).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))
 }
 pub(crate) fn write_recipe_keys(path: &Path, keys: &Dict) -> bool {
     let done = std::fs::read(path).map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice::<Dict>(&b).map_err(|e| e.to_string()))
+        .and_then(|b| atomic::parse::<Dict>(&b).map_err(|e| e.to_string()))
         .and_then(|mut spec| {
             spec.extend(keys.clone());
             atomic::write_json(path, &Value::Object(spec), Some(2)).map_err(|e| e.to_string())
@@ -350,14 +350,19 @@ impl Station {
     }
     pub fn open(&mut self, app: &str) -> Result<(), String> {
         self.stop();
-        for j in &mut self.jobs {
-            j.source.stop_camera(); // a camera must not outlive its job
+        if let Err(e) = job::Job::move_leftovers(&self.store.root.join(app), now()) {
+            eprintln!("[jobs] left in sides: {e}"); // tried again at the next opening
         }
         let all = self.list();
         let of = |k: &str| all.iter().filter(|x| text(x, k) == app).cloned().collect::<Vec<_>>();
         let mut entries = of("job");
         if entries.is_empty() {
             entries = of("id");
+        }
+        if let Some(why) = entries.iter().find_map(|x| x.get("error")).and_then(Value::as_str) {
+            let folder = self.store.root.join(app);
+            let file = if job::Job::is_job(&folder) { "job.json" } else { "project.json" };
+            return Err(format!("{} cannot be read: {why}", folder.join(file).display()));
         }
         let entries: Vec<(String, String)> = entries.iter().map(|x| {
             let id = text(x, "id").to_string();
@@ -374,6 +379,10 @@ impl Station {
             out
         });
         let read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
+        // read without an error: only now is the open application let go
+        for j in &mut self.jobs {
+            j.source.stop_camera(); // a camera must not outlive its job
+        }
         self.app = Some(app.into());
         for j in self.jobs.drain(..) { // closes their logs
             if !j.pid.contains('/') {

@@ -13,6 +13,12 @@ pub const CLIP_GREY: u8 = 250;
 pub const DEADBAND: f64 = 0.06;
 /// One run changes the level by at most 35 %.
 pub const MAX_STEP: f64 = 0.35;
+/// Keep adjusted moves the light only when this many of a job's runs in a row
+/// ask for it, all the same way. Parts differ, one a little darker, the next
+/// shinier: answered part by part, no two pictures were as bright
+/// (light.log 2026-12-26: job_1 at 29, 35, 29, 35). An ageing lamp or daylight
+/// asks every time.
+pub const STEADY_RUNS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Measure {
@@ -67,10 +73,33 @@ pub fn clip_limit(cfg: &Dict, reference: Option<Measure>) -> f64 {
     }
 }
 
+/// How many times brighter this picture could be before more than
+/// `max_clipped` of it is burnt out. At least 1.
+pub fn headroom(img: &Mat, max_clipped: f64) -> f64 {
+    let n = img.channels();
+    let mut count = [0u64; 256];
+    for y in (0..img.rows()).step_by(4) {
+        for p in img.row::<u8>(y).chunks_exact(n).step_by(4) {
+            count[p.iter().take(3).max().copied().unwrap_or(0) as usize] += 1;
+        }
+    }
+    let allowed = max_clipped * count.iter().sum::<u64>() as f64;
+    let mut hot = 0;
+    for v in (1..256).rev() {
+        hot += count[v];
+        if hot as f64 > allowed {
+            return ((CLIP_GREY - 1) as f64 / v as f64).max(1.0); // v and brighter must stay below white
+        }
+    }
+    CLIP_GREY as f64
+}
+
 /// The level for the next picture, from this one: in proportion to how far the
 /// mean is off, not at all within the dead band so that it does not hunt,
 /// never more than `MAX_STEP`, and always down when too much is burnt out.
-pub fn next_level(level: i64, m: Measure, target: f64, max_clipped: f64) -> i64 {
+/// `room`: this picture's headroom; never raised past it, as a part too dark on
+/// the whole and shiny in one place was turned up and down for ever.
+pub fn next_level(level: i64, m: Measure, target: f64, max_clipped: f64, room: Option<f64>) -> i64 {
     let level = level.clamp(1, 255);
     if m.clipped > max_clipped {
         return (level - 1).min((level as f64 * 0.85) as i64).max(1);
@@ -78,7 +107,13 @@ pub fn next_level(level: i64, m: Measure, target: f64, max_clipped: f64) -> i64 
     if (m.mean - target).abs() <= DEADBAND * target.max(0.05) {
         return level;
     }
-    let ratio = (target / m.mean.max(0.004)).min(1.0 + MAX_STEP).max(1.0 - MAX_STEP);
+    let mut ratio = (target / m.mean.max(0.004)).min(1.0 + MAX_STEP).max(1.0 - MAX_STEP);
+    if let Some(room) = room.filter(|r| ratio > *r) {
+        if room <= 1.0 + DEADBAND {
+            return level;
+        }
+        ratio = room;
+    }
     let mut new = (level as f64 * ratio).round_ties_even() as i64;
     if new == level {
         new += if ratio > 1.0 { 1 } else { -1 };

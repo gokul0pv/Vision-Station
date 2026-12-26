@@ -463,7 +463,7 @@ pub fn is_project(folder: &Path) -> bool {
 pub fn project_name(folder: &Path) -> String {
     let own = folder.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
     let file = ["job.json", "project.json"].iter().map(|f| folder.join(f)).find(|p| p.is_file());
-    let spec: Option<Value> = file.and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
+    let spec: Option<Value> = file.and_then(|p| std::fs::read(p).ok()).and_then(|b| vs_store::atomic::parse(&b).ok());
     let name = spec.map_or(String::new(), |s| str_or_empty(s.get("name")));
     if name.is_empty() { own } else { name }
 }

@@ -9,7 +9,7 @@ use vs_core::py::Dict;
 use vs_cv::Mat;
 use vs_engine::light_tuning::Judge;
 use vs_light::fake::{tape_opener, Call, Tape};
-use vs_light::level::{clip_limit, measure, next_level, target_of, Measure, Search};
+use vs_light::level::{clip_limit, headroom, measure, next_level, target_of, Measure, Search};
 use vs_light::light::{self, frame, parse_read, Env};
 use vs_light::reader::{printable, Names, Outside};
 use vs_light::scanner::Typed;
@@ -130,7 +130,7 @@ fn rules() {
                 // here Python stops with a ValueError; Rust calls it garbled
                 if r["out"] == "stops" && v.is_null() { json!("stops") } else { v }
             }
-            "next" => json!(next_level(i(&a[0]), Measure { mean: f(&a[1]), clipped: f(&a[2]) }, f(&a[3]), f(&a[4]))),
+            "next" => json!(next_level(i(&a[0]), Measure { mean: f(&a[1]), clipped: f(&a[2]) }, f(&a[3]), f(&a[4]), a[5].as_f64())),
             "ports" => {
                 let mut n = names(&r["names"]);
                 n.sort_by_cached_key(|n| port::port_order(n));
@@ -142,6 +142,8 @@ fn rules() {
                 let cfg = r["cfg"].as_object().unwrap();
                 let from = (r["reference"] == true).then_some(m);
                 d.same(|| format!("target {cfg:?}"), json!([target_of(cfg, from), clip_limit(cfg, from)]), &json!([r["target"], r["limit"]]));
+                let room: Vec<f64> = list(&r["limits"]).iter().map(|l| headroom(&p, f(l))).collect();
+                d.same(|| "headroom".into(), json!(room), &r["room"]);
                 pair(m)
             }
             "load" => {
@@ -291,7 +293,7 @@ fn light_step(l: &Arc<Light>, clock: &FakeClock, st: &Value, base: &Mat, referen
         "level" => Ok(json!(l.job_level(&s(&a[0]), a[1].as_i64()))),
         "forget" => { l.forget_job(&s(&a[0])); Ok(Value::Null) }
         "channel" => Ok(json!(l.set_channel(i(&a[0]), i(&a[1])))),
-        "step" => Ok(json!(l.auto_step(&shot(base, f(&a[0])), from(&a[1]), a[2].as_str(), a[3].as_i64()))),
+        "step" => Ok(json!(list(&a[0]).iter().map(|g| l.auto_step(&shot(base, f(g)), from(&a[1]), a[2].as_str(), a[3].as_i64())).collect::<Vec<_>>())),
         "adjust" | "match" => {
             let mut progress = |i: usize, n: usize, lv: i64, m: Measure| said.push(json!([i, n, lv, m.mean, m.clipped]));
             let mut sr = Search { grab: &mut grab, progress: &mut progress, stop: &stop };

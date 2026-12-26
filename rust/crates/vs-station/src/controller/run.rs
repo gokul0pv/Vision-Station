@@ -295,7 +295,7 @@ impl Core {
     pub(super) fn open(&mut self, app: &str) -> bool {
         self.tell(Event::CloseEditors { pids: None });
         if let Err(e) = self.st.open(app) {
-            self.warn("Open application", e);
+            self.warn("Open application", format!("{app} was not opened.\n\n{e}\n\nNothing was changed. Put back a copy of that file that worked, or correct it."));
             return false;
         }
         (self.cycle, self.last_cycle, self.cancelled, self.panel) = (None, None, None, false);

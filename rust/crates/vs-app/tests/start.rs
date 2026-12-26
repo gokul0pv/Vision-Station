@@ -395,8 +395,7 @@ fn session_ended(pc: &Pc, saved: &Path) {
         vs_app::session_ends(&c);
         lamp.lock().unwrap().channels[&1].1     // Windows takes the program down now
     });
-    t::wait(20);
-    assert!(pc.settings.get("main_window").is_some(), "the place is kept, by the window's thread");
+    assert!(t::until(10.0, || pc.settings.get("main_window").is_some()), "the place is kept, by the window's thread");
     b.end();
     assert_eq!(other.join().unwrap(), OWN, "all is done when it returns");
     handed_back(pc, &app);

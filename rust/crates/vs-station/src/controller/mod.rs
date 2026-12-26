@@ -271,11 +271,13 @@ impl Core {
         self.purge_xml();
         let light = self.set.light();
         self.apply_light(&light, false);
-        // of equals the first
-        let apps = self.st.applications();
-        if let Some(a) = apps.iter().rev().max_by_key(|a| a.2) {
-            let id = a.0.clone();
-            self.open(&id);
+        // the largest that can be read, of equals the first
+        let mut apps = self.st.applications();
+        apps.sort_by_key(|a| std::cmp::Reverse(a.2));
+        for a in apps {
+            if self.open(&a.0) {
+                break;
+            }
         }
         self.tick();
         self.six_hours();
