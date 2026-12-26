@@ -31,6 +31,17 @@ def settings():
     return QSettings("VisionStation", "Result")
 
 
+def tokens_script(tokens):
+    """The script that puts the colours on the page. It runs as the document
+    is made, often before there is an <html> to put them on: "Cannot read
+    properties of null (reading 'style')" at every start, and no colours
+    until the first poll. It waits for it."""
+    return ("(function(t){function put(){var e=document.documentElement;if(!e)return false;"
+            "for(var k in t)e.style.setProperty(k,t[k]);return true;}"
+            "if(!put())new MutationObserver(function(_,o){if(put())o.disconnect();})"
+            ".observe(document,{childList:true});})(%s);" % json.dumps(tokens))
+
+
 def _encode(img, px, quality):
     """JPEG bytes of a picture at most px on its longer side."""
     import cv2
@@ -670,8 +681,7 @@ class ResultWindow(QMainWindow):
         js.setName("vs-tokens")
         js.setInjectionPoint(QWebEngineScript.DocumentCreation)
         js.setWorldId(QWebEngineScript.MainWorld)
-        js.setSourceCode("(function(t){var r=document.documentElement.style;"
-                         "for(var k in t)r.setProperty(k,t[k]);})(%s);" % json.dumps(tokens))
+        js.setSourceCode(tokens_script(tokens))
         scripts.insert(js)
 
     def look(self):

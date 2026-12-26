@@ -742,15 +742,21 @@ DCS3's trigger, pulse-width and auto-detect commands get no answer on the DCS2.
   the same as with the light left on.
 - **Brightness**: a slider and a box per channel, 0-255; the light follows as
   you drag or type. Off: the controller's own panel setting is left alone.
-- **Automatic brightness**: *Adjust automatically on every run* -- each part's
-  picture sets the light for the next (proportional, at most 35 % per part, a
-  6 % dead band so it does not hunt) -- and *Make pictures as bright as* the
+- **Automatic brightness**: *Adjust automatically on every run* -- every
+  part's picture is measured, and the light changed when five parts of a job
+  in a row ask for it the same way (in proportion, by the smallest change the
+  five asked for, at most 35 %, a 6 % dead band, and never so far up that the
+  shiny places burn out) -- and *Make pictures as bright as* the
   **teach picture** or **a brightness you choose** (slider and box, % grey).
   **Adjust now** finds the level once from the camera (a binary search, one
   fresh picture per try, about 4 s). Burnt-out white turns the light down; a
   teach picture that is itself partly white (shiny parts) sets how much is
   allowed. Measured on the line: 45 % -> 40 -> 37 -> 36 % aiming at 35 %, then
-  steady. The level found is kept as the starting level.
+  steady. The level found is kept as the starting level. (Until 2026-12-26
+  the light followed every single part. Parts differ, so on the line it went
+  29, 35, 29, 35 and no two pictures were equally bright; in a simulation of
+  96 parts it changed 82 times, now 5, and small weak print is read the same
+  more often. An ageing lamp or daylight is still followed.)
 - **The best light for a teach picture** (File > New Application or Add
   Job > *AI reference image from the camera*): with the good part under the
   camera, the light is tried at 7 levels and each picture judged by
@@ -1808,7 +1814,11 @@ continuous run, a job whose folder is empty waits without an error.
 File -> New Application makes a multi-job application from a first image, with
 a fixture ready. Add Job, and right-click a job to rename or remove it. A
 removed job's folder is moved to removed/, not deleted, so a misclick cannot
-destroy a trained job. **Configure Posted Items** picks result values to show
+destroy a trained job. If another program has the folder open (Windows then
+moves nothing), the job is removed all the same and its folder is moved the
+next time the project is opened. A project keeps at least one job. A
+`job.json` that cannot be read (edited by hand, a comma too many) is said with
+the line of the mistake; the program starts with another project. **Configure Posted Items** picks result values to show
 as extra columns in the results queue for every run; they are saved with the
 application.
 

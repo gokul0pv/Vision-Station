@@ -3,7 +3,6 @@ and an ordered list of tools. Load it once at startup and run it thousands of
 times — loading per inspection is the classic mistake that kills cycle time."""
 
 import copy
-import json
 import os
 import threading
 import time
@@ -280,8 +279,7 @@ class Project:
         self.load()
 
     def load(self):
-        with open(self.path, "r", encoding="utf-8") as f:
-            self.spec = json.load(f)
+        self.spec = atomic.read_json(self.path)
         ref = self.spec.get("reference_image", "reference.png")
         rp = ref if os.path.isabs(ref) else os.path.join(self.folder, ref)
         self.reference = imio.imread(rp) if os.path.exists(rp) else None
@@ -627,8 +625,7 @@ class ProjectStore:
             jp = os.path.join(d, "job.json")
             if os.path.exists(jp):
                 try:
-                    with open(jp, "r", encoding="utf-8") as f:
-                        job = json.load(f)
+                    job = atomic.read_json(jp)
                 except Exception as e:
                     out.append({"id": name, "name": name, "error": str(e)})
                     continue

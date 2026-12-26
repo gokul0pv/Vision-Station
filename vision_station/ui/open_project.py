@@ -22,13 +22,12 @@ def is_project(folder):
 
 
 def project_name(folder):
-    import json
+    from vision_station.core import atomic
     for f in ("job.json", "project.json"):
         p = os.path.join(folder, f)
         if os.path.isfile(p):
             try:
-                with open(p, encoding="utf-8") as fh:
-                    return json.load(fh).get("name") or os.path.basename(folder)
+                return atomic.read_json(p).get("name") or os.path.basename(folder)
             except Exception:
                 break
     return os.path.basename(folder)

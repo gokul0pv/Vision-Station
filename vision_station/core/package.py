@@ -281,8 +281,8 @@ def _output_settings(app_folder):
     if jobmod.is_job(app_folder):
         spec = jobmod.Job(app_folder).spec
     else:
-        with open(os.path.join(app_folder, "project.json"), encoding="utf-8") as f:
-            spec = json.load(f)
+        from vision_station.core import atomic
+        spec = atomic.read_json(os.path.join(app_folder, "project.json"))
     o = spec.get("output") or {}
     return o.get("folder", "results"), bool(o.get("show", True)), bool(o.get("only_failures", False))
 

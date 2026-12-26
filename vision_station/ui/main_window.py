@@ -854,22 +854,25 @@ class Station(QObject):
 
     def open(self, app_id):
         self.stop()
-        for src in self.sources.values():
-            src.stop_camera()                # a camera must not outlive its job
-        self.app_id = app_id
+        from vision_station.core import job as jobmod
+        jobmod.Job.move_leftovers(os.path.join(self.root, app_id))
         entries = [x for x in self.store.list() if x.get("job") == app_id]
         if not entries:
             entries = [x for x in self.store.list() if x["id"] == app_id]
-        self.jobs = [{"pid": x["id"], "name": x.get("name", x["id"])} for x in entries]
+        jobs = [{"pid": x["id"], "name": x.get("name", x["id"])} for x in entries]
         # side by side: each job's 20 MP teach picture took 0.3-0.4 s to
         # decode one after another (decoding lets the other threads run)
-        pids = [j["pid"] for j in self.jobs]
+        pids = [j["pid"] for j in jobs]
         if len(pids) > 1:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(min(8, len(pids)), thread_name_prefix="job-load") as ex:
                 loaded = list(ex.map(self.store.reload, pids))
         else:
             loaded = [self.store.reload(pid) for pid in pids]
+        # read without an error: only now is the open application let go
+        for src in self.sources.values():
+            src.stop_camera()                # a camera must not outlive its job
+        self.app_id, self.jobs = app_id, jobs
         self.projects = dict(zip(pids, loaded))
         self._open_logs()
         # each job's taught image source, as saved with it
@@ -1005,8 +1008,9 @@ class Station(QObject):
         project.json for a single model."""
         if self.is_job_app():
             # job.json alone: a whole Job loads every side's pictures and networks
-            with open(os.path.join(self.app_folder(), "job.json"), encoding="utf-8") as f:
-                return list(json.load(f).get("posted", []))
+            from vision_station.core import atomic
+            spec = atomic.read_json(os.path.join(self.app_folder(), "job.json"))
+            return list(spec.get("posted", []))
         p = self.projects.get(self.app_id)
         return list((p.spec if p else {}).get("posted", []))
 
@@ -1015,8 +1019,7 @@ class Station(QObject):
         self.posted = list(items)
         if self.is_job_app():
             path = os.path.join(self.app_folder(), "job.json")
-            with open(path, encoding="utf-8") as f:
-                spec = json.load(f)
+            spec = atomic.read_json(path)
             spec["posted"] = list(self.posted)
             atomic.write_json(path, spec)
         else:
@@ -2236,10 +2239,9 @@ def keep_colour_gains(qs, index, call):
 def write_recipe_keys(path, keys):
     """These keys written into a recipe file on disk, the rest as it is."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            spec = json.load(f)
-        spec.update(keys)
         from vision_station.core import atomic
+        spec = atomic.read_json(path)
+        spec.update(keys)
         atomic.write_json(path, spec)
         return True
     except Exception as e:
@@ -5444,11 +5446,19 @@ class QuickBuild(QMainWindow):
         self._default_state = self.saveState(LAYOUT_VERSION)
         self._restore_layout()
         self.set_advanced(self._pref_advanced(), save=False)
+        self.start_problem = ""               # main() shows it once the window is up
         apps = self.station.applications()
         if apps:
             sizes = {a["id"]: sum(1 for x in self.station.store.list()
                                   if (x.get("job") or x["id"]) == a["id"]) for a in apps}
-            self.open_application(max(apps, key=lambda a: sizes[a["id"]])["id"])
+            # the largest that can be read: one damaged job.json, and the
+            # program did not start any more (crash.log 12-22)
+            for a in sorted(apps, key=lambda a: -sizes[a["id"]]):
+                if self.open_application(a["id"], quiet=True):
+                    break
+                self.start_problem += ("\n\n" if self.start_problem else "") + self.open_problem
+            else:
+                self._build_displays()
         else:
             self._build_displays()
         # live glass needs a window made see-through before it first appears
@@ -6859,7 +6869,37 @@ class QuickBuild(QMainWindow):
         self.station.store.root = root
         self.station.store.cache.clear()
 
-    def open_application(self, app_id):
+    def _unreadable(self, app_id):
+        """Which file of this project cannot be read, and why; "" when all can."""
+        from vision_station.core import atomic
+        folder = os.path.join(self.root, app_id)
+        p = os.path.join(folder, "job.json")
+        try:
+            if not os.path.exists(p):
+                p = os.path.join(folder, "project.json")
+                atomic.read_json(p)
+                return ""
+            for side in [m["id"] for m in atomic.read_json(p).get("sides", [])]:
+                p = os.path.join(folder, "sides", side, "project.json")
+                if os.path.exists(p):            # one without it is not listed
+                    atomic.read_json(p)
+        except Exception as e:
+            return "%s cannot be read: %s" % (p, e)
+        return ""
+
+    def _not_opened(self, app_id, why, quiet):
+        self.open_problem = ("%s was not opened.\n\n%s\n\nNothing was changed. Put back a copy "
+                             "of that file that worked, or correct it." % (app_id, why))
+        if not quiet:
+            QMessageBox.warning(self, "Open application", self.open_problem)
+        return False
+
+    def open_application(self, app_id, quiet=False):
+        """True when it is open. A project that cannot be read is said (quiet:
+        only kept in open_problem) and the one that is open stays."""
+        why = self._unreadable(app_id)
+        if why:
+            return self._not_opened(app_id, why, quiet)
         if self.dirty and not self._confirm_discard(revert=False):
             return False
         if self._cycle_open() and QMessageBox.question(
@@ -6881,7 +6921,11 @@ class QuickBuild(QMainWindow):
             self._history = None
         self.aRunCont.setChecked(False)
         old_dirty = list(self.dirty)
-        self.station.open(app_id)
+        try:
+            self.station.open(app_id)
+        except Exception as e:
+            sys.excepthook(*sys.exc_info())      # where, for crash.log
+            return self._not_opened(app_id, "%s: %s" % (type(e).__name__, e), quiet)
         for pid in old_dirty:
             self._clear_draft(pid)
         self.dirty.clear()
@@ -8690,8 +8734,7 @@ class QuickBuild(QMainWindow):
         try:
             if self.station.is_job_app():
                 path = os.path.join(self.station.app_folder(), "job.json")
-                with open(path, encoding="utf-8") as f:
-                    spec = json.load(f)
+                spec = atomic.read_json(path)
                 spec["name"] = name
                 atomic.write_json(path, spec)
             else:
@@ -8796,16 +8839,15 @@ class QuickBuild(QMainWindow):
         if ed is not None:
             ed.close()
         try:
-            jobmod.Job(self.station.app_folder()).remove_side(pid.split("/", 1)[1])
+            moved = jobmod.Job(self.station.app_folder()).remove_side(pid.split("/", 1)[1])
         except OSError as e:
             self.station._open_logs()            # nothing changed: keep logging it
             if mine:
                 self.dirty.add(pid)
             self._refresh_jobs()
             QMessageBox.warning(
-                self, "Remove job", "%s was not removed: another program is using its "
-                "folder.\n\n%s\n\nClose Vision Result or any window showing that folder, "
-                "wait a moment and try again. Nothing was changed." % (name, e))
+                self, "Remove job", "%s was not removed: the project's job.json could not "
+                "be written.\n\n%s\n\nNothing was changed." % (name, e))
             return False
         for p in [pid] + list(self.dirty):       # answered above: not asked again
             self._clear_draft(p)
@@ -8817,6 +8859,10 @@ class QuickBuild(QMainWindow):
             # reading the project again closed every editor: deleting one job
             # shut the job being worked on
             self.open_job_editor(p)
+        if not moved:
+            self.statusBar().showMessage(
+                "%s removed. Another program is using its folder: it is moved to removed/ "
+                "when the project is opened again." % name, 12000)
         return True
 
     # ------------------------------------------------------------ the line
@@ -8937,8 +8983,7 @@ class QuickBuild(QMainWindow):
             # the line settings)
             from vision_station.core import atomic
             path = os.path.join(self.station.app_folder(), "job.json")
-            with open(path, encoding="utf-8") as f:
-                spec = json.load(f)
+            spec = atomic.read_json(path)
             return spec, lambda: atomic.write_json(path, spec)
         p = self.station.projects[self.station.app_id]
         return p.spec, lambda: p.save(p.spec)
@@ -9646,6 +9691,54 @@ class _CrashNote(QObject):
 
 _crash_note = None
 
+# RPC_E_CANTCALLOUT_ININPUTSYNCCALL: Windows raises and handles it itself
+# while a window message is answered. Python's fault handler sees it first
+# and writes it down as fatal, with every stack: 40 of them in one day's log
+# hid the real faults.
+_HARMLESS = "Windows fatal exception: code 0x8001010d"
+
+
+def tidy_crash_log(path):
+    """The harmless ones of earlier starts, one line per start. A dump that
+    broke off or has another fault in it is kept as it is."""
+    import re
+    part_of = re.compile(r'(Current thread|Thread) 0x[0-9a-f]+.*\(most recent call first\):$|'
+                         r'Stack \(most recent call first\):$|  File ".*", line \d+ in .+$|'
+                         r'  File ".*", line \?\?\? in .+$|  \.\.\.$|  <no Python frame>$|$')
+    starts = ("====", "[", "Windows fatal exception", "Fatal Python error")
+    try:
+        with open(path, "r+", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            lines = f.read().splitlines(keepends=True)
+            out, i, at, n = [], 0, None, 0
+            say = "[Windows] 0x8001010d %d times: harmless, handled by Windows itself\n"
+            while i < len(lines):
+                line = lines[i].rstrip("\r\n")
+                if line.startswith("===="):
+                    at, n = None, 0
+                if line == _HARMLESS:
+                    j = i + 1
+                    while j < len(lines) and part_of.match(lines[j].rstrip("\r\n")):
+                        j += 1
+                    if j > i + 1 and (j == len(lines) or lines[j].startswith(starts)):
+                        n += 1
+                        if at is None:
+                            at = len(out)
+                            out.append("")
+                        out[at] = say % n
+                        if j < len(lines) and lines[j].startswith("===="):
+                            out.append("\n")
+                        i = j
+                        continue
+                out.append(lines[i])
+                i += 1
+            new = "".join(out)
+            if new != "".join(lines):
+                f.seek(0)
+                f.write(new)
+                f.truncate()
+    except (OSError, ValueError):
+        pass
+
 
 def _crash_log():
     """Keep a record of why the application stopped. A native library that
@@ -9664,13 +9757,18 @@ def _crash_log():
     folder = paths.LOGS
     try:
         os.makedirs(folder, exist_ok=True)
+        tidy_crash_log(os.path.join(folder, "crash.log"))
         f = open(os.path.join(folder, "crash.log"), "a", encoding="utf-8", buffering=1)
     except OSError:
         return None
     f.write("\n==== started %s  (Python %s, PID %d, %s, build %s)\n" % (
         datetime.datetime.now().isoformat(timespec="seconds"), sys.version.split()[0], os.getpid(),
         os.path.basename(sys.executable), paths.build_stamp()))
-    faulthandler.enable(file=f, all_threads=True)
+    # Windows: the faulting thread's stack only. The handler also runs for
+    # faults Windows deals with itself (_HARMLESS), while the other threads
+    # go on running; reading their stacks then was an access violation of its
+    # own and ended the program (12-23 10:25).
+    faulthandler.enable(file=f, all_threads=sys.platform != "win32")
 
     from PySide6.QtCore import QtMsgType, qInstallMessageHandler
 
@@ -9678,6 +9776,8 @@ def _crash_log():
         if kind in (QtMsgType.QtFatalMsg, QtMsgType.QtCriticalMsg):
             f.write("[Qt %s] %s\n" % ("FATAL" if kind == QtMsgType.QtFatalMsg else "critical", msg))
             f.flush()
+            if kind == QtMsgType.QtFatalMsg:     # it aborts next; here Python holds still
+                faulthandler.dump_traceback(file=f, all_threads=True)
         if kind != QtMsgType.QtDebugMsg:
             sys.__stderr__ and sys.__stderr__.write(msg + "\n")
     qInstallMessageHandler(qt_messages)
@@ -9899,6 +9999,8 @@ def main(argv=None):
     w.show()
     splash.finish(w)
     w.station.open_cameras()        # in the background: ready for the first part
+    if w.start_problem:
+        QMessageBox.warning(w, "Open application", w.start_problem)
     return app.exec()
 
 

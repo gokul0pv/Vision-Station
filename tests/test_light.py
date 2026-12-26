@@ -247,7 +247,7 @@ def test_keep_adjusted_follows_a_dimming_light():
     ref = _picture(0.19)                                  # the teach picture
     scene = Scene(dev)
     scene.gain *= 0.7                                     # the lamp has aged
-    for _ in range(8):
+    for _ in range(8 * L.STEADY_RUNS):
         lt.auto_step(scene.grab(), ref)
     assert abs(L.measure(scene.grab())[0] - 0.19) < 0.02, "did not come back to the teach picture"
     changes = sum(1 for f in dev.sent if f[1] == "3")
@@ -570,7 +570,8 @@ def test_each_job_takes_its_picture_at_its_own_level():
     assert lt.use_job_level("b") == 150 and len(dev.sent) == sent, "sent again unchanged"
     lt.cfg["auto"] = True
     ref = _picture(0.40)
-    assert lt.auto_step(_picture(0.20), ref, pid="a", taught=96) > 96
+    got = [lt.auto_step(_picture(0.20), ref, pid="a", taught=96) for _ in range(L.STEADY_RUNS)]
+    assert got[-1] > 96 and not any(got[:-1])
     assert lt.job_level("a", 96) > 96 and lt.level() == 150, "the setting moved for a job"
     lt.configure(dict(lt.cfg, job_levels=None) if False else
                  {k: v for k, v in lt.cfg.items() if k != "job_levels"})

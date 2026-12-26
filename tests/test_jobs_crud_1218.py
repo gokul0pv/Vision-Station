@@ -65,10 +65,9 @@ def test_remove_side_never_leaves_a_half_deleted_job(tmp_path, monkeypatch):
     def busy(*a):
         raise PermissionError(32, "being used by another process")
     monkeypatch.setattr(jobmod.os, "rename", busy)
-    with pytest.raises(OSError):
-        j.remove_side("top")
+    assert j.remove_side("top") is False         # 12-26: removed, its folder moved later
     j = jobmod.Job(str(tmp_path / "b"))
-    assert [m["id"] for m in j.spec["sides"]] == ["job_1", "top"], "job.json lost the job"
+    assert [m["id"] for m in j.spec["sides"]] == ["job_1"] and j.spec["leftover"] == ["top"]
     assert os.path.exists(tmp_path / "b" / "sides" / "top" / "project.json")
     assert not os.path.exists(tmp_path / "b" / "removed") or not os.listdir(tmp_path / "b" / "removed")
 
@@ -116,11 +115,10 @@ def test_the_last_job_cannot_be_removed_from_any_menu(qb, monkeypatch):
     _consistent(qb)
 
 
-def test_a_busy_folder_is_said_and_nothing_is_lost(qb, monkeypatch):
+def test_a_job_file_that_cannot_be_written_is_said_and_nothing_is_lost(qb, monkeypatch):
     a, b, c = _three(qb)
-    monkeypatch.setattr(jobmod, "REMOVE_WAIT_S", 0.0)
-    monkeypatch.setattr(jobmod.os, "rename", lambda *x: (_ for _ in ()).throw(
-        PermissionError(32, "being used by another process")))
+    monkeypatch.setattr(jobmod.atomic, "write_json", lambda *x, **k: (_ for _ in ()).throw(
+        PermissionError(13, "Permission denied")))
     said = []
     monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *x, **k: said.append(x[2])))
     assert not qb.remove_job(c, confirm=False)

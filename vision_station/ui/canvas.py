@@ -15,6 +15,7 @@ import math
 
 import cv2
 import numpy as np
+import shiboken6
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QImage, QPainter,
                            QPainterPath, QPen, QPixmap, QPolygonF)
@@ -1604,7 +1605,7 @@ class ImageCanvas(QGraphicsView):
         selected = set(self.selected_ids())
         for tid in list(self.regions):
             if tid not in keep:
-                self.sc.removeItem(self.regions.pop(tid))
+                self._take_out(self.regions.pop(tid))
         rmap = {}
         if results:
             rmap = {r["tool_id"]: r["status"] for r in results.get("tools", [])}
@@ -1628,7 +1629,7 @@ class ImageCanvas(QGraphicsView):
                     it = old
                 else:
                     if old is not None:
-                        self.sc.removeItem(old)
+                        self._take_out(old)
                     it = PolygonItem(tid, pts, self)
                     self.regions[tid] = it
                     self.sc.addItem(it)
@@ -1637,7 +1638,7 @@ class ImageCanvas(QGraphicsView):
                 it.update()
                 continue
             if isinstance(self.regions.get(tid), PolygonItem):
-                self.sc.removeItem(self.regions.pop(tid))
+                self._take_out(self.regions.pop(tid))
                 it = None
             if it is None:
                 it = RegionItem(tid, roi, self, angle=ang, shape=shp)
@@ -1674,7 +1675,7 @@ class ImageCanvas(QGraphicsView):
         """boxes: list of {cls, x, y, w, h}. Rebuilt wholesale — cheap at these
         counts and avoids stale-index bugs after a delete."""
         for it in self.labels:
-            self.sc.removeItem(it)
+            self._take_out(it)
         self.labels = []
         for i, b in enumerate(boxes):
             col = self.class_colour(b["cls"])
@@ -2034,14 +2035,22 @@ class ImageCanvas(QGraphicsView):
 
     def clear_guides(self):
         for g in self.guides:
-            self.sc.removeItem(g)
+            self._take_out(g)
         self.guides = []
+
+    def _take_out(self, it):
+        """An item off the picture. One Qt has deleted already is off it."""
+        if shiboken6.isValid(it):
+            self.sc.removeItem(it)
 
     # -- result graphics ------------------------------------------------
     def clear_overlay(self):
-        for it in self.overlay:
-            self.sc.removeItem(it)
-        self.overlay = []
+        # the list first: a deleted item in it raised here, stayed in it, and
+        # every later edit of the job raised again (crash.log 12-17, 13 times)
+        old, self.overlay = self.overlay, []
+        self._outlines, self._tags = {}, {}
+        for it in old:
+            self._take_out(it)
 
     def draw_results(self, tools):
         """Each check's result: its outline in the shape it was drawn (the
@@ -2141,7 +2150,7 @@ class ImageCanvas(QGraphicsView):
                 holder = item
                 local = item.polygon().boundingRect() if hasattr(item, "polygon") else item.rect()
                 br = item.mapRectToScene(local)
-            elif tid in tags:
+            elif tid in tags and shiboken6.isValid(tags[tid]):
                 holder = tags[tid]
                 br = holder.box_rect()
             else:
@@ -2167,19 +2176,20 @@ class ImageCanvas(QGraphicsView):
         item = self.regions.get(tid)
         show = item is None or not item.isVisible()
         for it in getattr(self, "_outlines", {}).get(tid, []):
-            it.setVisible(show)
+            if shiboken6.isValid(it):
+                it.setVisible(show)
 
     # -- navigation -----------------------------------------------------
     def cancel_draw(self):
         for it in ([self._poly_preview] if self._poly_preview else []):
-            self.sc.removeItem(it)
+            self._take_out(it)
         self._poly_preview = None
         self._poly_pending = []
         if self._draft is not None:
-            self.sc.removeItem(self._draft)
+            self._take_out(self._draft)
             self._draft = None
         if self._line_label is not None:
-            self.sc.removeItem(self._line_label)
+            self._take_out(self._line_label)
             self._line_label = None
 
     def set_mode(self, mode):
@@ -2252,7 +2262,7 @@ class ImageCanvas(QGraphicsView):
         if k in (Qt.Key_Delete, Qt.Key_Backspace):
             if self.layer == "labels":
                 for it in [x for x in self.labels if x.isSelected()]:
-                    self.sc.removeItem(it)
+                    self._take_out(it)
                     self.labels.remove(it)
                 self.labelsEdited.emit()
                 e.accept()
@@ -2543,7 +2553,7 @@ class ImageCanvas(QGraphicsView):
         if self.mode in ("draw_rect", "draw_ellipse") and self._draft is not None:
             r = (self._draft.rect() if hasattr(self._draft, "rect")
                  else self._draft.boundingRect()).normalized()
-            self.sc.removeItem(self._draft)
+            self._take_out(self._draft)
             self._draft = None
             if r.width() > 5 and r.height() > 5:
                 self.shapeDrawn.emit(
@@ -2560,7 +2570,7 @@ class ImageCanvas(QGraphicsView):
             return
         if self._draft is not None:
             r = self._draft.rect().normalized()
-            self.sc.removeItem(self._draft)
+            self._take_out(self._draft)
             self._draft = None
             if r.width() > 4 and r.height() > 4:
                 self.labelAdded.emit(self.new_class, [int(r.x()), int(r.y()),

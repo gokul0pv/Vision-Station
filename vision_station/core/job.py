@@ -31,9 +31,10 @@ from vision_station.core import atomic, imio
 from vision_station.core.engine import Context, Project
 from vision_station.tools import make_tool
 
-# how long a job's folder may stay busy (the engine process reading its
-# pictures, a virus scan of a new reference) before a delete gives up
-REMOVE_WAIT_S = 6.0
+# how long a delete waits for a busy folder (the engine process reading its
+# pictures, a virus scan, an Explorer window) before leaving it to be moved
+# the next time the project is opened
+REMOVE_WAIT_S = 1.5
 
 IMG_EXT = (".png", ".jpg", ".jpeg", ".avif", ".bmp", ".tif", ".tiff")
 
@@ -269,8 +270,7 @@ class Job:
         self.load()
 
     def load(self):
-        with open(self.path, "r", encoding="utf-8") as f:
-            self.spec = json.load(f)
+        self.spec = atomic.read_json(self.path)
         self.sides = []
         for meta in self.spec.get("sides", []):
             folder = os.path.join(self.folder, "sides", meta["id"])
@@ -316,30 +316,21 @@ class Job:
         taken out of job.json. 12-18: job.json was written first and
         shutil.move fell back to copy-and-delete when the engine process was
         still reading the job's pictures -- the job vanished from the list
-        with half its files in removed/ and half left in sides/. A folder
-        still busy after wait_s raises OSError and nothing is changed."""
+        with half its files in removed/ and half left in sides/.
+
+        12-26: Windows moves no folder while any program holds a file in it,
+        and then a job could not be deleted at all. A folder still busy after
+        wait_s stays where it is, whole, and the job is taken out of job.json
+        all the same; its name is kept under "leftover" and the folder moved
+        later (move_leftovers). False then, True when it was moved."""
         wait_s = REMOVE_WAIT_S if wait_s is None else wait_s
         src = os.path.join(self.folder, "sides", side_id)
-        moved = None
+        moved, before = None, dict(self.spec)
         if os.path.isdir(src):
-            dst_root = os.path.join(self.folder, "removed")
-            os.makedirs(dst_root, exist_ok=True)
-            base = dst = os.path.join(dst_root, "%s_%d" % (side_id, int(time.time())))
-            n = 2
-            while os.path.exists(dst):           # removed twice in one second
-                dst, n = "%s_%d" % (base, n), n + 1
-            t_end = time.monotonic() + wait_s
-            while True:
-                try:
-                    os.rename(src, dst)          # all or nothing, never a copy
-                    moved = dst
-                    break
-                except OSError:
-                    if time.monotonic() >= t_end:
-                        if not os.listdir(dst_root):
-                            os.rmdir(dst_root)
-                        raise
-                    time.sleep(0.25)             # another program reading it: wait
+            moved = self._to_removed(side_id, wait_s)
+            if moved is None:
+                self.spec["leftover"] = [s for s in self.spec.get("leftover") or []
+                                         if s != side_id] + [side_id]
         self.spec["sides"] = [m for m in self.spec.get("sides", []) if m["id"] != side_id]
         if self.spec.get("posted"):
             # its result columns go with it: a job added later under the same
@@ -352,9 +343,57 @@ class Job:
         except OSError:
             if moved is not None:
                 os.rename(moved, src)            # put it back: the job stays as it was
+            self.spec = before
             self.load()
             raise
         self.load()
+        return "leftover" not in self.spec or side_id not in self.spec["leftover"]
+
+    def _to_removed(self, side_id, wait_s):
+        """The side's folder moved to removed/ in one rename: its new place,
+        or None when it is still in use after wait_s."""
+        src = os.path.join(self.folder, "sides", side_id)
+        dst_root = os.path.join(self.folder, "removed")
+        os.makedirs(dst_root, exist_ok=True)
+        base = dst = os.path.join(dst_root, "%s_%d" % (side_id, int(time.time())))
+        n = 2
+        while os.path.exists(dst):               # removed twice in one second
+            dst, n = "%s_%d" % (base, n), n + 1
+        t_end = time.monotonic() + wait_s
+        while True:
+            try:
+                os.rename(src, dst)              # all or nothing, never a copy
+                return dst
+            except OSError:
+                if time.monotonic() >= t_end:
+                    if not os.listdir(dst_root):
+                        os.rmdir(dst_root)
+                    return None
+                time.sleep(0.25)                 # another program reading it: wait
+
+    @staticmethod
+    def move_leftovers(folder):
+        """Folders of deleted jobs that were in use then, moved to removed/
+        now if nothing holds them any more. Never a job that is listed."""
+        try:
+            spec = atomic.read_json(os.path.join(folder, "job.json"))
+            left = list(spec.get("leftover") or [])
+            if not left:
+                return
+            j = Job.__new__(Job)
+            j.folder = folder
+            listed = {m["id"] for m in spec.get("sides", [])}
+            still = [s for s in left if s not in listed
+                     and os.path.isdir(os.path.join(folder, "sides", s))
+                     and j._to_removed(s, 0.0) is None]
+            if still == left:
+                return
+            spec.pop("leftover")
+            if still:
+                spec["leftover"] = still
+            atomic.write_json(os.path.join(folder, "job.json"), spec)
+        except Exception as e:                   # tried again at the next opening
+            print("[jobs] left in sides: %s" % e)
 
     # folder names Windows keeps for its devices: "CON" made sides\con
     RESERVED = {"con", "prn", "aux", "nul"} | {"com%d" % i for i in range(1, 10)} \

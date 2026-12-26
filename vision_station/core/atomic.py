@@ -12,6 +12,13 @@ import os
 import threading
 
 
+def read_json(path):
+    """A job.json or project.json. With or without the mark Windows Notepad
+    puts at the start of a file it saves: such a file was refused."""
+    with open(path, "r", encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
 def write_text(path, text, encoding="utf-8"):
     # per thread: two threads saving one file must not share the half-written one
     tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())

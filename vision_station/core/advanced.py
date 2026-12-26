@@ -1474,11 +1474,10 @@ class Session:
         shutil.rmtree(self.new, ignore_errors=True)
         # the job: trained, read back from disk (the window may hold edits)
         pj = os.path.join(self.folder, "project.json")
-        with open(pj, encoding="utf-8") as f:
-            spec = json.load(f)
+        from vision_station.core import atomic
+        spec = atomic.read_json(pj)
         spec["advanced"] = {"requested": True, "trained": True, "model": ADV + "/model.onnx",
                             "trained_at": meta["trained_at"]}
-        from vision_station.core import atomic
         atomic.write_json(pj, spec)                # flushed to disk before it replaces
         clear_cache()
         self._stage("install", 1.0)

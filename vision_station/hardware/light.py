@@ -126,6 +126,12 @@ KEPT = ("job_levels", "home_levels", "home_port", "in_use")
 CLIP_GREY = 250
 DEADBAND = 0.06                # within 6 % of the target: leave it
 MAX_STEP = 0.35                # one run changes the level by at most 35 %
+# Keep adjusted moves the light only when this many of a job's runs in a row
+# ask for it, all the same way. Parts differ: one a little darker, the next
+# shinier. Answered part by part, the light changed on 34 runs of 40 and no
+# two pictures were as bright (light.log 12-26: job_1 at 29, 35, 29, 35, the
+# back between 32 and 131). An ageing lamp or daylight asks every time.
+STEADY_RUNS = 5
 
 
 def measure(img):
@@ -196,12 +202,32 @@ def clip_limit(cfg, reference=None):
     return base
 
 
-def next_level(level, mean, clipped, target, max_clipped):
+def headroom(img, max_clipped):
+    """How many times brighter this picture could be before more than
+    max_clipped of it is burnt out. At least 1."""
+    import cv2
+    import numpy as np
+    hot = np.ascontiguousarray(img[::4, ::4])
+    if hot.ndim == 3:
+        b, g, r = cv2.split(hot)[:3]
+        hot = cv2.max(cv2.max(b, g), r)
+    count = np.bincount(hot.ravel(), minlength=256)
+    allowed, n = max_clipped * hot.size, 0
+    for v in range(255, 0, -1):
+        n += int(count[v])
+        if n > allowed:                   # v and brighter must stay below white
+            return max(1.0, float(CLIP_GREY - 1) / v)
+    return float(CLIP_GREY)
+
+
+def next_level(level, mean, clipped, target, max_clipped, room=None):
     """The level for the next picture, from this one: proportional to how
     far the mean is from the target (a constant-current light's output, and
     so the picture's grey, rises about in step with its level), a dead band
     so it does not hunt, never more than MAX_STEP in one go, and always down
-    when too much of the picture is burnt out."""
+    when too much of the picture is burnt out. room: this picture's headroom;
+    never raised past it -- a part too dark on the whole and shiny in one
+    place was turned up and down for ever."""
     level = max(1, min(255, int(level)))
     if clipped > max_clipped:
         return max(1, min(level - 1, int(level * 0.85)))
@@ -209,6 +235,10 @@ def next_level(level, mean, clipped, target, max_clipped):
         return level
     ratio = target / max(mean, 0.004)
     ratio = max(1.0 - MAX_STEP, min(1.0 + MAX_STEP, ratio))
+    if room is not None and ratio > room:
+        ratio = room
+        if ratio <= 1.0 + DEADBAND:
+            return level
     new = int(round(level * ratio))
     if new == level:
         new += 1 if ratio > 1 else -1
@@ -416,6 +446,7 @@ class Light:
     def __init__(self, opener=None):
         self._opener = opener
         self.cfg = dict(DEFAULTS)
+        self._asked = {}                  # job -> (its level, the levels its last runs asked for)
         self.ctl = None
         self.holders = set()
         self.is_on = None             # what was last sent: True, False, None = not yet
@@ -741,6 +772,7 @@ class Light:
     def forget_job(self, pid):
         """A new teach picture: Keep adjusted starts again from its level."""
         with self._lock:
+            self._asked.pop(pid, None)
             jl = dict(self.cfg.get("job_levels") or {})
             if jl.pop(pid, None) is None:
                 return
@@ -793,8 +825,9 @@ class Light:
 
     def auto_step(self, picture, reference=None, pid=None, taught=None):
         """Keep adjusted: the level for the next part, from this part's
-        picture -- the job's own level when it has one, else the Brightness
-        setting. None when nothing changed."""
+        picture and the ones before it (STEADY_RUNS) -- the job's own level
+        when it has one, else the Brightness setting. None when nothing
+        changed."""
         if not (self.enabled and self.cfg.get("auto")):
             return None
         m = measure(picture)
@@ -804,7 +837,10 @@ class Light:
         own = pid is not None and (taught is not None or
                                    pid in (self.cfg.get("job_levels") or {}))
         now = self.job_level(pid, taught) if own else self.level()
-        new = next_level(now, m[0], m[1], target, clip_limit(self.cfg, reference))
+        limit = clip_limit(self.cfg, reference)
+        room = headroom(picture, limit) if m[0] < target else None
+        new = next_level(now, m[0], m[1], target, limit, room)
+        new = self._steady(pid if own else None, now, new)
         if new == now:
             return None
         if own:
@@ -816,6 +852,23 @@ class Light:
         else:
             self.set_level(new)
         return new
+
+    def _steady(self, who, now, new):
+        """The level to change to, once STEADY_RUNS runs in a row at this
+        level asked to go the same way: the smallest change among them. Until
+        then the level as it is."""
+        at, asked = self._asked.get(who, (now, []))
+        if new == now:
+            self._asked.pop(who, None)
+            return now
+        if at != now or (asked and (asked[-1] > now) != (new > now)):
+            asked = []
+        asked = asked + [new]
+        if len(asked) < STEADY_RUNS:
+            self._asked[who] = (now, asked)
+            return now
+        self._asked.pop(who, None)
+        return min(asked) if new > now else max(asked)
 
     def adjust_now(self, grab, reference=None, progress=None, stop=None):
         """Adjust now from the camera (auto_level), the light held on
